@@ -831,6 +831,15 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
 	struct pvr_job *job;
 	u32 job_count = 0;
 
+	if (dma_fence_is_signaled(s_job->s_fence->parent)) {
+		/* False timeout: put the job back so free_job() still runs. */
+		spin_lock(&sched->job_list_lock);
+		list_add(&s_job->list, &sched->pending_list);
+		spin_unlock(&sched->job_list_lock);
+		drm_sched_wqueue_start(sched);
+		return DRM_GPU_SCHED_STAT_NOMINAL;
+	}
+
 	dev_err(sched->dev, "Job timeout\n");
 
 	/* Before we stop the scheduler, make sure the queue is out of any list, so
