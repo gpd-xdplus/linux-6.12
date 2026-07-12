@@ -1,0 +1,761 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Device Tree for GPD XD Plus (xdplus)
+ * MediaTek MT8173 + PowerVR GX6250
+ *
+ * Hardware facts extracted from:
+ * - Mainline mt8173.dtsi (SoC nodes)
+ * - Mainline mt8173-elm.dtsi (Chromebook reference structure)
+ * - BlackSeraph 3.18 wisky8176_tb_n.dts (hardware facts: panel, touch, I2C,
+ *   GPIO, regulators, keys, charger — read-only reference)
+ * - Vendor build.prop (reversing/vendor_dump/build.prop)
+ *
+ * Wifi (MT6630) is deferred — no mainline driver exists. The wifi node
+ * is omitted entirely for now.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/regulator/dlg,da9211-regulator.h>
+#include "mt8173.dtsi"
+
+/ {
+	model = "GPD XD Plus";
+	compatible = "gpd,xdplus", "mediatek,mt8173";
+
+	aliases {
+		serial0 = &uart0;
+		mmc0 = &mmc0;
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x80000000>;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	/* Backlight: the XD+ uses a PWM-controlled backlight */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm0 0 1000000>;
+		brightness-levels = <0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16>;
+		default-brightness-level = <8>;
+	};
+
+	/* 3.3V panel power */
+	panel_fixed_3v3: regulator-panel-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "PANEL_3V3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-boot-on;
+	};
+
+	/* Gaming controller buttons (gpio-keys) */
+	gpio_keys: gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_keys_pins>;
+
+		/*
+		 * GPD XD+ gaming controls. GPIO numbers from wisky8176_tb_n.dts
+		 * joystick node. These are active-low with pull-up.
+		 *
+		 * NOTE: The BSP uses a custom "joystick" node with MTK-specific
+		 * bindings. For mainline, we use standard gpio-keys. Key codes
+		 * are mapped to gamepad buttons (BTN_GAMEPAD family).
+		 *
+		 * TODO: verify GPIO numbers and active state on live device.
+		 */
+		key-a {
+			label = "A";
+			gpios = <&pio 95 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_EAST>;
+			debounce-interval = <10>;
+		};
+		key-b {
+			label = "B";
+			gpios = <&pio 94 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_SOUTH>;
+			debounce-interval = <10>;
+		};
+		key-x {
+			label = "X";
+			gpios = <&pio 97 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_NORTH>;
+			debounce-interval = <10>;
+		};
+		key-y {
+			label = "Y";
+			gpios = <&pio 99 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_WEST>;
+			debounce-interval = <10>;
+		};
+		key-l {
+			label = "L";
+			gpios = <&pio 98 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TL>;
+			debounce-interval = <10>;
+		};
+		key-r {
+			label = "R";
+			gpios = <&pio 93 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TR>;
+			debounce-interval = <10>;
+		};
+		key-l2 {
+			label = "L2";
+			gpios = <&pio 30 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TL2>;
+			debounce-interval = <10>;
+		};
+		key-r2 {
+			label = "R2";
+			gpios = <&pio 92 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TR2>;
+			debounce-interval = <10>;
+		};
+		key-left {
+			label = "D-Pad Left";
+			gpios = <&pio 132 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_LEFT>;
+			debounce-interval = <10>;
+		};
+		key-right {
+			label = "D-Pad Right";
+			gpios = <&pio 128 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_RIGHT>;
+			debounce-interval = <10>;
+		};
+		key-up {
+			label = "D-Pad Up";
+			gpios = <&pio 130 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_UP>;
+			debounce-interval = <10>;
+		};
+		key-down {
+			label = "D-Pad Down";
+			gpios = <&pio 129 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_DOWN>;
+			debounce-interval = <10>;
+		};
+		key-l3 {
+			label = "L3";
+			gpios = <&pio 69 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_THUMBL>;
+			debounce-interval = <10>;
+		};
+		key-r3 {
+			label = "R3";
+			gpios = <&pio 70 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_THUMBR>;
+			debounce-interval = <10>;
+		};
+		key-start {
+			label = "Start";
+			gpios = <&pio 96 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_START>;
+			debounce-interval = <10>;
+		};
+		key-select {
+			label = "Select";
+			gpios = <&pio 131 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_SELECT>;
+			debounce-interval = <10>;
+		};
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&uart1 {
+	status = "disabled";
+};
+
+&uart2 {
+	status = "disabled";
+};
+
+&uart3 {
+	status = "disabled";
+};
+
+/* I2C0: Touch controller (cap_touch @ 0x38, FOCALTECH likely) */
+&i2c0 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/*
+	 * Touch: BSP uses "mediatek,cap_touch" at reg 0x38 on i2c0,
+	 * IRQ on GPIO14, reset on MT6397 GPIO12.
+	 * Mainline: needs a specific compatible. TODO: identify the exact
+	 * touch controller model from the live device. Common candidates
+	 * for GPD devices: Focaltech FT5x06, Goodix GT9xx.
+	 *
+	 * Disabled until the exact model is known.
+	 */
+	touch@38 {
+		compatible = "edt,edt-ft5x06";
+		reg = <0x38>;
+		interrupt-parent = <&pio>;
+		interrupts = <14 IRQ_TYPE_EDGE_FALLING>;
+		touchscreen-size-x = <720>;
+		touchscreen-size-y = <1280>;
+		status = "disabled";
+	};
+};
+
+/* I2C1: DA9212 CPU/GPU regulator */
+&i2c1 {
+	clock-frequency = <1500000>;
+	mediatek,use-push-pull;
+	status = "okay";
+
+	da9212: da9212@68 {
+		compatible = "dlg,da9212";
+		reg = <0x68>;
+
+		regulators {
+			da9212_vcpu_reg: BUCKA {
+				regulator-name = "VBUCKA";
+				regulator-min-microvolt = <700000>;
+				regulator-max-microvolt = <1310000>;
+				regulator-min-microamp = <2000000>;
+				regulator-max-microamp = <4400000>;
+				regulator-ramp-delay = <10000>;
+			};
+			da9212_vgpu_reg: BUCKB {
+				regulator-name = "VBUCKB";
+				regulator-min-microvolt = <700000>;
+				regulator-max-microvolt = <1310000>;
+				regulator-min-microamp = <2000000>;
+				regulator-max-microamp = <3000000>;
+				regulator-ramp-delay = <10000>;
+			};
+		};
+	};
+};
+
+/* I2C2: Accelerometer (MSA300 @ 0x26) + Gyro (MPU6050 @ 0x69) */
+&i2c2 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	msa300: accelerometer@26 {
+		compatible = "memsensing,msa300";
+		reg = <0x26>;
+		/*
+		 * TODO: verify mainline binding. The BSP uses
+		 * "mediatek,msa300" which is not mainline. The chip is
+		 * an MEMSensing MSA300 accelerometer. Check if there's
+		 * a mainline driver or use iio imu driver.
+		 */
+		status = "disabled";
+	};
+
+	mpu6050: gyro@69 {
+		compatible = "invensense,mpu6050";
+		reg = <0x69>;
+		/*
+		 * TODO: verify interrupt wiring. The BSP uses i2c2, addr 0x69
+		 * (reported as 0x68 in some places). MPU6050 has a mainline
+		 * driver (drivers/iio/imu/inv_mpu6050/).
+		 */
+		status = "disabled";
+	};
+};
+
+/* I2C3: Charger (BQ25892 @ 0x6B) */
+&i2c3 {
+	status = "okay";
+
+	bq25892: charger@6b {
+		compatible = "ti,bq25892";
+		reg = <0x6b>;
+		interrupt-parent = <&pio>;
+		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
+		/*
+		 * TODO: enable when mainline BQ25892 power-supply driver
+		 * is available. Check drivers/power/supply/bq25892.
+		 * The BQ25890 driver exists in mainline; BQ25892 may
+		 * be compatible or need a separate entry.
+		 */
+		status = "disabled";
+	};
+};
+
+/* I2C4: ALS/PS (LTR303 @ 0x29), temp sensors, backlight LED driver */
+&i2c4 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	ltr303: light-sensor@29 {
+		compatible = "ltr,ltr303";
+		reg = <0x29>;
+		/*
+		 * TODO: verify mainline binding. LTR-303ALS has a mainline
+		 * driver in drivers/iio/light/ltr303.c (if present).
+		 * BSP uses "mediatek,ltr303".
+		 */
+		status = "disabled";
+	};
+
+	lp8557: backlight-led@2c {
+		compatible = "ti,lp8557";
+		reg = <0x2c>;
+		/*
+		 * Backlight LED driver. TODO: verify mainline support.
+		 * BSP uses "mediatek,8173led_i2c".
+		 */
+		status = "disabled";
+	};
+};
+
+/* I2C6: Joystick (SF @ 0x46) */
+&i2c6 {
+	status = "okay";
+
+	sf_joystick: joystick@46 {
+		compatible = "sf,joystick";
+		reg = <0x46>;
+		interrupt-parent = <&pio>;
+		interrupts = <104 IRQ_TYPE_EDGE_FALLING>;
+		/*
+		 * TODO: no mainline driver for this custom joystick.
+		 * The BSP uses a custom "sf,joystick" binding.
+		 * The gpio-keys node above covers the same buttons via GPIO.
+		 */
+		status = "disabled";
+	};
+};
+
+/* MMC0: eMMC (internal storage, MSDC0) */
+&mmc0 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc0_pins_default>;
+	pinctrl-1 = <&mmc0_pins_uhs>;
+	status = "okay";
+	bus-width = <8>;
+	max-frequency = <200000000>;
+	cap-mmc-highspeed;
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	cap-mmc-hw-reset;
+	non-removable;
+	vmmc-supply = <&mt6397_vemc_3v3_reg>;
+	vqmmc-supply = <&mt6397_vio18_reg>;
+	assigned-clocks = <&topckgen CLK_TOP_MSDC50_0_SEL>;
+	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL_D2>;
+};
+
+/* MMC1: microSD card slot */
+&mmc1 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc1_pins_default>;
+	pinctrl-1 = <&mmc1_pins_uhs>;
+	status = "okay";
+	bus-width = <4>;
+	max-frequency = <200000000>;
+	cap-sd-highspeed;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
+	cd-gpios = <&pio 1 GPIO_ACTIVE_LOW>;
+	vmmc-supply = <&mt6397_vmch_reg>;
+	vqmmc-supply = <&mt6397_vmc_reg>;
+};
+
+/* DSI0: panel (720x1280 DSI, HX8392a) */
+&dsi0 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	panel@0 {
+		compatible = "himax,hx8392a";
+		reg = <0>;
+		power-supply = <&panel_fixed_3v3>;
+		reset-gpios = <&pio 127 GPIO_ACTIVE_LOW>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+
+	port {
+		dsi0_out: endpoint {
+			remote-endpoint = <&panel_in>;
+		};
+	};
+};
+
+&dpi0 {
+	status = "disabled";
+};
+
+/* HDMI: the XD+ has an HDMI output (MTK internal HDMI) */
+&hdmi0 {
+	status = "disabled";
+	/* TODO: enable if HDMI output is needed */
+};
+
+&hdmi_phy {
+	status = "disabled";
+};
+
+/* PWM0: backlight */
+&pwm0 {
+	status = "okay";
+};
+
+/* PMIC via pwrap */
+&pwrap {
+	pmic: pmic {
+		compatible = "mediatek,mt6397";
+		interrupts-extended = <&pio 11 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+
+		clock: clocks {
+			compatible = "mediatek,mt6397-clk";
+			#clock-cells = <1>;
+		};
+
+		pio6397: pinctrl {
+			compatible = "mediatek,mt6397-pinctrl";
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		regulators {
+			compatible = "mediatek,mt6397-regulator";
+
+			mt6397_vpca15_reg: buck_vpca15 {
+				regulator-name = "vpca15";
+				regulator-min-microvolt = < 700000>;
+				regulator-max-microvolt = <1350000>;
+				regulator-ramp-delay = <12500>;
+				regulator-always-on;
+			};
+
+			mt6397_vpca7_reg: buck_vpca7 {
+				regulator-name = "vpca7";
+				regulator-min-microvolt = < 700000>;
+				regulator-max-microvolt = <1350000>;
+				regulator-ramp-delay = <12500>;
+			};
+
+			mt6397_vsramca15_reg: buck_vsramca15 {
+				regulator-name = "vsramca15";
+				regulator-min-microvolt = < 700000>;
+				regulator-max-microvolt = <1350000>;
+				regulator-ramp-delay = <12500>;
+				regulator-always-on;
+			};
+
+			mt6397_vsramca7_reg: buck_vsramca7 {
+				regulator-name = "vsramca7";
+				regulator-min-microvolt = < 700000>;
+				regulator-max-microvolt = <1350000>;
+				regulator-ramp-delay = <12500>;
+			};
+
+			mt6397_vcore_reg: buck_vcore {
+				regulator-name = "vcore";
+				regulator-min-microvolt = < 700000>;
+				regulator-max-microvolt = <1350000>;
+				regulator-ramp-delay = <12500>;
+				regulator-always-on;
+			};
+
+			mt6397_vgpu_reg: buck_vgpu {
+				regulator-name = "vgpu";
+				regulator-min-microvolt = < 700000>;
+				regulator-max-microvolt = <1350000>;
+				regulator-ramp-delay = <12500>;
+			};
+
+			mt6397_vdrm_reg: buck_vdrm {
+				regulator-name = "vdrm";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <1400000>;
+				regulator-ramp-delay = <12500>;
+				regulator-always-on;
+			};
+
+			mt6397_vio18_reg: buck_vio18 {
+				regulator-name = "vio18";
+				regulator-min-microvolt = <1620000>;
+				regulator-max-microvolt = <1980000>;
+				regulator-ramp-delay = <12500>;
+				regulator-always-on;
+			};
+
+			mt6397_vtcxo_reg: ldo_vtcxo {
+				regulator-name = "vtcxo";
+				regulator-always-on;
+			};
+
+			mt6397_va28_reg: ldo_va28 {
+				regulator-name = "va28";
+				regulator-always-on;
+			};
+
+			mt6397_vcama_reg: ldo_vcama {
+				regulator-name = "vcama";
+				regulator-min-microvolt = <1500000>;
+				regulator-max-microvolt = <2800000>;
+			};
+
+			mt6397_vio28_reg: ldo_vio28 {
+				regulator-name = "vio28";
+				regulator-always-on;
+			};
+
+			mt6397_vusb_reg: ldo_vusb {
+				regulator-name = "vusb";
+			};
+
+			mt6397_vmc_reg: ldo_vmc {
+				regulator-name = "vmc";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vmch_reg: ldo_vmch {
+				regulator-name = "vmch";
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vemc_3v3_reg: ldo_vemc3v3 {
+				regulator-name = "vemc_3v3";
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vgp1_reg: ldo_vgp1 {
+				regulator-name = "vcamd";
+				regulator-min-microvolt = <1220000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vgp2_reg: ldo_vgp2 {
+				regulator-name = "vcamio";
+				regulator-min-microvolt = <1000000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vgp3_reg: ldo_vgp3 {
+				regulator-name = "vcamaf";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vgp4_reg: ldo_vgp4 {
+				regulator-name = "vgp4";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vgp5_reg: ldo_vgp5 {
+				regulator-name = "vgp5";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <3000000>;
+			};
+
+			mt6397_vgp6_reg: ldo_vgp6 {
+				regulator-name = "vgp6";
+				regulator-min-microvolt = <1200000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			mt6397_vibr_reg: ldo_vibr {
+				regulator-name = "vibr";
+				regulator-min-microvolt = <1300000>;
+				regulator-max-microvolt = <3300000>;
+			};
+		};
+	};
+};
+
+/* CPU OPP table: A53 (cpu0/1) uses MT6397, A72 (cpu2/3) uses DA9212 */
+&cpu0 {
+	proc-supply = <&mt6397_vpca15_reg>;
+};
+
+&cpu1 {
+	proc-supply = <&mt6397_vpca15_reg>;
+};
+
+&cpu2 {
+	proc-supply = <&da9212_vcpu_reg>;
+	sram-supply = <&mt6397_vsramca15_reg>;
+};
+
+&cpu3 {
+	proc-supply = <&da9212_vcpu_reg>;
+	sram-supply = <&mt6397_vsramca15_reg>;
+};
+
+&pio {
+	/* Controller button GPIO pins */
+	gpio_keys_pins: gpio-keys-pins {
+		pins {
+			pinmux = <MT8173_PIN_95_PCM_TX__FUNC_GPIO95>,
+				 <MT8173_PIN_94_PCM_RX__FUNC_GPIO94>,
+				 <MT8173_PIN_97_UTXD1__FUNC_GPIO97>,
+				 <MT8173_PIN_99_UCTS1__FUNC_GPIO99>,
+				 <MT8173_PIN_98_URTS1__FUNC_GPIO98>,
+				 <MT8173_PIN_93_PCM_SYNC__FUNC_GPIO93>,
+				 <MT8173_PIN_30_URTS2__FUNC_GPIO30>,
+				 <MT8173_PIN_92_PCM_CLK__FUNC_GPIO92>,
+				 <MT8173_PIN_132_I2S0_DATA1__FUNC_GPIO132>,
+				 <MT8173_PIN_128_I2S0_LRCK__FUNC_GPIO128>,
+				 <MT8173_PIN_130_I2S0_MCK__FUNC_GPIO130>,
+				 <MT8173_PIN_129_I2S0_BCK__FUNC_GPIO129>,
+				 <MT8173_PIN_69_SPI_CK__FUNC_GPIO69>,
+				 <MT8173_PIN_70_SPI_MI__FUNC_GPIO70>,
+				 <MT8173_PIN_96_URXD1__FUNC_GPIO96>,
+				 <MT8173_PIN_131_I2S0_DATA0__FUNC_GPIO131>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	/* MMC0 (eMMC) pins */
+	mmc0_pins_default: mmc0default {
+		pins_cmd_dat {
+			pinmux = <MT8173_PIN_57_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+				 <MT8173_PIN_58_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+				 <MT8173_PIN_59_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+				 <MT8173_PIN_60_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+				 <MT8173_PIN_61_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+				 <MT8173_PIN_62_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+				 <MT8173_PIN_63_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+				 <MT8173_PIN_64_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+				 <MT8173_PIN_66_MSDC0_CMD__FUNC_MSDC0_CMD>;
+			input-enable;
+			bias-pull-up;
+		};
+
+		pins_clk {
+			pinmux = <MT8173_PIN_65_MSDC0_CLK__FUNC_MSDC0_CLK>;
+			bias-pull-down;
+		};
+
+		pins_rst {
+			pinmux = <MT8173_PIN_68_MSDC0_RST___FUNC_MSDC0_RSTB>;
+			bias-pull-up;
+		};
+	};
+
+	mmc0_pins_uhs: mmc0uhs {
+		pins_cmd_dat {
+			pinmux = <MT8173_PIN_57_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+				 <MT8173_PIN_58_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+				 <MT8173_PIN_59_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+				 <MT8173_PIN_60_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+				 <MT8173_PIN_61_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+				 <MT8173_PIN_62_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+				 <MT8173_PIN_63_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+				 <MT8173_PIN_64_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+				 <MT8173_PIN_66_MSDC0_CMD__FUNC_MSDC0_CMD>;
+			input-enable;
+			drive-strength = <MTK_DRIVE_8mA>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins_clk {
+			pinmux = <MT8173_PIN_65_MSDC0_CLK__FUNC_MSDC0_CLK>;
+			drive-strength = <MTK_DRIVE_6mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		pins_ds {
+			pinmux = <MT8173_PIN_67_MSDC0_DSL__FUNC_MSDC0_DSL>;
+			drive-strength = <MTK_DRIVE_8mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		pins_rst {
+			pinmux = <MT8173_PIN_68_MSDC0_RST___FUNC_MSDC0_RSTB>;
+			bias-pull-up;
+		};
+	};
+
+	/* MMC1 (microSD) pins */
+	mmc1_pins_default: mmc1default {
+		pins_cmd_dat {
+			pinmux = <MT8173_PIN_73_MSDC1_DAT0__FUNC_MSDC1_DAT0>,
+				 <MT8173_PIN_74_MSDC1_DAT1__FUNC_MSDC1_DAT1>,
+				 <MT8173_PIN_75_MSDC1_DAT2__FUNC_MSDC1_DAT2>,
+				 <MT8173_PIN_76_MSDC1_DAT3__FUNC_MSDC1_DAT3>,
+				 <MT8173_PIN_78_MSDC1_CMD__FUNC_MSDC1_CMD>;
+			input-enable;
+			drive-strength = <MTK_DRIVE_6mA>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins_clk {
+			pinmux = <MT8173_PIN_77_MSDC1_CLK__FUNC_MSDC1_CLK>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+			drive-strength = <MTK_DRIVE_6mA>;
+		};
+
+		pins_insert {
+			pinmux = <MT8173_PIN_1_EINT1__FUNC_GPIO1>;
+			bias-pull-up;
+		};
+	};
+
+	mmc1_pins_uhs: mmc1uhs {
+		pins_cmd_dat {
+			pinmux = <MT8173_PIN_73_MSDC1_DAT0__FUNC_MSDC1_DAT0>,
+				 <MT8173_PIN_74_MSDC1_DAT1__FUNC_MSDC1_DAT1>,
+				 <MT8173_PIN_75_MSDC1_DAT2__FUNC_MSDC1_DAT2>,
+				 <MT8173_PIN_76_MSDC1_DAT3__FUNC_MSDC1_DAT3>,
+				 <MT8173_PIN_78_MSDC1_CMD__FUNC_MSDC1_CMD>;
+			input-enable;
+			drive-strength = <MTK_DRIVE_6mA>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		pins_clk {
+			pinmux = <MT8173_PIN_77_MSDC1_CLK__FUNC_MSDC1_CLK>;
+			drive-strength = <MTK_DRIVE_6mA>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+};
+
+/* USB: micro-USB OTG */
+&ssusb {
+	status = "okay";
+	/*
+	 * TODO: wire USB OTG/IDDIG. The BSP uses GPIO16 for ID detection.
+	 * Mainline MT8173 USB driver should handle this via DT.
+	 */
+};
+
+/* GPU: already configured in mt8173.dtsi via the Chen-Yu Tsai patch.
+ * The mfgtop clock driver provides CLK_MFG_G3D/MEM/AXI.
+ * The powervr driver will probe as a module.
+ */
+
+/* Audio: MT8173 AFE (Audio Front End) with MT6397 codec.
+ * TODO: wire audio when needed. The XD+ uses MT6397 internal codec.
+ * Mainline has drivers/sound/soc/mediatek/mtk-afe-* for MT8173 ASoC.
+ */
+&afe {
+	status = "disabled";
+};
