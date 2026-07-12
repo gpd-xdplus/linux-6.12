@@ -245,4 +245,14 @@ source "drivers/cdx/Kconfig"
 
 source "drivers/dpll/Kconfig"
 
+config ASHMEM
+	tristate "Anonymous shared memory subsystem (ashmem)"
+	depends on SHMEM
+	help
+	  The ashmem subsystem provides anonymous shared memory regions
+	  for Android userspace. Backport from staging (removed in 5.x)
+	  for devices with old VNDK vendors that require /dev/ashmem.
+
+	  If unsure, say Y for Android.
+
 endmenu
