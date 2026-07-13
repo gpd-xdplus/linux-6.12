@@ -55,7 +55,39 @@
 	};
 
 	chosen {
-		stdout-path = "serial0:115200n8";
+		/*
+		 * 921600 8N1 to match the platform: the MTK preloader, LK, and the
+		 * shipped 3.18 kernel all log UART0 (ttyMT0/ttyS0) at 921600. Using
+		 * the same baud lets one terminal capture preloader+LK+kernel.
+		 * `earlycon` in the boot cmdline reads this stdout-path -> earliest
+		 * possible output, before ttyS0 hands over. UART0 = pins GPIO113
+		 * (URXD0) / GPIO114 (UTXD0); route to micro-USB via the MTK usb-uart
+		 * mux (factory/UART cable) or internal test pads.
+		 */
+		stdout-path = "serial0:921600n8";
+	};
+
+	/*
+	 * Persistent RAM console (ramoops) at the same address the platform
+	 * preserves across reset (shipped 3.18 ram_console @0x44400000). Captures
+	 * the kernel log into DRAM so a hung boot can be read back after reset via
+	 * /sys/fs/pstore/console-ramoops. CAVEAT: only survives a WARM reset
+	 * (watchdog/soft reboot). A cold power-hold cuts the PMIC and clears DRAM,
+	 * so this does NOT help an early hang that needs a physical power-off —
+	 * for that, UART is the only live witness.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		ramoops@44400000 {
+			compatible = "ramoops";
+			reg = <0 0x44400000 0 0x40000>;
+			console-size = <0x20000>;
+			record-size = <0x8000>;
+			ecc-size = <16>;
+		};
 	};
 
 	/* Backlight: the XD+ uses a PWM-controlled backlight */
