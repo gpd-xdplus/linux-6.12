@@ -395,6 +395,78 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.restart	= mtk_wdt_restart,
 };
 
+/*
+ * Early watchdog starter — runs at parse_early_param() time in setup_arch(),
+ * BEFORE smp_init_cpus() and any device probe. Enables the MTK watchdog
+ * hardware in reset mode with a short timeout so that a silent kernel hang
+ * (e.g. the PSCI/SMP secondary-CPU bringup hang on this device) triggers a
+ * watchdog bark → warm reset → DRAM preserved → ramoops console log survives
+ * and can be read from /sys/fs/pstore on the next (recovery) boot.
+ *
+ * Without this, a silent early hang requires a cold ~10s power-hold which
+ * cuts the PMIC and clears DRAM, destroying the ramoops witness.
+ *
+ * The watchdog base is MT8173's fixed 0x10007000 (declared in mt8173.dtsi).
+ * The platform driver later takes over; on a hang the reboot notifier never
+ * fires, so the bark happens.
+ *
+ * Cmdline: mtk_wdt_early=<timeout_secs>  (default 15s; 0 disables)
+ */
+#define MTK_WDT_EARLY_DEFAULT_TIMEOUT	15
+#define MTK_WDT_EARLY_BASE		0x10007000UL
+
+static int __init early_mtk_wdt_setup(char *buf)
+{
+	int timeout = MTK_WDT_EARLY_DEFAULT_TIMEOUT;
+	void __iomem *wdt;
+	u32 mode, length;
+
+	if (buf && *buf) {
+		int val = simple_strtol(buf, NULL, 0);
+		if (val <= 0)
+			return 0;
+		timeout = val;
+	}
+	if (timeout > WDT_MAX_TIMEOUT)
+		timeout = WDT_MAX_TIMEOUT;
+	if (timeout < WDT_MIN_TIMEOUT)
+		timeout = WDT_MIN_TIMEOUT;
+
+	wdt = ioremap(MTK_WDT_EARLY_BASE, 0x100);
+	if (!wdt) {
+		pr_warn("mtk_wdt: early ioremap failed @0x%lx, skipping early start\n",
+			MTK_WDT_EARLY_BASE);
+		return 0;
+	}
+
+	/* Disable IRQ mode so timeout produces a reset, not an interrupt. */
+	mode = readl(wdt + WDT_MODE);
+	mode &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
+	mode |= WDT_MODE_KEY;
+	writel(mode, wdt + WDT_MODE);
+
+	/* Set timeout: one bit = 512 ticks @ 32 kHz (15.625 ms).
+	 * LENGTH_TIMEOUT(n) = n << 5; n = (timeout << 6) per set_timeout(). */
+	length = WDT_LENGTH_TIMEOUT(timeout << 6) | WDT_LENGTH_KEY;
+	writel(length, wdt + WDT_LENGTH);
+
+	/* Reload the counter. */
+	writel(WDT_RST_RELOAD, wdt + WDT_RST);
+
+	/* Enable the watchdog in reset mode (EXRST_EN, no IRQ, no dual). */
+	mode = readl(wdt + WDT_MODE);
+	mode |= WDT_MODE_EN | WDT_MODE_EXRST_EN | WDT_MODE_KEY;
+	mode &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
+	writel(mode, wdt + WDT_MODE);
+
+	iounmap(wdt);
+
+	pr_warn("mtk_wdt: early watchdog started @0x%lx, timeout=%ds (warm-reset on hang)\n",
+		MTK_WDT_EARLY_BASE, timeout);
+	return 0;
+}
+early_param("mtk_wdt_early", early_mtk_wdt_setup);
+
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
