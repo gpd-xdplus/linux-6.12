@@ -432,9 +432,9 @@ static int __init early_mtk_wdt_setup(char *buf)
 	if (timeout < WDT_MIN_TIMEOUT)
 		timeout = WDT_MIN_TIMEOUT;
 
-	wdt = ioremap(MTK_WDT_EARLY_BASE, 0x100);
+	wdt = early_ioremap(MTK_WDT_EARLY_BASE, 0x100);
 	if (!wdt) {
-		pr_warn("mtk_wdt: early ioremap failed @0x%lx, skipping early start\n",
+		pr_warn("mtk_wdt: early_ioremap failed @0x%lx, skipping early start\n",
 			MTK_WDT_EARLY_BASE);
 		return 0;
 	}
@@ -459,7 +459,7 @@ static int __init early_mtk_wdt_setup(char *buf)
 	mode &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
 	writel(mode, wdt + WDT_MODE);
 
-	iounmap(wdt);
+	early_iounmap(wdt, 0x100);
 
 	pr_warn("mtk_wdt: early watchdog started @0x%lx, timeout=%ds (warm-reset on hang)\n",
 		MTK_WDT_EARLY_BASE, timeout);

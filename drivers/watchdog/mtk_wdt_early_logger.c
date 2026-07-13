@@ -36,6 +36,7 @@
 #include <linux/console.h>
 #include <linux/slab.h>
 #include <asm/barrier.h>
+#include <asm/fixmap.h>
 
 #define VENDOR_RAM_CONSOLE_SIG		0x43474244	/* "DBRR" */
 #define VENDOR_RAM_CONSOLE_SIZE		0x10000		/* 64 KB, matches CONFIG_MTK_RAM_CONSOLE_DRAM_SIZE */
@@ -120,9 +121,10 @@ static int __init early_mtk_ramlog_setup(char *buf)
 		addr = (phys_addr_t)val;
 	}
 
-	mem = ioremap(addr, VENDOR_RAM_CONSOLE_SIZE);
+	/* Use early_ioremap temporarily to set up the buffer. */
+	mem = early_ioremap(addr, VENDOR_RAM_CONSOLE_SIZE);
 	if (!mem) {
-		pr_warn("vrcram: ioremap failed @%pa, skipping\n", &addr);
+		pr_warn("vrcram: early_ioremap failed @%pa, skipping\n", &addr);
 		return 0;
 	}
 
@@ -153,6 +155,13 @@ static int __init early_mtk_ramlog_setup(char *buf)
 	memcpy_toio(mem, &hdr, sizeof(hdr));
 	/* Zero the console area. */
 	memset_io(mem + hdr.off_console, 0, hdr.sz_console);
+
+	early_iounmap(mem, VENDOR_RAM_CONSOLE_SIZE);
+
+	/* Set up a persistent fixmap for the lifetime of the kernel. */
+	set_fixmap_io(FIX_VRC_RAM, addr & PAGE_MASK);
+	mem = (void __iomem *)__fix_to_virt(FIX_VRC_RAM);
+	mem += addr & ~PAGE_MASK;
 
 	vrc_buf = mem;
 	vrc_console = mem + hdr.off_console;
