@@ -9,6 +9,24 @@
  * - BlackSeraph 3.18 wisky8176_tb_n.dts (hardware facts: panel, touch, I2C,
  *   GPIO, regulators, keys, charger — read-only reference)
  * - Vendor build.prop (reversing/vendor_dump/build.prop)
+ * - LIVE device extraction 2026-07-13 (adb, running 3.18 kernel):
+ *   /proc/bus/input/devices + /sys/bus/i2c/devices confirm the map below.
+ *
+ * VERIFIED i2c controller -> device map (reg-base => mainline &i2cN):
+ *   i2c0 @0x11007000 : cap_touch @0x38        (touch, IRQ pio GPIO14, RST mt6397 GPIO12)
+ *   i2c1 @0x11008000 : da9212  @0x68          (CPU/GPU regulator)
+ *   i2c2 @0x11009000 : gsensor @0x26, gyro @0x69
+ *   i2c3 @0x11010000 : bq25892 @0x6b (charger, IRQ pio GPIO9), camera_main_af @0x18
+ *   i2c4 @0x11011000 : alsps @0x29, lp8557_led @0x2c, tmp103 @0x70/71/72
+ *   i2c6              : joystick(sf) @0x46  (analog sticks, ADC — "ADC keytouch")
+ *
+ * INPUT reality (live): digital buttons enumerate via "mtk-kpd" (SoC keypad
+ * matrix @0x10010000) + analog sticks via "ADC keytouch" (soc:joystick@, auxadc).
+ * Mainline has NO mt8173 keypad driver (mt6779-keypad covers only mt6779/mt6873)
+ * and NO keypad node in mt8173.dtsi. The gpio-keys node below is a BEST-EFFORT
+ * fallback and is UNVERIFIED — if the buttons are truly matrix-scanned it will
+ * not read them. Needs: verify GPIO-vs-matrix on live HW, else port a keypad
+ * driver / write a keymap. (Follow-on blocker for gamepad input.)
  *
  * Wifi (MT6630) is deferred — no mainline driver exists. The wifi node
  * is omitted entirely for now.
@@ -194,19 +212,22 @@
 	status = "okay";
 
 	/*
-	 * Touch: BSP uses "mediatek,cap_touch" at reg 0x38 on i2c0,
-	 * IRQ on GPIO14, reset on MT6397 GPIO12.
-	 * Mainline: needs a specific compatible. TODO: identify the exact
-	 * touch controller model from the live device. Common candidates
-	 * for GPD devices: Focaltech FT5x06, Goodix GT9xx.
-	 *
-	 * Disabled until the exact model is known.
+	 * Touch @0x38 (VERIFIED live: i2c-5 "cap_touch", addr 0x38).
+	 * BSP wraps it in the generic "mediatek,cap_touch" multi-vendor tpd
+	 * shim, so the concrete controller model is NOT exposed in DTS/BSP.
+	 * Live IRQ = pio GPIO14 (int-gpio), reset = MT6397 GPIO12 (rst-gpio)
+	 * — both confirmed from wisky8176_tb_n.dts cap_touch@40 node.
+	 * Mainline needs a concrete compatible; edt-ft5x06 is a GUESS.
+	 * TODO: read the WHO_AM_I / firmware ID off 0x38 on the live device
+	 * to identify the chip (FT5x06 / GT9xx / others), then set compatible.
+	 * Kept disabled until the model is confirmed.
 	 */
 	touch@38 {
 		compatible = "edt,edt-ft5x06";
 		reg = <0x38>;
 		interrupt-parent = <&pio>;
 		interrupts = <14 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pio6397 12 GPIO_ACTIVE_LOW>;
 		touchscreen-size-x = <720>;
 		touchscreen-size-y = <1280>;
 		status = "disabled";
@@ -249,26 +270,28 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
+	/*
+	 * Accelerometer @0x26 (VERIFIED live: i2c-7 "gsensor").
+	 * BSP compatible = generic "mediatek,gsensor" — concrete chip NOT
+	 * exposed. 0x26 is used by MSA3xx / DA311 / others; msa300 is a GUESS.
+	 * TODO: identify chip (WHO_AM_I on 0x26) before enabling.
+	 */
 	msa300: accelerometer@26 {
 		compatible = "memsensing,msa300";
 		reg = <0x26>;
-		/*
-		 * TODO: verify mainline binding. The BSP uses
-		 * "mediatek,msa300" which is not mainline. The chip is
-		 * an MEMSensing MSA300 accelerometer. Check if there's
-		 * a mainline driver or use iio imu driver.
-		 */
 		status = "disabled";
 	};
 
+	/*
+	 * Gyro @0x69 (VERIFIED live: i2c-7 "gyro").
+	 * BSP compatible = generic "mediatek,gyro" — concrete chip NOT exposed.
+	 * 0x69 is the alt address for MPU6050/6500/9250; invensense,mpu6050 is
+	 * a plausible GUESS (mainline inv_mpu6050 driver exists).
+	 * TODO: confirm chip before enabling.
+	 */
 	mpu6050: gyro@69 {
 		compatible = "invensense,mpu6050";
 		reg = <0x69>;
-		/*
-		 * TODO: verify interrupt wiring. The BSP uses i2c2, addr 0x69
-		 * (reported as 0x68 in some places). MPU6050 has a mainline
-		 * driver (drivers/iio/imu/inv_mpu6050/).
-		 */
 		status = "disabled";
 	};
 };
@@ -277,18 +300,25 @@
 &i2c3 {
 	status = "okay";
 
+	/*
+	 * Charger @0x6b (VERIFIED live: i2c-8 "bq25892", exact model match
+	 * with BSP bq25892_charger@6B). Mainline bq25890_charger.c HAS a
+	 * BQ25892 device-id entry -> compatible "ti,bq25892" is real.
+	 * IRQ = pio GPIO9 (BSP). ENABLED.
+	 * Charge params below are CONSERVATIVE 1S-LiPo defaults (4.2V / 2A) —
+	 * the driver requires ti,battery-regulation-voltage + ti,charge-current.
+	 * TODO: confirm the XD+ pack's real Vreg/Ichg (stock kernel values) and
+	 * tune; safe for first boot but verify current before daily use.
+	 */
 	bq25892: charger@6b {
 		compatible = "ti,bq25892";
 		reg = <0x6b>;
 		interrupt-parent = <&pio>;
 		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
-		/*
-		 * TODO: enable when mainline BQ25892 power-supply driver
-		 * is available. Check drivers/power/supply/bq25892.
-		 * The BQ25890 driver exists in mainline; BQ25892 may
-		 * be compatible or need a separate entry.
-		 */
-		status = "disabled";
+		ti,battery-regulation-voltage = <4200000>;
+		ti,charge-current = <2000000>;
+		ti,termination-current = <128000>;
+		status = "okay";
 	};
 };
 
@@ -297,24 +327,32 @@
 	clock-frequency = <400000>;
 	status = "okay";
 
+	/*
+	 * ALS/PS @0x29 (VERIFIED live: i2c-9 "alsps"). BSP = "mediatek,alsps"
+	 * (project refs identify it as LTR-303ALS).
+	 * BLOCKER: mainline 6.12 has NO LTR-303 driver — only ltr501 (501/559/
+	 * 558), ltr390 (UV), ltrf216a. ltr501 does NOT cover the ALS-only 303.
+	 * So the "ALS works for free on mainline" assumption is FALSE; a driver
+	 * (port of iio ltr303, or extend ltr501) is required for auto-brightness.
+	 * Kept disabled + no compatible bound.
+	 */
 	ltr303: light-sensor@29 {
 		compatible = "ltr,ltr303";
 		reg = <0x29>;
-		/*
-		 * TODO: verify mainline binding. LTR-303ALS has a mainline
-		 * driver in drivers/iio/light/ltr303.c (if present).
-		 * BSP uses "mediatek,ltr303".
-		 */
 		status = "disabled";
 	};
 
+	/*
+	 * Backlight LED @0x2c (VERIFIED: BSP node name lp8557_led@2c ->
+	 * TI LP8557). Mainline lp855x_bl.c supports "ti,lp8557". This is the
+	 * REAL panel backlight controller (i2c), not a raw PWM. Left disabled
+	 * for first boot (pwm-backlight fallback drives visibility); switch the
+	 * panel's backlight phandle to &lp8557 once i2c4 + panel are confirmed.
+	 * TODO: enable and re-point panel backlight after live verify.
+	 */
 	lp8557: backlight-led@2c {
 		compatible = "ti,lp8557";
 		reg = <0x2c>;
-		/*
-		 * Backlight LED driver. TODO: verify mainline support.
-		 * BSP uses "mediatek,8173led_i2c".
-		 */
 		status = "disabled";
 	};
 };
