@@ -49,9 +49,18 @@
 		mmc0 = &mmc0;
 	};
 
+	/*
+	 * 4 GB, split banks (verified live: MemTotal 4092924 kB, /proc/iomem =
+	 * 0x40000000-0xfecfffff low + 0x100000000-0x13fffffff high). The old
+	 * 0x80000000 (2 GB) value was wrong. The top of the low bank
+	 * (0xfed00000-0x100000000) holds the fb + secos carveouts, reserved below.
+	 * NOTE: LK also injects /memory into the FDT at boot, but our node must be
+	 * correct in case that injection does not apply to the mainline DTB.
+	 */
 	memory@40000000 {
 		device_type = "memory";
-		reg = <0 0x40000000 0 0x80000000>;
+		reg = <0x0 0x40000000 0x0 0xc0000000>,   /* 3 GB: 0x40000000-0x100000000 */
+		      <0x1 0x00000000 0x0 0x40000000>;   /* 1 GB: 0x100000000-0x140000000 */
 	};
 
 	chosen {
@@ -87,6 +96,34 @@
 			console-size = <0x20000>;
 			record-size = <0x8000>;
 			ecc-size = <16>;
+		};
+
+		/*
+		 * Platform reserved regions, copied from the LK-injected live FDT
+		 * (/proc/device-tree/reserved-memory on the running 3.18 build).
+		 * Statically pinned here so the mainline kernel never uses them even
+		 * if LK's dynamic FDT injection fails on our DTB. secos = ARM Trusted
+		 * Firmware BL31 + TEE — stomping it is the concrete mechanism behind
+		 * the "6.12 silent early hang" hypothesis, so no-map it explicitly.
+		 */
+		secos-reserved@ffa00000 {
+			reg = <0 0xffa00000 0 0x600000>;   /* BL31/TEE secure DRAM */
+			no-map;
+		};
+
+		fb-reserved@fed00000 {
+			reg = <0 0xfed00000 0 0xd00000>;   /* bootloader framebuffer */
+			no-map;
+		};
+
+		minirdump-reserved@444f0000 {
+			reg = <0 0x444f0000 0 0x10000>;    /* MTK mini crash dump */
+			no-map;
+		};
+
+		vcore-dvfs-reserved@5ffff000 {
+			reg = <0 0x5ffff000 0 0x2000>;     /* MTK vcore DVFS buffer */
+			no-map;
 		};
 	};
 
