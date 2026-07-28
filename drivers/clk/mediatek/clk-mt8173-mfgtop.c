@@ -31,7 +31,7 @@ static const struct mtk_gate_regs mfg_cg_regs = {
 };
 
 #define GATE_MFG(_id, _name, _parent, _shift, _flags)	\
-		GATE_MTK_FLAGS(_id, _name, _parent, &mfg_cg_regs, _shift, &mtk_clk_gate_ops_setclr, _flags)
+	GATE_MTK_FLAGS(_id, _name, _parent, &mfg_cg_regs, _shift, &mtk_clk_gate_ops_setclr, _flags)
 
 /* TODO: The block actually has dividers for the core and mem clocks. */
 static const struct mtk_gate mfg_clks[] = {
@@ -39,11 +39,6 @@ static const struct mtk_gate mfg_clks[] = {
 	GATE_MFG(CLK_MFG_MEM, "mfg_mem", "mem_mfg_in_sel", 1, CLK_SET_RATE_PARENT),
 	GATE_MFG(CLK_MFG_G3D, "mfg_g3d", "mfg_sel", 2, CLK_SET_RATE_PARENT),
 	GATE_MFG(CLK_MFG_26M, "mfg_26m", "clk26m", 3, 0),
-};
-
-static const struct mtk_clk_desc mfg_desc = {
-	.clks = mfg_clks,
-	.num_clks = ARRAY_SIZE(mfg_clks),
 };
 
 struct mt8173_mfgtop_data {
@@ -54,23 +49,19 @@ struct mt8173_mfgtop_data {
 	struct clk *clk_26m;
 };
 
-static const struct of_device_id of_match_clk_mt8173_mfgtop[] = {
-	{ .compatible = "mediatek,mt8173-mfgtop", .data = &mfg_desc },
-	{ /* sentinel */ }
-};
-MODULE_DEVICE_TABLE(of, of_match_clk_mt8173_mfgtop);
-
 /* Delay count in clock cycles */
 #define MFG_ACTIVE_POWER_CON0	0x24
  #define RST_B_DELAY_CNT	GENMASK(7, 0)	/* pwr_rst_b de-assert delay during power-up */
  #define CLK_EN_DELAY_CNT	GENMASK(15, 8)	/* CLK_DIS deassert delay during power-up */
  #define CLK_DIS_DELAY_CNT	GENMASK(23, 16)	/* CLK_DIS assert delay during power-down */
+ #define FORCE_ABORT		BIT(30)		/* write 1 to force abort a power event */
+ #define ACTIVE_PWRCTL_EN	BIT(31)		/* enable ACTIVE_POWER */
 
 #define MFG_ACTIVE_POWER_CON1	0x28
  #define PWR_ON_S_DELAY_CNT	GENMASK(7, 0)	/* pwr_on_s assert delay during power-up */
  #define ISO_DELAY_CNT		GENMASK(15, 8)	/* ISO assert delay during power-down */
  #define ISOOFF_DELAY_CNT	GENMASK(23, 16)	/* ISO de-assert delay during power-up */
- #define RST__DELAY_CNT		GENMASK(31, 24) /* pwr_rsb_b assert delay during power-down */
+ #define RST_DELAY_CNT		GENMASK(31, 24) /* pwr_rsb_b assert delay during power-down */
 
 static int clk_mt8173_mfgtop_power_on(struct generic_pm_domain *domain)
 {
@@ -86,12 +77,13 @@ static int clk_mt8173_mfgtop_power_on(struct generic_pm_domain *domain)
 	regmap_write(data->regmap, MFG_ACTIVE_POWER_CON0,
 		     FIELD_PREP(RST_B_DELAY_CNT, 77) |
 		     FIELD_PREP(CLK_EN_DELAY_CNT, 61) |
-		     FIELD_PREP(CLK_DIS_DELAY_CNT, 60));
+		     FIELD_PREP(CLK_DIS_DELAY_CNT, 60) |
+		     FIELD_PREP(ACTIVE_PWRCTL_EN, 0));
 	regmap_write(data->regmap, MFG_ACTIVE_POWER_CON1,
 		     FIELD_PREP(PWR_ON_S_DELAY_CNT, 11) |
 		     FIELD_PREP(ISO_DELAY_CNT, 68) |
 		     FIELD_PREP(ISOOFF_DELAY_CNT, 69) |
-		     FIELD_PREP(RST__DELAY_CNT, 77));
+		     FIELD_PREP(RST_DELAY_CNT, 77));
 
 	/* Magic numbers related to core switch sequence and delays */
 	regmap_write(data->regmap, 0xe0, 0x7a710184);
@@ -156,12 +148,8 @@ static int clk_mt8173_mfgtop_probe(struct platform_device *pdev)
 		goto put_of_node;
 	}
 
-	/* 26M is toggled by genpd in the noirq phase, where this device's runtime PM is off */
-	ret = mtk_clk_register_gates(dev, node, mfg_clks, CLK_MFG_26M,
+	ret = mtk_clk_register_gates(dev, node, mfg_clks, ARRAY_SIZE(mfg_clks),
 				     data->clk_data);
-	if (!ret)
-		ret = mtk_clk_register_gates(NULL, node, &mfg_clks[CLK_MFG_26M], 1,
-					     data->clk_data);
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to register clock gates\n");
 		goto put_pm_runtime;
@@ -169,7 +157,7 @@ static int clk_mt8173_mfgtop_probe(struct platform_device *pdev)
 
 	data->clk_26m = clk_hw_get_clk(data->clk_data->hws[CLK_MFG_26M], "26m");
 	if (IS_ERR(data->clk_26m)) {
-		dev_err_probe(dev, PTR_ERR(data->clk_26m), "Failed to get 26 MHz clock\n");
+		ret = dev_err_probe(dev, PTR_ERR(data->clk_26m), "Failed to get 26 MHz clock\n");
 		goto unregister_clks;
 	}
 
@@ -179,7 +167,7 @@ static int clk_mt8173_mfgtop_probe(struct platform_device *pdev)
 		goto put_26m_clk;
 	}
 
-	data->genpd.name = "mfg_apm";
+	data->genpd.name = "mfg-top";
 	data->genpd.power_on = clk_mt8173_mfgtop_power_on;
 	data->genpd.power_off = clk_mt8173_mfgtop_power_off;
 	ret = pm_genpd_init(&data->genpd, NULL, true);
@@ -214,7 +202,7 @@ put_26m_clk:
 unregister_clks:
 	mtk_clk_unregister_gates(mfg_clks, ARRAY_SIZE(mfg_clks), data->clk_data);
 put_pm_runtime:
-	pm_runtime_put(dev);
+	pm_runtime_put_sync(dev);
 put_of_node:
 	of_node_put(data->parent_pd.np);
 	return ret;
@@ -231,11 +219,18 @@ static void clk_mt8173_mfgtop_remove(struct platform_device *pdev)
 	of_clk_del_provider(node);
 	clk_put(data->clk_26m);
 	mtk_clk_unregister_gates(mfg_clks, ARRAY_SIZE(mfg_clks), data->clk_data);
+	of_node_put(data->parent_pd.np);
 }
+
+static const struct of_device_id of_match_clk_mt8173_mfgtop[] = {
+	{ .compatible = "mediatek,mt8173-mfgtop" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, of_match_clk_mt8173_mfgtop);
 
 static struct platform_driver clk_mt8173_mfgtop_drv = {
 	.probe = clk_mt8173_mfgtop_probe,
-	.remove_new = clk_mt8173_mfgtop_remove,
+	.remove = clk_mt8173_mfgtop_remove,
 	.driver = {
 		.name = "clk-mt8173-mfgtop",
 		.of_match_table = of_match_clk_mt8173_mfgtop,
