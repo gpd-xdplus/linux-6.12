@@ -77,22 +77,32 @@
 	};
 
 	/*
-	 * Persistent RAM console (ramoops) at the same address the platform
-	 * preserves across reset (shipped 3.18 ram_console @0x44400000). Captures
-	 * the kernel log into DRAM so a hung boot can be read back after reset via
-	 * /sys/fs/pstore/console-ramoops. CAVEAT: only survives a WARM reset
-	 * (watchdog/soft reboot). A cold power-hold cuts the PMIC and clears DRAM,
-	 * so this does NOT help an early hang that needs a physical power-off —
-	 * for that, UART is the only live witness.
+	 * Persistent RAM console (ramoops), deliberately NOT at 0x44400000.
+	 * That address belongs to the shipped 3.18 ram_console, whose init at
+	 * console_initcall memset_io()s the buffer the moment its 'DBRR' signature
+	 * does not match. ramoops writes a different format, so booting the
+	 * known-good kernel to read pstore would zero it before userspace exists.
+	 * Sharing 0x44400000 only works for the mtk_ramlog patch, which writes the
+	 * DBRR format on purpose so 3.18 saves it to /proc/last_kmsg instead.
+	 *
+	 * 0x44500000 clears that, and the mini crash dump header at 0x444f0000.
+	 *
+	 * Read it back either by peeking DRAM through the preloader with the
+	 * device still hung, which needs no kernel at all, or after a warm reset.
+	 * The second route additionally needs a matching no-map reservation in
+	 * the 3.18 device tree, or that kernel's allocator will reuse the pages.
+	 *
+	 * Whether a cold power-hold clears DRAM is asserted everywhere but has
+	 * never been measured; treat a cold-cycle harvest as unproven, not lost.
 	 */
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
 
-		ramoops@44400000 {
+		ramoops@44500000 {
 			compatible = "ramoops";
-			reg = <0 0x44400000 0 0x40000>;
+			reg = <0 0x44500000 0 0x40000>;
 			console-size = <0x20000>;
 			record-size = <0x8000>;
 			ecc-size = <16>;
