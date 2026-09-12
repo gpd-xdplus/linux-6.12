@@ -269,6 +269,34 @@
 	};
 };
 
+/*
+ * Secondary CPUs: this BL31 leaves MTCMOS power to the kernel, so the PSCI
+ * wrapper "mt-boot" (drivers/soc/mediatek/mtk-mt8173-mtboot.c) is used.
+ */
+&cpu0 {
+	enable-method = "mt-boot";
+};
+
+&cpu1 {
+	enable-method = "mt-boot";
+};
+
+&cpu2 {
+	enable-method = "mt-boot";
+};
+
+&cpu3 {
+	enable-method = "mt-boot";
+};
+
+&{/soc} {
+	/* MCUCFG (CA15L_MISCDBG) is not in mt8173.dtsi; mt-boot needs it. */
+	mcucfg: syscon@10200000 {
+		compatible = "mediatek,mt8173-mcucfg", "syscon";
+		reg = <0 0x10200000 0 0x1000>;
+	};
+};
+
 &uart0 {
 	status = "okay";
 };

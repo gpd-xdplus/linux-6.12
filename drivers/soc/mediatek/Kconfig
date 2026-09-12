@@ -34,6 +34,16 @@ config MTK_INFRACFG
 	  INFRACFG controller contains various infrastructure registers not
 	  directly associated to any device.
 
+config MTK_MTBOOT
+	bool "MediaTek MT8173 mt-boot CPU enable-method"
+	depends on ARM64 && SMP
+	select MTK_INFRACFG
+	select REGMAP
+	help
+	  PSCI CPU_ON wrapped with kernel-side SPM MTCMOS power control, for
+	  boards whose BL31 does not power the target core itself. Selected
+	  by "enable-method = \"mt-boot\"" in the cpu nodes.
+
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
 	depends on RESET_CONTROLLER
