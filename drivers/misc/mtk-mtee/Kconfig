@@ -1,0 +1,7 @@
+config MTK_IN_HOUSE_TEE_SUPPORT
+	bool "MediaTek in-house TEE (MTEE) client driver"
+	depends on ARM64 && OF && HAVE_ARM_SMCCC
+	help
+	  Kernel half of MediaTek's in-house TEE (KREE). Exposes /dev/trustzone
+	  for libtz_uree and runs the REE services the TEE calls back for.
+	  Needed on the GPD XD+ for the keymaster/gatekeeper trustlets.

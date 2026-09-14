@@ -135,6 +135,16 @@
 			reg = <0 0x5ffff000 0 0x2000>;     /* MTK vcore DVFS buffer */
 			no-map;
 		};
+
+		/*
+		 * MTEE call window. The TEE is handed kernel virtual addresses and
+		 * the vendor 3.18 kernel's linear map put this physical range at
+		 * 0xffffffc021000000; the mtee driver aliases it there itself.
+		 */
+		mtee-window@61000000 {
+			reg = <0 0x61000000 0 0x200000>;
+			no-map;
+		};
 	};
 
 	/* Backlight: the XD+ uses a PWM-controlled backlight */
@@ -899,10 +909,21 @@
 /* USB: micro-USB OTG */
 &ssusb {
 	status = "okay";
-	/*
-	 * TODO: wire USB OTG/IDDIG. The BSP uses GPIO16 for ID detection.
-	 * Mainline MT8173 USB driver should handle this via DT.
+	/* Peripheral only for now: adb is the bring-up witness and no IDDIG
+	 * or extcon is wired yet, so OTG auto-role would never pick device.
 	 */
+	dr_mode = "peripheral";
+};
+
+/* MediaTek in-house TEE: the keymaster/gatekeeper trustlets live behind it
+ * and the FBE device key is wrapped by it. Node matches the vendor 3.18 DT.
+ */
+/ {
+	mtee {
+		compatible = "mediatek,mtee";
+		clocks = <&pericfg CLK_PERI_SPI0>;
+		clock-names = "SPI0";
+	};
 };
 
 /* GPU: already configured in mt8173.dtsi via the Chen-Yu Tsai patch.
