@@ -492,9 +492,20 @@
 		reg = <0x6b>;
 		interrupt-parent = <&pio>;
 		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
-		ti,battery-regulation-voltage = <4200000>;
+		/*
+		 * Values from the vendor bq25892 driver's init, which the
+		 * mainline driver requires all of or refuses to probe.
+		 * The cell is marked 3.8 V nominal, so it is high-voltage
+		 * Li-ion and charges to 4.35 V, which is what the vendor's
+		 * VREG register value works out to. 4.2 V would undercharge it.
+		 */
+		ti,battery-regulation-voltage = <4352000>;
 		ti,charge-current = <2000000>;
 		ti,termination-current = <128000>;
+		ti,precharge-current = <512000>;
+		ti,minimum-sys-voltage = <3500000>;
+		ti,boost-voltage = <5000000>;
+		ti,boost-max-current = <1200000>;
 		status = "okay";
 	};
 };
@@ -663,6 +674,26 @@
 			#gpio-cells = <2>;
 		};
 
+		rtc {
+			compatible = "mediatek,mt6397-rtc";
+		};
+
+		/*
+		 * The power key hangs off the PMIC, not the GPIO controller that
+		 * carries the gamepad buttons. Without this there is no way to
+		 * power the device down by hand.
+		 */
+		keys {
+			compatible = "mediatek,mt6397-keys";
+			mediatek,long-press-mode = <1>;
+			power-off-time-sec = <0>;
+
+			power {
+				linux,keycodes = <KEY_POWER>;
+				wakeup-source;
+			};
+		};
+
 		regulators {
 			compatible = "mediatek,mt6397-regulator";
 
@@ -824,12 +855,20 @@
 };
 
 /* CPU OPP table: A53 (cpu0/1) uses MT6397, A72 (cpu2/3) uses DA9212 */
+/*
+ * cpu0/cpu1 are the A53s and run off vpca7 with vsramca7 beside it. They were
+ * pointed at vpca15, the A72 rail, with no sram-supply at all: inert only
+ * while cpufreq is idle, but little-cluster scaling would have driven the big
+ * cluster's voltage.
+ */
 &cpu0 {
-	proc-supply = <&mt6397_vpca15_reg>;
+	proc-supply = <&mt6397_vpca7_reg>;
+	sram-supply = <&mt6397_vsramca7_reg>;
 };
 
 &cpu1 {
-	proc-supply = <&mt6397_vpca15_reg>;
+	proc-supply = <&mt6397_vpca7_reg>;
+	sram-supply = <&mt6397_vsramca7_reg>;
 };
 
 &cpu2 {
