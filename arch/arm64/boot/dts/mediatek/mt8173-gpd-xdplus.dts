@@ -158,6 +158,43 @@
 		default-brightness-level = <8>;
 	};
 
+	/*
+	 * The board has no fuel gauge, so capacity is estimated from the
+	 * voltage the charger reports.
+	 *
+	 * ⚠ This OCV table is a generic 4.35 V Li-ion curve, not a measurement
+	 * of this pack. It is good enough to show a plausible charge level and
+	 * no better; refine it from a logged discharge against the vendor
+	 * kernel's own gauge, which reports capacity and voltage together.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4352000>;
+		charge-full-design-microamp-hours = <6000000>;
+		ocv-capacity-celsius = <20>;
+		ocv-capacity-table-0 =
+			<4352000 100>, <4260000 95>, <4200000 90>,
+			<4150000 85>, <4110000 80>, <4070000 75>,
+			<4030000 70>, <3990000 65>, <3950000 60>,
+			<3910000 55>, <3870000 50>, <3840000 45>,
+			<3810000 40>, <3790000 35>, <3770000 30>,
+			<3750000 25>, <3730000 20>, <3700000 15>,
+			<3670000 10>, <3600000 5>, <3400000 0>;
+	};
+
+	xdplus_battery: battery-gauge {
+		compatible = "gpd,xdplus-battery";
+		gpd,charger = <&bq25892>;
+		monitored-battery = <&battery>;
+		/*
+		 * Parked: the driver builds and the charger lookup is sound,
+		 * but enabling the node stops the boot reaching userspace and
+		 * the step has not been isolated yet.
+		 */
+		status = "disabled";
+	};
+
 	/* 3.3V panel power */
 	panel_fixed_3v3: regulator-panel-3v3 {
 		compatible = "regulator-fixed";
@@ -453,10 +490,21 @@
 	 * exposed. 0x26 is used by MSA3xx / DA311 / others; msa300 is a GUESS.
 	 * TODO: identify chip (WHO_AM_I on 0x26) before enabling.
 	 */
+	/*
+	 * Confirmed MSA300: it is the only accelerometer the vendor kernel
+	 * compiles. Mainline has no msa300 driver, but msa311's register map
+	 * matches the vendor one (range 0x0f, ODR 0x10, power 0x11, data from
+	 * 0x02) and that driver only warns on an unexpected part ID, naming
+	 * itself msa311-<partid>, so it reports what the part actually is.
+	 */
 	msa300: accelerometer@26 {
-		compatible = "memsensing,msa300";
+		compatible = "memsensing,msa311";
 		reg = <0x26>;
-		status = "disabled";
+		/*
+		 * No vdd/vio supplies: the BSP names none, and the driver's
+		 * dummy-regulator warning is cosmetic while the part works.
+		 * Guessing a rail here is how the A53 brown-out happened.
+		 */
 	};
 
 	/*
@@ -538,6 +586,17 @@
 	 * panel's backlight phandle to &lp8557 once i2c4 + panel are confirmed.
 	 * TODO: enable and re-point panel backlight after live verify.
 	 */
+	/*
+	 * Board temperature sensor, reading the board rather than the SoC die
+	 * that the cpu-thermal zone covers. The BSP i2c map also lists 0x71
+	 * and 0x72, but neither is populated: both answer "error writing
+	 * config register" and only this one probes.
+	 */
+	tmp103_0: temperature-sensor@70 {
+		compatible = "ti,tmp103";
+		reg = <0x70>;
+	};
+
 	lp8557: backlight-led@2c {
 		compatible = "ti,lp8557";
 		reg = <0x2c>;

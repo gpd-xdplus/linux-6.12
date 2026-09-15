@@ -1036,6 +1036,12 @@ static int bq25890_power_supply_init(struct bq25890_device *bq)
 
 	psy_cfg.supplied_to = bq25890_charger_supplied_to;
 	psy_cfg.num_supplicants = ARRAY_SIZE(bq25890_charger_supplied_to);
+	/*
+	 * Without the node, the registered supply has no of_node and nothing
+	 * can name this charger in its own "power-supplies" phandle: the
+	 * lookup matches on of_node and would defer forever.
+	 */
+	psy_cfg.fwnode = dev_fwnode(bq->dev);
 
 	bq->charger = devm_power_supply_register(bq->dev, &bq->desc, &psy_cfg);
 

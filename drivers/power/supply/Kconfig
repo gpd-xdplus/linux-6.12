@@ -263,6 +263,14 @@ config MANAGER_SBS
 	  This driver can also be built as a module. If so, the module will be
 	  called sbs-manager.
 
+config BATTERY_XDPLUS
+	tristate "GPD XD+ voltage-derived battery gauge"
+	depends on OF
+	help
+	  Say Y here to enable a battery gauge for the GPD XD+, which has a
+	  charger but no fuel gauge. Capacity is estimated from the voltage
+	  the charger reports, against the OCV table in the battery node.
+
 config BATTERY_BQ27XXX
 	tristate "BQ27xxx battery driver"
 	help
