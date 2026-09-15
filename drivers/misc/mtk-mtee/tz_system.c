@@ -283,8 +283,10 @@ static u32 tz_smc(u32 handle, u32 op, u32 types, struct tz_slot *s)
 		}
 		sret = tz_ree_service(res.a2, s->ree);
 
+		/* A failing op repeats at ~250 Hz and floods the only log a
+		 * hung boot leaves behind, so rate-limit it. */
 		if (tz_trace && res.a2 != 2)
-			pr_info("ree op=%lu -> %#x\n", res.a2, sret);
+			pr_info_ratelimited("ree op=%lu -> %#x\n", res.a2, sret);
 
 		tz_smc_318(SMC_MTEE_SERVICE_CALL, sret, res.a2, res.a3,
 			   0, 0, s, &res);

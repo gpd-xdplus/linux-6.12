@@ -602,7 +602,11 @@
 	#size-cells = <0>;
 
 	panel@0 {
-		compatible = "himax,hx8392a";
+		/*
+		 * Not a Himax part: the vendor LCM's init table opens with the
+		 * 0xff 98 81 page select, which is Ilitek ILI9881.
+		 */
+		compatible = "gpd,xdplus-panel";
 		reg = <0>;
 		power-supply = <&panel_fixed_3v3>;
 		reset-gpios = <&pio 127 GPIO_ACTIVE_LOW>;
