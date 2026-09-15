@@ -836,7 +836,10 @@ int binder_alloc_mmap_handler(struct binder_alloc *alloc,
 
 	alloc->buffer = vma->vm_start;
 
-	alloc->pages = kvcalloc(alloc->buffer_size / PAGE_SIZE,
+	/* Slab only: the freelist derives the NUMA node from these entries
+	 * with virt_to_page(), which is meaningless for vmalloc memory.
+	 */
+	alloc->pages = kcalloc(alloc->buffer_size / PAGE_SIZE,
 				sizeof(alloc->pages[0]),
 				GFP_KERNEL);
 	if (alloc->pages == NULL) {
