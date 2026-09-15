@@ -23,6 +23,9 @@
 #define pr_fmt(fmt) "mtee: " fmt
 
 #include <linux/arm-smccc.h>
+#include <linux/preempt.h>
+#include <linux/pgtable.h>
+#include <asm/tlbflush.h>
 #include <linux/module.h>
 #include <linux/types.h>
 #include <linux/mm.h>
@@ -44,6 +47,8 @@
 
 #define SMC_MTEE_SERVICE_CALL	0x32000008
 #define SMC_UNK			0xffffffff
+/* A REE service loop that never completes is a firmware misread, not work. */
+#define TZ_REE_LOOP_MAX		(1 << 22)
 
 /* The reserved "mtee-window" node in the DTS, and where the vendor 3.18
  * kernel (39-bit VA, PAGE_OFFSET 0xffffffc000000000, DRAM at 0x40000000)
@@ -55,10 +60,16 @@
 #define TZ_WIN_VIRT		(TZ_WIN_PHYS + TZ_318_LINEAR_DELTA)
 
 /* One call's worth of TEE-visible memory */
+/* The SMC runs with SP_EL1 = &ree - 0x40: the dispatcher hands the TEE the
+ * caller's SP_EL1, and under the vendor kernel the REE buffer sits at
+ * sp+0x40 with the params in the caller's frame just above it.
+ */
 struct tz_slot {
-	u8 ree[REE_SERVICE_BUFFER_SIZE];
-	MTEEC_PARAM param[4];
 	u8 bounce[4][TEE_PARAM_MEM_LIMIT];
+	u8 stack[SZ_8K];
+	u8 ree[REE_SERVICE_BUFFER_SIZE] __aligned(64);
+	MTEEC_PARAM param[4];
+	u8 frame[256];
 } __aligned(64);
 
 #define TZ_SLOT_SIZE		ALIGN(sizeof(struct tz_slot), SZ_32K)
@@ -68,7 +79,7 @@ static struct tz_slot *tz_win;
 static DECLARE_BITMAP(tz_slot_used, 64);
 static DEFINE_SPINLOCK(tz_slot_lock);
 
-static bool tz_trace;
+static bool tz_trace = true;
 module_param_named(trace, tz_trace, bool, 0644);
 
 static struct tz_slot *tz_slot_get(void)
@@ -103,12 +114,40 @@ static void tz_slot_put(struct tz_slot *s)
 	spin_unlock_irqrestore(&tz_slot_lock, flags);
 }
 
-/* Raw kernel page-table mapping at a chosen VA. create_pgd_mapping()
- * refuses init_mm, and the vmalloc allocator cannot hand out a fixed
- * address, so use the helper the ioremap path itself is built on.
+/* Raw kernel page-table mapping at a chosen VA, as one 2 MB block: the
+ * vendor kernel's linear map is block-mapped, and the firmware may walk
+ * our tables expecting a level-2 leaf where it finds one there.
  */
-int vmap_page_range(unsigned long addr, unsigned long end,
-		    phys_addr_t phys_addr, pgprot_t prot);
+static int tz_window_map(void)
+{
+	unsigned long va = TZ_WIN_VIRT;
+	pgd_t *pgd = pgd_offset_k(va);
+	p4d_t *p4d = p4d_alloc(&init_mm, pgd, va);
+	pud_t *pud;
+	pmd_t *pmd;
+
+	BUILD_BUG_ON(TZ_WIN_SIZE != PMD_SIZE);
+	BUILD_BUG_ON(TZ_WIN_VIRT & ~PMD_MASK);
+	if (!p4d)
+		return -ENOMEM;
+	pud = pud_alloc(&init_mm, p4d, va);
+	if (!pud)
+		return -ENOMEM;
+	pmd = pmd_alloc(&init_mm, pud, va);
+	if (!pmd)
+		return -ENOMEM;
+	if (!pmd_none(*pmd))
+		return -EEXIST;
+	/* Normal cacheable memory: the TEE maps the same DRAM cacheable and
+	 * both sides must see one coherent copy of the request buffers.
+	 */
+	if (!pmd_set_huge(pmd, TZ_WIN_PHYS, PAGE_KERNEL))
+		return -EINVAL;
+	flush_tlb_kernel_range(va, va + TZ_WIN_SIZE);
+	pr_info("call window pmd %#llx leaf=%d\n",
+		(unsigned long long)pmd_val(*pmd), pmd_leaf(*pmd));
+	return 0;
+}
 
 int tz_window_init(void)
 {
@@ -116,8 +155,7 @@ int tz_window_init(void)
 
 	BUILD_BUG_ON(TZ_NSLOTS > 64);
 
-	ret = vmap_page_range(TZ_WIN_VIRT, TZ_WIN_VIRT + TZ_WIN_SIZE,
-			      TZ_WIN_PHYS, PAGE_KERNEL);
+	ret = tz_window_map();
 	if (ret) {
 		pr_err("call window map failed: %d\n", ret);
 		return ret;
@@ -172,26 +210,84 @@ static const KREE_REE_Service_Func ree_service_funcs[] = {
 
 #define ree_service_funcs_num ARRAY_SIZE(ree_service_funcs)
 
+/* Issue the SMC the way the vendor kernel's call looks from EL3: FIQ
+ * masked, and SP_EL1 inside the slot next to the buffers. IRQs are masked
+ * too so nothing runs on the slot stack but the SMC itself.
+ */
+static void tz_smc_318(unsigned long a0, unsigned long a1, unsigned long a2,
+		       unsigned long a3, unsigned long a4, unsigned long a5,
+		       struct tz_slot *s, struct arm_smccc_res *res)
+{
+	register unsigned long x0 asm("x0") = a0;
+	register unsigned long x1 asm("x1") = a1;
+	register unsigned long x2 asm("x2") = a2;
+	register unsigned long x3 asm("x3") = a3;
+	register unsigned long x4 asm("x4") = a4;
+	register unsigned long x5 asm("x5") = a5;
+	unsigned long stk = (unsigned long)s->ree - 0x40;
+	u64 tcr, tcr318;
+
+	preempt_disable();
+	asm volatile("msr daifset, #1" ::: "memory");
+	asm volatile("mrs %0, tcr_el1" : "=r"(tcr));
+	tcr318 = tcr & ~((1UL << 22) | (1UL << 38));
+	asm volatile("msr tcr_el1, %0; isb" :: "r"(tcr318) : "memory");
+	asm volatile(
+		"mov	x9, sp\n\t"
+		"mov	sp, %6\n\t"
+		"str	x9, [sp, #-16]!\n\t"
+		"smc	#0\n\t"
+		"ldr	x9, [sp], #16\n\t"
+		"mov	sp, x9\n\t"
+		: "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+		: "r"(x4), "r"(x5), "r"(stk)
+		: "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
+		  "x15", "x16", "x17", "memory");
+	asm volatile("msr tcr_el1, %0; isb" :: "r"(tcr) : "memory");
+	asm volatile("msr daifclr, #1" ::: "memory");
+	preempt_enable();
+	res->a0 = x0;
+	res->a1 = x1;
+	res->a2 = x2;
+	res->a3 = x3;
+}
+
 static u32 tz_smc(u32 handle, u32 op, u32 types, struct tz_slot *s)
 {
 	struct arm_smccc_res res;
+	int loops = 0;
 
 	if (tz_trace)
-		pr_info("smc h=%#x cmd=%u types=%#x\n", handle, op, types);
+		pr_info("smc h=%#x cmd=%u types=%#x param %px ree %px cpu %d\n",
+			handle, op, types, s->param, s->ree, smp_processor_id());
 
-	arm_smccc_smc(SMC_MTEE_SERVICE_CALL, handle, op, types,
-		      (unsigned long)s->param, (unsigned long)s->ree,
-		      0, 0, &res);
+	tz_smc_318(SMC_MTEE_SERVICE_CALL, handle, op, types,
+		   (unsigned long)s->param, (unsigned long)s->ree, s, &res);
+
+	if (tz_trace) {
+		pr_info("smc ret a0=%#lx a1=%#lx a2=%#lx a3=%#lx\n",
+			res.a0, res.a1, res.a2, res.a3);
+	}
 
 	while (res.a1 != 0 && res.a0 != SMC_UNK) {
 		/* REE service requested: a2 is the op, data in the buffer */
-		u32 sret = tz_ree_service(res.a2, s->ree);
+		u32 sret;
 
-		if (tz_trace)
+		if ((++loops & 4095) == 0)
+			pr_warn("smc h=%#x cmd=%u: %d REE rounds, last op %lu\n",
+				handle, op, loops, res.a2);
+		if (loops > TZ_REE_LOOP_MAX) {
+			pr_err("smc h=%#x cmd=%u: REE loop runaway, a0=%#lx a1=%#lx a2=%#lx a3=%#lx\n",
+			       handle, op, res.a0, res.a1, res.a2, res.a3);
+			return TZ_RESULT_ERROR_GENERIC;
+		}
+		sret = tz_ree_service(res.a2, s->ree);
+
+		if (tz_trace && res.a2 != 2)
 			pr_info("ree op=%lu -> %#x\n", res.a2, sret);
 
-		arm_smccc_smc(SMC_MTEE_SERVICE_CALL, sret, res.a2, res.a3,
-			      0, 0, 0, 0, &res);
+		tz_smc_318(SMC_MTEE_SERVICE_CALL, sret, res.a2, res.a3,
+			   0, 0, s, &res);
 	}
 
 	if (tz_trace)

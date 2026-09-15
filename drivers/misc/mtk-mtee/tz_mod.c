@@ -14,6 +14,8 @@
 #define pr_fmt(fmt) "mtee: " fmt
 
 #include <linux/module.h>
+#include <linux/sched/debug.h>
+#include <asm/sysreg.h>
 #include <linux/init.h>
 #include <linux/types.h>
 #include <linux/kernel.h>
@@ -40,6 +42,10 @@
 #include "trustzone/kree/tz_irq.h"
 #include "trustzone/tz_cross/ta_mem.h"
 #include "kree_int.h"
+#include "tz_counter.h"
+int tz_gcpu_init_done(void);
+#include "tz_secure_clock.h"
+#include <linux/kthread.h>
 #include "tz_cross/ta_pm.h"
 
 #define TZ_DEVNAME "mtk_tz"
@@ -143,6 +149,10 @@ static long _map_user_pages(struct MTIOMMU_PIN_RANGE_T *pinRange,
 	if ((uaddr == 0) || (size == 0))
 		return -EFAULT;
 
+	/* Android's allocator tags heap pointers in the top byte once the
+	 * kernel supports tagged addresses; the VMA walk needs them bare.
+	 */
+	uaddr = untagged_addr(uaddr);
 	pinRange->start = (void *)uaddr;
 	pinRange->size = size;
 
@@ -162,19 +172,46 @@ static long _map_user_pages(struct MTIOMMU_PIN_RANGE_T *pinRange,
 		res = -EFAULT;
 		goto out;
 	}
-	if (vma->vm_flags & (VM_IO | VM_PFNMAP)) {
-		/* The vendor code followed raw pfns here; no client on this
-		 * device registers device memory, so refuse instead.
+	if (!(vma->vm_flags & (VM_IO | VM_PFNMAP))) {
+		pinRange->isPage = 1;
+		res = pin_user_pages(uaddr, nr_pages, gup_flags, pages);
+	} else {
+		/* pfn-mapped memory (ION and the like): record raw pfns, no
+		 * page structs to hold. The buffer's owner keeps it alive.
 		 */
-		res = -EFAULT;
-		goto out;
+		unsigned long *pfns = (void *)pages;
+
+		pinRange->isPage = 0;
+		res = 0;
+		do {
+			while (res < nr_pages &&
+			       uaddr + PAGE_SIZE <= vma->vm_end) {
+				struct follow_pfnmap_args args = {
+					.vma = vma, .address = uaddr,
+				};
+
+				j = follow_pfnmap_start(&args);
+				if (j) {
+					res = j;
+					goto out;
+				}
+				pfns[res] = args.pfn;
+				follow_pfnmap_end(&args);
+				uaddr += PAGE_SIZE;
+				res++;
+			}
+			if (res >= nr_pages || uaddr < vma->vm_end)
+				break;
+			vma = find_vma_intersection(current->mm, uaddr,
+						    uaddr + 1);
+		} while (vma && vma->vm_flags & (VM_IO | VM_PFNMAP));
 	}
-	pinRange->isPage = 1;
-	res = pin_user_pages(uaddr, nr_pages, gup_flags, pages);
  out:
 	mmap_read_unlock(current->mm);
 	if (res < 0) {
-		pr_warn("_map_user_pages error = %d\n", res);
+		pr_warn("_map_user_pages error = %d (uaddr %#lx size %u flags %#lx)\n",
+			res, pinRange ? (unsigned long)pinRange->start : 0, size,
+			vma ? (unsigned long)vma->vm_flags : 0);
 		goto out_free;
 	}
 
@@ -738,10 +775,20 @@ static long __tz_reg_sharedmem(struct file *file, unsigned long arg,
 		goto client_regshm_mapfail_2;
 	}
 	map_p[0] = pin->nrPages;
-	page = (struct page **)pin->pageArray;
-	for (i = 0; i < pin->nrPages; i++)
-		map_p[1 + i] = PFN_PHYS(page_to_pfn(page[i]));
+	if (pin->isPage) {
+		page = (struct page **)pin->pageArray;
+		for (i = 0; i < pin->nrPages; i++)
+			map_p[1 + i] = PFN_PHYS(page_to_pfn(page[i]));
+	} else {
+		unsigned long *pfns = (unsigned long *)pin->pageArray;
 
+		for (i = 0; i < pin->nrPages; i++)
+			map_p[1 + i] = PFN_PHYS(pfns[i]);
+	}
+
+	pr_info("reg_sharedmem: %u pages, pa[0]=%#llx pa[last]=%#llx isPage=%u\n",
+		pin->nrPages, (unsigned long long)map_p[1],
+		(unsigned long long)map_p[pin->nrPages], pin->isPage);
 	ret = kree_register_sharedmem(session, &mem_handle, pin->start,
 				      pin->size, (void *)map_p, tag);
 	if (ret != TZ_RESULT_SUCCESS) {
@@ -961,6 +1008,61 @@ static const struct dev_pm_ops tz_pm_ops = {
 static struct class *pTzClass;
 static struct device *pTzDevice;
 
+/* Bring-up watcher: the first SMC has hung once with every other CPU
+ * alive, so a CPU other than the caller's reports the pending call.
+ */
+static struct task_struct *tz_init_task;
+static int tz_init_cpu;
+
+static int tz_other_cpu(void)
+{
+	int cpu = cpumask_next(tz_init_cpu, cpu_online_mask);
+
+	return cpu < nr_cpu_ids ? cpu : cpumask_first(cpu_online_mask);
+}
+
+static void tz_init_watch(struct work_struct *w)
+{
+	pr_warn("init: SYS_INIT still pending after 5 s, caller cpu %d, watcher cpu %d\n",
+		tz_init_cpu, smp_processor_id());
+	sched_show_task(tz_init_task);
+}
+static DECLARE_DELAYED_WORK(tz_init_watch_work, tz_init_watch);
+
+static long tz_init_on_cpu0(void *arg)
+{
+	return KREE_InitTZ();
+}
+
+/* SYS_INIT itself, done once. The vendor kernel issues it at 0.3 s from
+ * arch_initcall, before any other driver has touched the SoC; ours ran
+ * from the platform probe seconds later. Keep it as early as 3.18's.
+ */
+static TZ_RESULT tz_sys_init_result = TZ_RESULT_ERROR_GENERIC;
+static bool tz_sys_init_done;
+
+static TZ_RESULT tz_sys_init_once(void)
+{
+	int ret;
+
+	if (tz_sys_init_done)
+		return tz_sys_init_result;
+	tz_sys_init_done = true;
+
+	ret = tz_window_init();
+	if (ret)
+		return TZ_RESULT_ERROR_GENERIC;
+
+	pr_info("init: SMC into the TEE from cpu %d at EL%lu\n",
+		smp_processor_id(), read_sysreg(CurrentEL) >> 2);
+	tz_init_task = current;
+	tz_init_cpu = smp_processor_id();
+	schedule_delayed_work_on(tz_other_cpu(), &tz_init_watch_work, 5 * HZ);
+	tz_sys_init_result = work_on_cpu(0, tz_init_on_cpu0, NULL);
+	cancel_delayed_work_sync(&tz_init_watch_work);
+	return tz_sys_init_result;
+}
+
 static int mtee_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -994,12 +1096,7 @@ static int mtee_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	ret = tz_window_init();
-	if (ret)
-		return ret;
-
-	pr_info("init: SMC into the TEE\n");
-	tzret = KREE_InitTZ();
+	tzret = tz_sys_init_once();
 	if (tzret != TZ_RESULT_SUCCESS) {
 		pr_err("TZ init failed: %d (%s)\n", (int)tzret,
 		       TZ_GetErrorString(tzret));
@@ -1009,6 +1106,13 @@ static int mtee_probe(struct platform_device *pdev)
 
 	kree_irq_init();
 	kree_pm_init();
+
+	/* The vendor kernel keeps these two helpers running beside the TEE:
+	 * a monotonic-counter heartbeat and the secure-clock updater.
+	 */
+	kthread_run(update_counter_thread, NULL, "update_tz_counter");
+	kthread_run(update_securetime_thread_gb, NULL, "update_securetime_gb");
+	tz_gcpu_init_done();
 
 	pTzClass = class_create(TZ_DEV_NAME);
 	if (IS_ERR(pTzClass)) {
@@ -1040,6 +1144,7 @@ static struct platform_driver tz_driver = {
 
 static int __init tz_client_init(void)
 {
+	tz_sys_init_once();
 	return platform_driver_register(&tz_driver);
 }
 arch_initcall(tz_client_init);
