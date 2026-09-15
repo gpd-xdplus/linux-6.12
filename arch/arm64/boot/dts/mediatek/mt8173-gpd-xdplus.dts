@@ -667,6 +667,10 @@
 				regulator-min-microvolt = < 700000>;
 				regulator-max-microvolt = <1350000>;
 				regulator-ramp-delay = <12500>;
+				/* Little-cluster core and SRAM rails. No DT consumer names
+				 * them, so the regulator core's unused cleanup switches them
+				 * off 30 s after boot and the running CPUs brown out. */
+				regulator-always-on;
 			};
 
 			mt6397_vsramca15_reg: buck_vsramca15 {
@@ -682,6 +686,10 @@
 				regulator-min-microvolt = < 700000>;
 				regulator-max-microvolt = <1350000>;
 				regulator-ramp-delay = <12500>;
+				/* Little-cluster core and SRAM rails. No DT consumer names
+				 * them, so the regulator core's unused cleanup switches them
+				 * off 30 s after boot and the running CPUs brown out. */
+				regulator-always-on;
 			};
 
 			mt6397_vcore_reg: buck_vcore {
