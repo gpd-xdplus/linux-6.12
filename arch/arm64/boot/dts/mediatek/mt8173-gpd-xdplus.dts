@@ -59,8 +59,11 @@
 	 */
 	memory@40000000 {
 		device_type = "memory";
-		reg = <0x0 0x40000000 0x0 0xc0000000>,   /* 3 GB: 0x40000000-0x100000000 */
-		      <0x1 0x00000000 0x0 0x40000000>;   /* 1 GB: 0x100000000-0x140000000 */
+		/* Only the bank below 4 GB: the vendor kernel runs in one 32-bit
+		 * DMA zone and the TEE and the blobs take 32-bit physical
+		 * addresses; the 1 GB at 0x100000000 is deliberately left out.
+		 */
+		reg = <0x0 0x40000000 0x0 0xc0000000>;
 	};
 
 	chosen {
@@ -297,6 +300,50 @@
 
 &cpu3 {
 	enable-method = "mt-boot";
+};
+
+/* MT8176: the little cluster has four A53s; the mainline dtsi knows two. */
+&{/cpus} {
+	cpu4: cpu@2 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x002>;
+		enable-method = "mt-boot";
+		cpu-idle-states = <&CPU_SLEEP_0>;
+		#cooling-cells = <2>;
+		dynamic-power-coefficient = <263>;
+		clocks = <&infracfg CLK_INFRA_CA53SEL>,
+			 <&apmixedsys CLK_APMIXED_MAINPLL>;
+		clock-names = "cpu", "intermediate";
+		operating-points-v2 = <&cluster0_opp>;
+		capacity-dmips-mhz = <740>;
+		proc-supply = <&mt6397_vpca15_reg>;
+	};
+
+	cpu5: cpu@3 {
+		device_type = "cpu";
+		compatible = "arm,cortex-a53";
+		reg = <0x003>;
+		enable-method = "mt-boot";
+		cpu-idle-states = <&CPU_SLEEP_0>;
+		#cooling-cells = <2>;
+		dynamic-power-coefficient = <263>;
+		clocks = <&infracfg CLK_INFRA_CA53SEL>,
+			 <&apmixedsys CLK_APMIXED_MAINPLL>;
+		clock-names = "cpu", "intermediate";
+		operating-points-v2 = <&cluster0_opp>;
+		capacity-dmips-mhz = <740>;
+		proc-supply = <&mt6397_vpca15_reg>;
+	};
+};
+
+&{/cpus/cpu-map/cluster0} {
+	core2 {
+		cpu = <&cpu4>;
+	};
+	core3 {
+		cpu = <&cpu5>;
+	};
 };
 
 &{/soc} {
