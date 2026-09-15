@@ -587,6 +587,14 @@
 	vqmmc-supply = <&mt6397_vmc_reg>;
 };
 
+/*
+ * DSI0's "hs" clock is the MIPI TX PLL, which mt8173.dtsi leaves disabled.
+ * Without this the DSI probe fails at devm_clk_get(dev, "hs").
+ */
+&mipi_tx0 {
+	status = "okay";
+};
+
 /* DSI0: panel (720x1280 DSI, HX8392a) */
 &dsi0 {
 	status = "okay";
