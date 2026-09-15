@@ -718,6 +718,13 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
 
 	mtk_dsi_reset_engine(dsi);
+	/*
+	 * The engine reset does not clear DSI_MODE_CTRL, so a bootloader that
+	 * left the DSI in video mode makes the first host transfer wait for a
+	 * VM_DONE that no running stream will ever raise. Nothing is streaming
+	 * at this point by definition: refcount just went 0 -> 1.
+	 */
+	mtk_dsi_set_cmd_mode(dsi);
 	mtk_dsi_phy_timconfig(dsi);
 
 	mtk_dsi_ps_control(dsi, true);
