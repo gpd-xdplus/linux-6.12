@@ -157,6 +157,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_MC13783
 	imply SND_SOC_ML26124
 	imply SND_SOC_MT6351
+	imply SND_SOC_MT6391
 	imply SND_SOC_MT6357
 	imply SND_SOC_MT6358
 	imply SND_SOC_MT6359
@@ -2508,6 +2509,13 @@ config SND_SOC_MT6357
 	help
 	  Enable support for the platform which uses MT6357 as
 	  external codec device.
+
+config SND_SOC_MT6391
+	tristate "MediaTek MT6391 Codec"
+	depends on MFD_MT6397
+	help
+	  Enable support for the audio codec inside the MT6397 family of
+	  PMICs, as fitted to MT8173 boards. Say Y if you have such a device.
 
 config SND_SOC_MT6358
 	tristate "MediaTek MT6358 Codec"

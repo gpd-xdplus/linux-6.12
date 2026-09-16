@@ -755,6 +755,17 @@
 			};
 		};
 
+		mt6397codec: codec {
+			compatible = "mediatek,mt6397-codec";
+			mediatek,adc-warmup-time-us = <10000>;
+			mediatek,dmic-warmup-time-us = <45000>;
+			/* 0 = class D, 1 = class AB */
+			mediatek,speaker-mode = <0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&extspkamp_pins>;
+			extspkamp-gpios = <&pio 40 GPIO_ACTIVE_HIGH>;
+		};
+
 		regulators {
 			compatible = "mediatek,mt6397-regulator";
 
@@ -943,6 +954,14 @@
 };
 
 &pio {
+	/* Speaker power amplifier enable, driven by the codec driver */
+	extspkamp_pins: extspkamp-pins {
+		pins {
+			pinmux = <MT8173_PIN_40_CMPCLK__FUNC_GPIO40>;
+			output-low;
+		};
+	};
+
 	/* Controller button GPIO pins */
 	gpio_keys_pins: gpio-keys-pins {
 		pins {
@@ -1098,10 +1117,17 @@
  * The powervr driver will probe as a module.
  */
 
-/* Audio: MT8173 AFE (Audio Front End) with MT6397 codec.
- * TODO: wire audio when needed. The XD+ uses MT6397 internal codec.
- * Mainline has drivers/sound/soc/mediatek/mtk-afe-* for MT8173 ASoC.
+/* Audio: the MT8173 AFE reaches the MT6391 codec in the PMIC over the
+ * internal ADDA link. HDMI audio is left out while hdmi0 is disabled.
  */
 &afe {
-	status = "disabled";
+	status = "okay";
+};
+
+/ {
+	sound {
+		compatible = "mediatek,mt8173-mt6391";
+		mediatek,platform = <&afe>;
+		mediatek,audio-codec = <&mt6397codec>;
+	};
 };

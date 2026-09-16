@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * mt8173-mt6391.c  --  MT8173 with MT6391 PMIC codec ALSA SoC machine driver
+ *
+ * The MT6391 is the audio codec inside the MT6397 PMIC. It reaches the AFE
+ * over the internal ADDA link rather than I2S, so this card has no I2S back
+ * end; HDMI audio goes out through the display driver's hdmi-codec.
+ */
+
+#include <linux/module.h>
+#include <sound/soc.h>
+
+/* The HDMI pair comes last so a board without HDMI can simply shorten the
+ * card to DAI_LINK_HDMI links.
+ */
+enum {
+	DAI_LINK_PLAYBACK,
+	DAI_LINK_CAPTURE,
+	DAI_LINK_CODEC_ADDA,
+	DAI_LINK_HDMI,
+	DAI_LINK_HDMI_BE,
+};
+
+SND_SOC_DAILINK_DEFS(playback,
+	DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(capture,
+	DAILINK_COMP_ARRAY(COMP_CPU("VUL")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(hdmi_pcm,
+	DAILINK_COMP_ARRAY(COMP_CPU("HDMI")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(codec,
+	DAILINK_COMP_ARRAY(COMP_CPU("ADDA")),
+	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "mt6397-codec-tx-dai"),  /* Playback */
+			   COMP_CODEC(NULL, "mt6397-codec-rx-dai")), /* Capture */
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+SND_SOC_DAILINK_DEFS(hdmi_be,
+	DAILINK_COMP_ARRAY(COMP_CPU("HDMIO")),
+	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "i2s-hifi")),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+static struct snd_soc_dai_link mt8173_mt6391_dais[] = {
+	/* Front End DAI links */
+	[DAI_LINK_PLAYBACK] = {
+		.name = "MT6391 Playback",
+		.stream_name = "MT6391 Playback",
+		.trigger = {SND_SOC_DPCM_TRIGGER_POST, SND_SOC_DPCM_TRIGGER_POST},
+		.dynamic = 1,
+		.dpcm_playback = 1,
+		SND_SOC_DAILINK_REG(playback),
+	},
+	[DAI_LINK_CAPTURE] = {
+		.name = "MT6391 Capture",
+		.stream_name = "MT6391 Capture",
+		.trigger = {SND_SOC_DPCM_TRIGGER_POST, SND_SOC_DPCM_TRIGGER_POST},
+		.dynamic = 1,
+		.dpcm_capture = 1,
+		SND_SOC_DAILINK_REG(capture),
+	},
+	/* Back End DAI links */
+	[DAI_LINK_CODEC_ADDA] = {
+		.name = "Codec",
+		.no_pcm = 1,
+		.ignore_pmdown_time = 1,
+		.dpcm_playback = 1,
+		.dpcm_capture = 1,
+		SND_SOC_DAILINK_REG(codec),
+	},
+	[DAI_LINK_HDMI] = {
+		.name = "HDMI",
+		.stream_name = "HDMI PCM",
+		.trigger = {SND_SOC_DPCM_TRIGGER_POST, SND_SOC_DPCM_TRIGGER_POST},
+		.dynamic = 1,
+		.dpcm_playback = 1,
+		SND_SOC_DAILINK_REG(hdmi_pcm),
+	},
+	[DAI_LINK_HDMI_BE] = {
+		.name = "HDMI BE",
+		.no_pcm = 1,
+		.dpcm_playback = 1,
+		SND_SOC_DAILINK_REG(hdmi_be),
+	},
+};
+
+static struct snd_soc_card mt8173_mt6391_card = {
+	.name = "mtk-mt6391",
+	.owner = THIS_MODULE,
+	.dai_link = mt8173_mt6391_dais,
+	.num_links = ARRAY_SIZE(mt8173_mt6391_dais),
+};
+
+static int mt8173_mt6391_dev_probe(struct platform_device *pdev)
+{
+	struct snd_soc_card *card = &mt8173_mt6391_card;
+	struct device_node *platform_node, *codec_node, *hdmi_node;
+	struct snd_soc_dai_link *dai_link;
+	int ret, i;
+
+	platform_node = of_parse_phandle(pdev->dev.of_node,
+					 "mediatek,platform", 0);
+	if (!platform_node)
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "Property 'platform' missing or invalid\n");
+
+	for_each_card_prelinks(card, i, dai_link) {
+		if (dai_link->platforms->name)
+			continue;
+		dai_link->platforms->of_node = platform_node;
+	}
+
+	codec_node = of_parse_phandle(pdev->dev.of_node,
+				      "mediatek,audio-codec", 0);
+	if (!codec_node) {
+		ret = dev_err_probe(&pdev->dev, -EINVAL,
+				    "Property 'audio-codec' missing or invalid\n");
+		goto put_platform_node;
+	}
+	mt8173_mt6391_dais[DAI_LINK_CODEC_ADDA].codecs[0].of_node = codec_node;
+	mt8173_mt6391_dais[DAI_LINK_CODEC_ADDA].codecs[1].of_node = codec_node;
+
+	/* HDMI audio is optional: without it the card stops at the ADDA link. */
+	hdmi_node = of_parse_phandle(pdev->dev.of_node,
+				     "mediatek,audio-codec", 1);
+	if (hdmi_node)
+		mt8173_mt6391_dais[DAI_LINK_HDMI_BE].codecs->of_node = hdmi_node;
+	else
+		card->num_links = DAI_LINK_HDMI;
+
+	card->dev = &pdev->dev;
+	ret = devm_snd_soc_register_card(&pdev->dev, card);
+
+	of_node_put(hdmi_node);
+	of_node_put(codec_node);
+put_platform_node:
+	of_node_put(platform_node);
+	return ret;
+}
+
+static const struct of_device_id mt8173_mt6391_dt_match[] = {
+	{ .compatible = "mediatek,mt8173-mt6391", },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, mt8173_mt6391_dt_match);
+
+static struct platform_driver mt8173_mt6391_driver = {
+	.driver = {
+		   .name = "mt8173-mt6391",
+		   .of_match_table = mt8173_mt6391_dt_match,
+		   .pm = &snd_soc_pm_ops,
+	},
+	.probe = mt8173_mt6391_dev_probe,
+};
+
+module_platform_driver(mt8173_mt6391_driver);
+
+MODULE_DESCRIPTION("MT8173 MT6391 ALSA SoC machine driver");
+MODULE_LICENSE("GPL v2");
+MODULE_ALIAS("platform:mt8173-mt6391");
