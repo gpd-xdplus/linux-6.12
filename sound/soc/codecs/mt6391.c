@@ -2661,6 +2661,14 @@ static int mt6391_codec_prepare(struct snd_pcm_substream *substream,
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
 		pr_debug("%s capture rate = %d\n", __func__, runtime->rate);
 		codec_data->sample_rate[MT6391_ADDA_ADC] = runtime->rate;
+		/* The amp switch may have powered the ADC before any rate was
+		 * known, leaving the uplink at the init default and the PMIC
+		 * clocking a different rate from the AFE, which yields silence.
+		 */
+		if (mt6391_get_adc_status(codec_data))
+			mt6391_set_reg(codec_data, MT6397_AFE_UL_SRC_CON0_H,
+				       mt6391_get_ul_voice_mode(runtime->rate),
+				       0xffff);
 	} else if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		pr_debug("%s playback rate = %d\n", __func__, runtime->rate);
 		codec_data->sample_rate[MT6391_ADDA_DAC] = runtime->rate;
@@ -2682,6 +2690,29 @@ static int mt6391_codec_trigger(struct snd_pcm_substream *substream, int command
 	pr_debug("%s command = %d\n ", __func__, command);
 	return 0;
 }
+
+/*
+ * The amps and muxes are driven by the ext controls above, but DAPM still
+ * needs endpoints: without a sink the AFE's path to this codec never powers
+ * up and its AUTODISABLE interconnect switches are never written.
+ */
+static const struct snd_soc_dapm_widget mt6391_dapm_widgets[] = {
+	SND_SOC_DAPM_OUTPUT("Speaker"),
+	SND_SOC_DAPM_OUTPUT("Headphone"),
+	SND_SOC_DAPM_OUTPUT("Earpiece"),
+	SND_SOC_DAPM_INPUT("AIN1"),
+	SND_SOC_DAPM_INPUT("AIN2"),
+	SND_SOC_DAPM_INPUT("AIN3"),
+};
+
+static const struct snd_soc_dapm_route mt6391_dapm_routes[] = {
+	{"Speaker", NULL, "Playback"},
+	{"Headphone", NULL, "Playback"},
+	{"Earpiece", NULL, "Playback"},
+	{"Capture", NULL, "AIN1"},
+	{"Capture", NULL, "AIN2"},
+	{"Capture", NULL, "AIN3"},
+};
 
 static const struct snd_soc_dai_ops mt6391_aif1_dai_ops = {
 	.startup = mt6391_codec_startup,
@@ -2809,6 +2840,10 @@ static int mt6391_codec_resume(struct snd_soc_component *component)
 }
 
 static const struct snd_soc_component_driver mt6391_codec_driver = {
+	.dapm_widgets = mt6391_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(mt6391_dapm_widgets),
+	.dapm_routes = mt6391_dapm_routes,
+	.num_dapm_routes = ARRAY_SIZE(mt6391_dapm_routes),
 	.probe = mt6391_codec_probe,
 	.remove = mt6391_codec_remove,
 	.suspend = mt6391_codec_suspend,

@@ -144,6 +144,10 @@ static const unsigned int mt8173_afe_backup_list[] = {
 	AUDIO_TOP_CON0,
 	AFE_CONN1,
 	AFE_CONN2,
+	/* CONN3 carries both capture connections and upstream omits it, so
+	 * the uplink route is lost across a runtime suspend.
+	 */
+	AFE_CONN3,
 	AFE_CONN7,
 	AFE_CONN8,
 	AFE_DAC_CON1,
