@@ -996,14 +996,21 @@
 		};
 
 		gpu: gpu@13000000 {
-			compatible = "mediatek,mt8173-gpu", "img,powervr-6xt";
+			compatible = "mediatek,mt8173-gpu", "img,img-gx6250",
+				     "img,img-rogue";
 			reg = <0 0x13000000 0 0x10000>;
 			interrupts = <GIC_SPI 217 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&mfgtop CLK_MFG_G3D>,
 				 <&mfgtop CLK_MFG_MEM>,
 				 <&mfgtop CLK_MFG_AXI>;
 			clock-names = "core", "mem", "sys";
-			power-domains = <&mfgtop>;
+			/*
+			 * Binding and GPU core HW have two power domain
+			 * inputs, but MediaTek does not have information
+			 * on how this is done internally.
+			 */
+			power-domains = <&mfgtop>, <&mfgtop>;
+			power-domain-names = "a", "b";
 		};
 
 		mfgtop: clock-controller@13fff000 {
