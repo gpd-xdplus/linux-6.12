@@ -60,7 +60,14 @@
 #define AFE_HDMI_OUT_CUR	0x0378
 #define AFE_HDMI_OUT_END	0x037c
 
+#define AFE_ADDA_DL_SRC2_CON0	0x0108
+#define AFE_ADDA_DL_SRC2_CON1	0x010c
+#define AFE_ADDA_UL_SRC_CON0	0x0114
 #define AFE_ADDA_TOP_CON0	0x0120
+#define AFE_ADDA_UL_DL_CON0	0x0124
+#define AFE_ADDA_NEWIF_CFG1	0x013c
+#define AFE_ADDA_PREDIS_CON0	0x0260
+#define AFE_ADDA_PREDIS_CON1	0x0264
 #define AFE_ADDA2_TOP_CON0	0x0600
 
 #define AFE_HDMI_OUT_CON0	0x0370
@@ -84,6 +91,9 @@
 #define AUD_TCON0_PDN_HDMI		(0x1 << 20)
 #define AUD_TCON0_PDN_24M		(0x1 << 9)
 #define AUD_TCON0_PDN_22M		(0x1 << 8)
+#define AUD_TCON0_PDN_ADC		(0x1 << 24)
+#define AUD_TCON0_PDN_DAC		(0x1 << 25)
+#define AUD_TCON0_PDN_DAC_PREDIS	(0x1 << 26)
 #define AUD_TCON0_PDN_AFE		(0x1 << 2)
 
 /* AFE_I2S_CON1 (0x0034) */
@@ -144,6 +154,11 @@ static const unsigned int mt8173_afe_backup_list[] = {
 	AFE_HDMI_OUT_BASE,
 	AFE_HDMI_OUT_END,
 	AFE_HDMI_CONN0,
+	AFE_ADDA_DL_SRC2_CON0,
+	AFE_ADDA_DL_SRC2_CON1,
+	AFE_ADDA_UL_SRC_CON0,
+	AFE_ADDA_TOP_CON0,
+	AFE_ADDA_UL_DL_CON0,
 	AFE_DAC_CON0,
 };
 
@@ -290,6 +305,131 @@ static void mt8173_afe_dais_disable_clks(struct mtk_base_afe *afe,
 	clk_disable_unprepare(m_ck);
 	clk_disable_unprepare(b_ck);
 }
+
+/*
+ * The ADDA back end is the SoC half of the link to the DAC and ADC inside the
+ * PMIC. It shares the O03/O04 and I03/I04 interconnect ports with the external
+ * I2S back end, so only one of the two may run at a time.
+ */
+static const unsigned int mt8173_afe_adda_dl_rates[] = {
+	[0] = 8000,  [1] = 11025, [2] = 12000, [3] = 16000, [4] = 22050,
+	[5] = 24000, [6] = 32000, [7] = 44100, [8] = 48000,
+};
+
+static int mt8173_afe_adda_dl_fs(unsigned int rate)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mt8173_afe_adda_dl_rates); i++)
+		if (mt8173_afe_adda_dl_rates[i] == rate)
+			return i;
+
+	return -EINVAL;
+}
+
+static int mt8173_afe_adda_ul_voice_mode(unsigned int rate)
+{
+	switch (rate) {
+	case 8000:
+		return 0;
+	case 16000:
+		return 1;
+	case 32000:
+		return 2;
+	case 48000:
+		return 3;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int mt8173_afe_adda_startup(struct snd_pcm_substream *substream,
+				   struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+
+	if (snd_soc_dai_active(dai))
+		return 0;
+
+	regmap_update_bits(afe->regmap, AUDIO_TOP_CON0,
+			   AUD_TCON0_PDN_ADC | AUD_TCON0_PDN_DAC |
+			   AUD_TCON0_PDN_DAC_PREDIS | AUD_TCON0_PDN_22M |
+			   AUD_TCON0_PDN_24M, 0);
+	return 0;
+}
+
+static void mt8173_afe_adda_shutdown(struct snd_pcm_substream *substream,
+				     struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+
+	if (snd_soc_dai_active(dai))
+		return;
+
+	regmap_update_bits(afe->regmap, AFE_ADDA_DL_SRC2_CON0, 0x1, 0x0);
+	regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, 0x1, 0x0);
+	regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0, 0x1, 0x0);
+
+	regmap_update_bits(afe->regmap, AUDIO_TOP_CON0,
+			   AUD_TCON0_PDN_ADC | AUD_TCON0_PDN_DAC |
+			   AUD_TCON0_PDN_DAC_PREDIS | AUD_TCON0_PDN_22M |
+			   AUD_TCON0_PDN_24M,
+			   AUD_TCON0_PDN_ADC | AUD_TCON0_PDN_DAC |
+			   AUD_TCON0_PDN_DAC_PREDIS | AUD_TCON0_PDN_22M |
+			   AUD_TCON0_PDN_24M);
+}
+
+static int mt8173_afe_adda_prepare(struct snd_pcm_substream *substream,
+				   struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	unsigned int rate = substream->runtime->rate;
+	unsigned int val;
+	int fs;
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		fs = mt8173_afe_adda_dl_fs(rate);
+		if (fs < 0)
+			return fs;
+
+		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON0, 0);
+		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON1, 0);
+
+		/* 8k and 16k run the SRC in voice mode, which needs bit 5 */
+		val = (fs << 28) | (0x3 << 24) | (0x3 << 11) | (0x1 << 1);
+		if (fs == 0 || fs == 3)
+			val |= 0x1 << 5;
+
+		regmap_write(afe->regmap, AFE_ADDA_DL_SRC2_CON0, val);
+		regmap_write(afe->regmap, AFE_ADDA_DL_SRC2_CON1, 0xf74f0000);
+
+		regmap_update_bits(afe->regmap, AFE_ADDA_DL_SRC2_CON0, 0x1, 0x1);
+	} else {
+		fs = mt8173_afe_adda_ul_voice_mode(rate);
+		if (fs < 0)
+			return fs;
+
+		/* I03/I04 from the internal ADC, not the external one */
+		regmap_update_bits(afe->regmap, AFE_ADDA_TOP_CON0, 0x1, 0x0);
+
+		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0,
+				   0x001e0000, ((fs << 2) | fs) << 17);
+		regmap_update_bits(afe->regmap, AFE_ADDA_NEWIF_CFG1,
+				   0x00000c00, (fs < 3 ? 1 : 3) << 10);
+
+		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, 0x1, 0x1);
+	}
+
+	regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0, 0x1, 0x1);
+
+	return 0;
+}
+
+static const struct snd_soc_dai_ops mt8173_afe_adda_ops = {
+	.startup	= mt8173_afe_adda_startup,
+	.shutdown	= mt8173_afe_adda_shutdown,
+	.prepare	= mt8173_afe_adda_prepare,
+};
 
 static int mt8173_afe_i2s_startup(struct snd_pcm_substream *substream,
 				  struct snd_soc_dai *dai)
@@ -571,6 +711,25 @@ static struct snd_soc_dai_driver mt8173_afe_pcm_dais[] = {
 		},
 		.ops = &mt8173_afe_i2s_ops,
 		.symmetric_rate = 1,
+	}, {
+		.name = "ADDA",
+		.id = MT8173_AFE_IO_PMIC,
+		.playback = {
+			.stream_name = "ADDA Playback",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.capture = {
+			.stream_name = "ADDA Capture",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |
+				 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &mt8173_afe_adda_ops,
 	},
 };
 
@@ -650,10 +809,14 @@ static const struct snd_soc_dapm_route mt8173_afe_pcm_routes[] = {
 	{"I06", NULL, "DL1"},
 	{"I2S Playback", NULL, "O03"},
 	{"I2S Playback", NULL, "O04"},
+	{"ADDA Playback", NULL, "O03"},
+	{"ADDA Playback", NULL, "O04"},
 	{"VUL", NULL, "O09"},
 	{"VUL", NULL, "O10"},
 	{"I03", NULL, "I2S Capture"},
 	{"I04", NULL, "I2S Capture"},
+	{"I03", NULL, "ADDA Capture"},
+	{"I04", NULL, "ADDA Capture"},
 	{"I17", NULL, "I2S Capture"},
 	{"I18", NULL, "I2S Capture"},
 	{ "O03", "I05 Switch", "I05" },

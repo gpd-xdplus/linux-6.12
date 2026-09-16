@@ -94,6 +94,17 @@ config SND_SOC_MT8173_MAX98090
 	  Select Y if you have such device.
 	  If unsure select "N".
 
+config SND_SOC_MT8173_MT6391
+	tristate "ASoC Audio driver for MT8173 with MT6391 PMIC codec"
+	depends on SND_SOC_MT8173 && MFD_MT6397
+	select SND_SOC_MT6391
+	select SND_SOC_HDMI_CODEC
+	help
+	  This adds the ASoC machine driver for MT8173 boards whose codec is
+	  the MT6391 inside the MT6397 PMIC, reached over the internal ADDA
+	  link. Select Y if you have such a device.
+	  If unsure select "N".
+
 config SND_SOC_MT8173_RT5650
 	tristate "ASoC Audio driver for MT8173 with RT5650 codec"
 	depends on SND_SOC_MT8173 && I2C
