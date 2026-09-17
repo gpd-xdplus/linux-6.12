@@ -14,7 +14,10 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/mfd/syscon.h>
 #include <linux/pm_runtime.h>
+#include <linux/regmap.h>
+#include "trustzone/kree/system.h"
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <soc/mediatek/smi.h>
 #include <dt-bindings/memory/mt2701-larb-port.h>
@@ -228,11 +231,96 @@ static int mtk_smi_larb_config_port_mt8167(struct device *dev)
 	return 0;
 }
 
+/*
+ * Boards whose TEE owns the larb port MMU enables (GPD XD+): a non-secure
+ * write to MMU_EN is dropped and reads back 0, so the port keeps bypassing
+ * the M4U while the kernel hands it IOVAs. The vendor kernel asks the M4U
+ * trusted app instead: one SEC_INIT, then CONFIG_PORT per global port id.
+ */
+#define MT8173_M4U_TA_UUID		"m4u-smi-mau-spc"
+#define MT8173_M4U_TZCMD_CONFIG_PORT	66
+#define MT8173_M4U_TZCMD_SEC_INIT	72
+#define MT8173_M4U_PA			0x10205000
+#define MT8173_INFRA_MISC		0xf00
+#define MT8173_INFRA_4GB_EN		BIT(13)
+
+/* Vendor global port id of each larb's port 0; only the display larbs. */
+static const int mt8173_larb_port_base[MTK_LARB_NR_MAX] = {
+	[0] = 0, [1] = 8, [2] = -1, [3] = -1, [4] = 54, [5] = -1,
+};
+
+static bool xd612_m4u_tee_enable = true;
+module_param_named(m4u_tee, xd612_m4u_tee_enable, bool, 0444);
+
+static int mtk_smi_larb_tee_config(struct mtk_smi_larb *larb, u32 prev)
+{
+	static KREE_SESSION_HANDLE sess;
+	static bool sess_ok, init_ok;
+	MTEEC_PARAM p[4];
+	TZ_RESULT r;
+	unsigned long changed = (*larb->mmu ^ prev) | *larb->mmu;
+	unsigned int port;
+	int base;
+
+	if (!xd612_m4u_tee_enable || larb->larbid >= MTK_LARB_NR_MAX)
+		return -ENODEV;
+	base = mt8173_larb_port_base[larb->larbid];
+	if (base < 0)
+		return -ENODEV;
+
+	if (!sess_ok) {
+		r = KREE_CreateSession(MT8173_M4U_TA_UUID, &sess);
+		if (r != TZ_RESULT_SUCCESS) {
+			dev_err(larb->smi.dev, "m4u TA session failed: %#x\n", r);
+			return -EIO;
+		}
+		sess_ok = true;
+	}
+	if (!init_ok) {
+		struct regmap *infra = syscon_regmap_lookup_by_compatible("mediatek,mt8173-infracfg");
+		void __iomem *m4u = ioremap(MT8173_M4U_PA, SZ_4K);
+		u32 misc = 0;
+
+		if (!IS_ERR(infra))
+			regmap_read(infra, MT8173_INFRA_MISC, &misc);
+		memset(p, 0, sizeof(p));
+		/* Non-secure page table base, as programmed by the M4U driver. */
+		p[0].value.a = m4u ? readl(m4u) : 0;
+		p[0].value.b = !!(misc & MT8173_INFRA_4GB_EN);
+		p[1].value.a = 1;
+		if (m4u)
+			iounmap(m4u);
+		r = KREE_TeeServiceCall(sess, MT8173_M4U_TZCMD_SEC_INIT,
+					TZ_ParamTypes2(TZPT_VALUE_INPUT, TZPT_VALUE_OUTPUT), p);
+		if (r != TZ_RESULT_SUCCESS) {
+			dev_err(larb->smi.dev, "m4u TA sec_init failed: %#x\n", r);
+			return -EIO;
+		}
+		dev_info(larb->smi.dev, "larb port config via TEE (secure mem %#x)\n",
+			 p[1].value.a);
+		init_ok = true;
+	}
+	for_each_set_bit(port, &changed, 32) {
+		memset(p, 0, sizeof(p));
+		p[0].value.a = base + port;
+		p[0].value.b = !!(*larb->mmu & BIT(port));
+		r = KREE_TeeServiceCall(sess, MT8173_M4U_TZCMD_CONFIG_PORT,
+					TZ_ParamTypes2(TZPT_VALUE_INPUT, TZPT_VALUE_INPUT), p);
+		if (r != TZ_RESULT_SUCCESS)
+			dev_err(larb->smi.dev, "m4u TA config port %u failed: %#x\n",
+				base + port, r);
+	}
+	return 0;
+}
+
 static int mtk_smi_larb_config_port_mt8173(struct device *dev)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
+	u32 prev = readl(larb->base + MT8173_SMI_LARB_MMU_EN);
 
 	writel(*larb->mmu, larb->base + MT8173_SMI_LARB_MMU_EN);
+	if (readl(larb->base + MT8173_SMI_LARB_MMU_EN) != *larb->mmu)
+		mtk_smi_larb_tee_config(larb, prev);
 	return 0;
 }
 
