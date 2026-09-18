@@ -1148,9 +1148,11 @@
 	pinctrl-1 = <&mmc3_pins_default>;
 	status = "okay";
 	bus-width = <4>;
-	max-frequency = <50000000>;
+	/* UHS SDR104 with tuning, as the vendor ran it; I/O is fixed at 1.8 V. */
+	max-frequency = <200000000>;
 	cap-sd-highspeed;
-	cap-sdio-irq;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
 	keep-power-in-suspend;
 	vmmc-supply = <&combo_vmmc>;
 	vqmmc-supply = <&mt6397_vio18_reg>;
