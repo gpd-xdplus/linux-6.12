@@ -1118,23 +1118,26 @@
 	vusb33-supply = <&mt6397_vusb_reg>;
 };
 
-/* MT6630 combo on MSDC3 (SDIO): PMU_EN powers it, RST releases it after. */
+/* MT6630 combo on MSDC3 (SDIO). The WMT driver sequences PMU_EN and RST
+ * itself, then asks the host to rescan; the card interrupts in-band. */
 / {
-	combo_pmu_en: regulator-combo-pmu {
-		compatible = "regulator-fixed";
-		regulator-name = "combo_pmu_en";
-		regulator-min-microvolt = <3300000>;
-		regulator-max-microvolt = <3300000>;
-		gpio = <&pio 11 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-		startup-delay-us = <30000>;
+	connectivity-combo {
+		compatible = "mediatek,connectivity-combo";
+		gpio_combo_pmu_en_pin = <&pio 11 0>;
+		gpio_combo_rst_pin = <&pio 38 0>;
+		gpio_wifi_eint_pin = <&pio 2 0>;
+		interrupts-extended = <&pio 2 IRQ_TYPE_LEVEL_LOW>;
+		mediatek,sdio-host = <&mmc3>;
 	};
 
-	combo_pwrseq: combo-pwrseq {
-		compatible = "mmc-pwrseq-simple";
-		reset-gpios = <&pio 38 GPIO_ACTIVE_LOW>;
-		post-power-on-delay-ms = <30>;
-		power-off-delay-us = <10000>;
+	/* mtk-sd takes its OCR window only from vmmc; the chip's power is the
+	 * PMU_EN GPIO that WMT drives, so this rail only states the voltage. */
+	combo_vmmc: regulator-combo-vmmc {
+		compatible = "regulator-fixed";
+		regulator-name = "combo_vmmc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
 	};
 };
 
@@ -1147,11 +1150,10 @@
 	bus-width = <4>;
 	max-frequency = <50000000>;
 	cap-sd-highspeed;
-	non-removable;
+	cap-sdio-irq;
 	keep-power-in-suspend;
-	vmmc-supply = <&combo_pmu_en>;
+	vmmc-supply = <&combo_vmmc>;
 	vqmmc-supply = <&mt6397_vio18_reg>;
-	mmc-pwrseq = <&combo_pwrseq>;
 	#address-cells = <1>;
 	#size-cells = <0>;
 };
