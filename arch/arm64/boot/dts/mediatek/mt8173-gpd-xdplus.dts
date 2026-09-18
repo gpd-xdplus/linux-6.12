@@ -1093,6 +1093,8 @@
 	 * or extcon is wired yet, so OTG auto-role would never pick device.
 	 */
 	dr_mode = "peripheral";
+	/* Unclaimed, the regulator core switches the PHY rail off at 30 s. */
+	vusb33-supply = <&mt6397_vusb_reg>;
 };
 
 /* MediaTek in-house TEE: the keymaster/gatekeeper trustlets live behind it
