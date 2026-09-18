@@ -718,7 +718,8 @@
 &pwrap {
 	pmic: pmic {
 		compatible = "mediatek,mt6397";
-		interrupts-extended = <&pio 11 IRQ_TYPE_LEVEL_HIGH>;
+		/* EINT5 as on the vendor kernel; elm's EINT11 is the combo PMU_EN here. */
+		interrupts-extended = <&pio 5 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-controller;
 		#interrupt-cells = <2>;
 
@@ -1041,6 +1042,26 @@
 		};
 	};
 
+	/* MMC3 (SDIO to the MT6630 combo) pins */
+	mmc3_pins_default: mmc3default {
+		pins_cmd_dat {
+			pinmux = <MT8173_PIN_22_MSDC3_DAT0__FUNC_MSDC3_DAT0>,
+				 <MT8173_PIN_23_MSDC3_DAT1__FUNC_MSDC3_DAT1>,
+				 <MT8173_PIN_24_MSDC3_DAT2__FUNC_MSDC3_DAT2>,
+				 <MT8173_PIN_25_MSDC3_DAT3__FUNC_MSDC3_DAT3>,
+				 <MT8173_PIN_27_MSDC3_CMD__FUNC_MSDC3_CMD>;
+			input-enable;
+			drive-strength = <MTK_DRIVE_4mA>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		pins_clk {
+			pinmux = <MT8173_PIN_26_MSDC3_CLK__FUNC_MSDC3_CLK>;
+			bias-pull-down;
+			drive-strength = <MTK_DRIVE_4mA>;
+		};
+	};
+
 	/* MMC1 (microSD) pins */
 	mmc1_pins_default: mmc1default {
 		pins_cmd_dat {
@@ -1095,6 +1116,44 @@
 	dr_mode = "peripheral";
 	/* Unclaimed, the regulator core switches the PHY rail off at 30 s. */
 	vusb33-supply = <&mt6397_vusb_reg>;
+};
+
+/* MT6630 combo on MSDC3 (SDIO): PMU_EN powers it, RST releases it after. */
+/ {
+	combo_pmu_en: regulator-combo-pmu {
+		compatible = "regulator-fixed";
+		regulator-name = "combo_pmu_en";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&pio 11 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <30000>;
+	};
+
+	combo_pwrseq: combo-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&pio 38 GPIO_ACTIVE_LOW>;
+		post-power-on-delay-ms = <30>;
+		power-off-delay-us = <10000>;
+	};
+};
+
+&mmc3 {
+	/* mtk-sd will not probe without a uhs state; no UHS modes are enabled. */
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc3_pins_default>;
+	pinctrl-1 = <&mmc3_pins_default>;
+	status = "okay";
+	bus-width = <4>;
+	max-frequency = <50000000>;
+	cap-sd-highspeed;
+	non-removable;
+	keep-power-in-suspend;
+	vmmc-supply = <&combo_pmu_en>;
+	vqmmc-supply = <&mt6397_vio18_reg>;
+	mmc-pwrseq = <&combo_pwrseq>;
+	#address-cells = <1>;
+	#size-cells = <0>;
 };
 
 /* MediaTek in-house TEE: the keymaster/gatekeeper trustlets live behind it
