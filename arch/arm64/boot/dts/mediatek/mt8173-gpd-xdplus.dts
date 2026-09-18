@@ -354,8 +354,7 @@
 		clock-names = "cpu", "intermediate";
 		operating-points-v2 = <&cluster0_opp>;
 		capacity-dmips-mhz = <740>;
-		proc-supply = <&mt6397_vpca7_reg>;
-		sram-supply = <&mt6397_vsramca7_reg>;
+		proc-supply = <&mt6397_vpca15_reg>;
 	};
 
 	cpu5: cpu@3 {
@@ -371,8 +370,7 @@
 		clock-names = "cpu", "intermediate";
 		operating-points-v2 = <&cluster0_opp>;
 		capacity-dmips-mhz = <740>;
-		proc-supply = <&mt6397_vpca7_reg>;
-		sram-supply = <&mt6397_vsramca7_reg>;
+		proc-supply = <&mt6397_vpca15_reg>;
 	};
 };
 
@@ -927,30 +925,26 @@
 };
 
 /*
- * CPU rails. vpca7 + vsramca7 feed the A53s, da9212 + vsramca15 the A72s.
- * The vendor 3.18 board DTS reads the other way round (mtcpufreq's
- * reg-vpca53-supply points at vpca15), but scaling vpca15 with little-cluster
- * OPPs kills the boot within 40 s, while this mapping reaches an Android UI.
- * The boot wins.
+ * CPU rails, as the vendor mtcpufreq node and upstream mt8173-evb/elm wire
+ * them: vpca15 is the A53 proc rail, da9212 + vsramca7 the A72's. Measured on
+ * the running 3.18: vpca15 moves with A53 frequency, vsramca7 tracks da9212.
  */
 &cpu0 {
-	proc-supply = <&mt6397_vpca7_reg>;
-	sram-supply = <&mt6397_vsramca7_reg>;
+	proc-supply = <&mt6397_vpca15_reg>;
 };
 
 &cpu1 {
-	proc-supply = <&mt6397_vpca7_reg>;
-	sram-supply = <&mt6397_vsramca7_reg>;
+	proc-supply = <&mt6397_vpca15_reg>;
 };
 
 &cpu2 {
 	proc-supply = <&da9212_vcpu_reg>;
-	sram-supply = <&mt6397_vsramca15_reg>;
+	sram-supply = <&mt6397_vsramca7_reg>;
 };
 
 &cpu3 {
 	proc-supply = <&da9212_vcpu_reg>;
-	sram-supply = <&mt6397_vsramca15_reg>;
+	sram-supply = <&mt6397_vsramca7_reg>;
 };
 
 &pio {
