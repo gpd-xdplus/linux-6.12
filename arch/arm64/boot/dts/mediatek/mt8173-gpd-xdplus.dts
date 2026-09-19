@@ -440,31 +440,27 @@
 	status = "disabled";
 };
 
-/* I2C0: Touch controller (cap_touch @ 0x38, FOCALTECH likely) */
+/* I2C0: FocalTech FT5x0x touch controller at 0x38 */
 &i2c0 {
 	clock-frequency = <400000>;
 	status = "okay";
 
 	/*
-	 * Touch @0x38 (VERIFIED live: i2c-5 "cap_touch", addr 0x38).
-	 * BSP wraps it in the generic "mediatek,cap_touch" multi-vendor tpd
-	 * shim, so the concrete controller model is NOT exposed in DTS/BSP.
-	 * Live IRQ = pio GPIO14 (int-gpio), reset = MT6397 GPIO12 (rst-gpio)
-	 * — both confirmed from wisky8176_tb_n.dts cap_touch@40 node.
-	 * Mainline needs a concrete compatible; edt-ft5x06 is a GUESS.
-	 * TODO: read the WHO_AM_I / firmware ID off 0x38 on the live device
-	 * to identify the chip (FT5x06 / GT9xx / others), then set compatible.
-	 * Kept disabled until the model is confirmed.
+	 * IRQ on pio GPIO14, reset on MT6397 GPIO12, supply VGP6 at 2.8 V.
+	 * The digitizer is portrait, the display frame landscape: display X
+	 * is the inverted raw Y, display Y is the raw X.
 	 */
 	touch@38 {
-		compatible = "edt,edt-ft5x06";
+		compatible = "edt,edt-ft5406";
 		reg = <0x38>;
 		interrupt-parent = <&pio>;
 		interrupts = <14 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&pio6397 12 GPIO_ACTIVE_LOW>;
+		vcc-supply = <&mt6397_vgp6_reg>;
 		touchscreen-size-x = <720>;
 		touchscreen-size-y = <1280>;
-		status = "disabled";
+		touchscreen-inverted-y;
+		touchscreen-swapped-x-y;
 	};
 };
 
@@ -971,8 +967,9 @@
 
 			mt6397_vgp6_reg: ldo_vgp6 {
 				regulator-name = "vgp6";
-				regulator-min-microvolt = <1200000>;
-				regulator-max-microvolt = <3300000>;
+				/* touch controller supply */
+				regulator-min-microvolt = <2800000>;
+				regulator-max-microvolt = <2800000>;
 			};
 
 			mt6397_vibr_reg: ldo_vibr {
