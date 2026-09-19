@@ -66,13 +66,14 @@
  */
 struct tz_slot {
 	u8 bounce[4][TEE_PARAM_MEM_LIMIT];
-	u8 stack[SZ_8K];
+	/* Interrupts and their softirqs run here: a full kernel stack. */
+	u8 stack[THREAD_SIZE];
 	u8 ree[REE_SERVICE_BUFFER_SIZE] __aligned(64);
 	MTEEC_PARAM param[4];
 	u8 frame[256];
 } __aligned(64);
 
-#define TZ_SLOT_SIZE		ALIGN(sizeof(struct tz_slot), SZ_32K)
+#define TZ_SLOT_SIZE		ALIGN(sizeof(struct tz_slot), SZ_64K)
 #define TZ_NSLOTS		(TZ_WIN_SIZE / TZ_SLOT_SIZE)
 
 static struct tz_slot *tz_win;
@@ -211,8 +212,8 @@ static const KREE_REE_Service_Func ree_service_funcs[] = {
 #define ree_service_funcs_num ARRAY_SIZE(ree_service_funcs)
 
 /* Issue the SMC the way the vendor kernel's call looks from EL3: FIQ
- * masked, and SP_EL1 inside the slot next to the buffers. IRQs are masked
- * too so nothing runs on the slot stack but the SMC itself.
+ * masked, and SP_EL1 inside the slot next to the buffers. IRQs stay on, as
+ * in the vendor kernel: masking them holds the CPU for the whole TEE call.
  */
 static void tz_smc_318(unsigned long a0, unsigned long a1, unsigned long a2,
 		       unsigned long a3, unsigned long a4, unsigned long a5,
@@ -289,6 +290,9 @@ static u32 tz_smc(u32 handle, u32 op, u32 types, struct tz_slot *s)
 			return TZ_RESULT_ERROR_GENERIC;
 		}
 		sret = tz_ree_service(res.a2, s->ree);
+		/* Op 0 is the TEE yielding to a non-secure interrupt. */
+		if (!res.a2 && preemptible())
+			cond_resched();
 
 		/* A failing op repeats at ~250 Hz and floods the only log a
 		 * hung boot leaves behind, so rate-limit it. */
