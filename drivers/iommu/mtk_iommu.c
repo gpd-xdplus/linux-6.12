@@ -8,6 +8,7 @@
 #include <linux/bug.h>
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
@@ -1249,6 +1250,35 @@ err_larbdev_put:
 	return ret;
 }
 
+/*
+ * LK's splash is fetched by physical address; a fetch in flight when larb0
+ * goes behind the M4U never completes. Stop the OVL and drain larb0 first.
+ */
+static void xd_stop_bootloader_ovl(struct device *dev)
+{
+	void __iomem *ovl = ioremap(0x1400c000, 0x100);
+	void __iomem *larb = ioremap(0x14021000, 0x10);
+	u32 en, stat = 0;
+	int us = 0;
+
+	if (!ovl || !larb)
+		goto out;
+	en = readl(ovl + 0x0c);
+	if (en & 1) {
+		writel(0, ovl + 0x2c);
+		while ((stat = readl(larb)) && us < 100000) {
+			udelay(100);
+			us += 100;
+		}
+	}
+	dev_info(dev, "XDTRACE lk ovl en=0x%x larb0 stat=0x%x after %d us\n", en, stat, us);
+out:
+	if (ovl)
+		iounmap(ovl);
+	if (larb)
+		iounmap(larb);
+}
+
 static int mtk_iommu_probe(struct platform_device *pdev)
 {
 	struct mtk_iommu_data   *data;
@@ -1262,6 +1292,8 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 	u32			val;
 	char                    *p;
 	struct mtk_iommu_bank_data *bank;
+
+	xd_stop_bootloader_ovl(dev);
 	void __iomem		*base;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
