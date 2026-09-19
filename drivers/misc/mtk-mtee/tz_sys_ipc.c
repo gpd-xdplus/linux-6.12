@@ -193,7 +193,8 @@ TZ_RESULT KREE_ServSemaphoreDownTimeout(u32 op,
 
 	in = (unsigned long *) &param[0];
 	sema = (struct semaphore *)in[0];
-	jiffies = (long)in[1];
+	/* The TEE counts in the vendor kernel's 10 ms ticks. */
+	jiffies = DIV_ROUND_UP((long)in[1] * HZ, 100);
 
 	ret = down_timeout(sema, jiffies);
 
