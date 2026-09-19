@@ -17,7 +17,8 @@
 #include "pvr_rogue_fwif_client.h"
 
 #define MAX_DEADLINE_MS 30000
-#define SCHED_TIMEOUT_PERIOD (2 * MAX_DEADLINE_MS)
+/* XD+: a frame here is milliseconds; report a hung job in seconds. */
+#define SCHED_TIMEOUT_PERIOD 5000
 
 #define CTX_COMPUTE_CCCB_SIZE_LOG2 15
 #define CTX_FRAG_CCCB_SIZE_LOG2 15
