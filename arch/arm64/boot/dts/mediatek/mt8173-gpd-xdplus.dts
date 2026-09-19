@@ -497,6 +497,11 @@
 	};
 };
 
+/* Kernel power-off well below the SoC default of 115 C. */
+&cpu_crit {
+	temperature = <90000>;
+};
+
 /* I2C2: Accelerometer (MSA300 @ 0x26) + Gyro (MPU6050 @ 0x69) */
 &i2c2 {
 	clock-frequency = <400000>;
