@@ -490,6 +490,8 @@
 				regulator-min-microamp = <2000000>;
 				regulator-max-microamp = <3000000>;
 				regulator-ramp-delay = <10000>;
+				/* The GPU rail: nothing claims it, so keep it past the 30 s cleanup. */
+				regulator-always-on;
 			};
 		};
 	};
