@@ -960,6 +960,7 @@
 				regulator-name = "vgp4";
 				regulator-min-microvolt = <1200000>;
 				regulator-max-microvolt = <3300000>;
+				regulator-always-on;
 			};
 
 			mt6397_vgp5_reg: ldo_vgp5 {
