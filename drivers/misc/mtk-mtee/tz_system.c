@@ -225,6 +225,7 @@ static void tz_smc_318(unsigned long a0, unsigned long a1, unsigned long a2,
 	register unsigned long x4 asm("x4") = a4;
 	register unsigned long x5 asm("x5") = a5;
 	unsigned long stk = (unsigned long)s->ree - 0x40;
+	unsigned long out[4];
 	u64 tcr, tcr318;
 
 	preempt_disable();
@@ -232,24 +233,30 @@ static void tz_smc_318(unsigned long a0, unsigned long a1, unsigned long a2,
 	asm volatile("mrs %0, tcr_el1" : "=r"(tcr));
 	tcr318 = tcr & ~((1UL << 22) | (1UL << 38));
 	asm volatile("msr tcr_el1, %0; isb" :: "r"(tcr318) : "memory");
+	/*
+	 * x0-x3 are register variables and do not survive a call: store them
+	 * from inside the block, before preempt_enable() can reschedule.
+	 */
 	asm volatile(
 		"mov	x9, sp\n\t"
 		"mov	sp, %6\n\t"
-		"str	x9, [sp, #-16]!\n\t"
+		"stp	x9, %7, [sp, #-16]!\n\t"
 		"smc	#0\n\t"
-		"ldr	x9, [sp], #16\n\t"
+		"ldp	x9, x10, [sp], #16\n\t"
 		"mov	sp, x9\n\t"
+		"stp	x0, x1, [x10]\n\t"
+		"stp	x2, x3, [x10, #16]\n\t"
 		: "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
-		: "r"(x4), "r"(x5), "r"(stk)
+		: "r"(x4), "r"(x5), "r"(stk), "r"(out)
 		: "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14",
 		  "x15", "x16", "x17", "memory");
 	asm volatile("msr tcr_el1, %0; isb" :: "r"(tcr) : "memory");
 	asm volatile("msr daifclr, #1" ::: "memory");
 	preempt_enable();
-	res->a0 = x0;
-	res->a1 = x1;
-	res->a2 = x2;
-	res->a3 = x3;
+	res->a0 = out[0];
+	res->a1 = out[1];
+	res->a2 = out[2];
+	res->a3 = out[3];
 }
 
 static u32 tz_smc(u32 handle, u32 op, u32 types, struct tz_slot *s)
