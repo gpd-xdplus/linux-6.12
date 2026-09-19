@@ -204,7 +204,9 @@
 		regulator-name = "PANEL_3V3";
 		regulator-min-microvolt = <3300000>;
 		regulator-max-microvolt = <3300000>;
-		regulator-boot-on;
+		/* Vendor gpio_lcm_pwr_en. Not boot-on: probe cuts the supply LK left up. */
+		gpio = <&pio6397 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
 	};
 
 	/*
@@ -710,6 +712,11 @@
 		reg = <0>;
 		power-supply = <&panel_fixed_3v3>;
 		reset-gpios = <&pio 127 GPIO_ACTIVE_LOW>;
+		/*
+		 * Without this the panel driver never enables a backlight, and
+		 * the kernel claims PWM0 away from whatever LK left on.
+		 */
+		backlight = <&backlight>;
 
 		port {
 			panel_in: endpoint {

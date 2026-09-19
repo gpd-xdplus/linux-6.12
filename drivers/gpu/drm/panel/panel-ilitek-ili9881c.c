@@ -42,6 +42,10 @@ struct ili9881c_desc {
 	const size_t init_length;
 	const struct drm_display_mode *mode;
 	const unsigned long mode_flags;
+	/* Extra wait after reset release, for a panel reset while displaying */
+	const unsigned int reset_settle_ms;
+	/* Vendor order: pulse reset unpowered, then apply the supply */
+	const bool power_after_reset;
 };
 
 struct ili9881c {
@@ -1269,6 +1273,20 @@ static int ili9881c_prepare(struct drm_panel *panel)
 	unsigned int i;
 	int ret;
 
+	if (ctx->desc->power_after_reset) {
+		gpiod_set_value_cansleep(ctx->reset, 0);
+		msleep(80);
+		gpiod_set_value_cansleep(ctx->reset, 1);
+		msleep(20);
+		gpiod_set_value_cansleep(ctx->reset, 0);
+		msleep(20);
+		ret = regulator_enable(ctx->power);
+		if (ret)
+			return ret;
+		msleep(20 + ctx->desc->reset_settle_ms);
+		goto init;
+	}
+
 	/* Power the panel */
 	ret = regulator_enable(ctx->power);
 	if (ret)
@@ -1280,8 +1298,9 @@ static int ili9881c_prepare(struct drm_panel *panel)
 	msleep(20);
 
 	gpiod_set_value_cansleep(ctx->reset, 0);
-	msleep(20);
+	msleep(20 + ctx->desc->reset_settle_ms);
 
+init:
 	for (i = 0; i < ctx->desc->init_length; i++) {
 		const struct ili9881c_instr *instr = &ctx->desc->init[i];
 
@@ -1768,6 +1787,8 @@ static const struct ili9881c_desc gpd_xdplus_desc = {
 	.init = NULL,
 	.init_length = 0,
 	.mode = &gpd_xdplus_default_mode,
+	.reset_settle_ms = 250,
+	.power_after_reset = true,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
 		      MIPI_DSI_MODE_LPM,
 };
