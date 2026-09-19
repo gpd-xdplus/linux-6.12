@@ -20,13 +20,9 @@
  *   i2c4 @0x11011000 : alsps @0x29, lp8557_led @0x2c, tmp103 @0x70/71/72
  *   i2c6              : joystick(sf) @0x46  (analog sticks, ADC — "ADC keytouch")
  *
- * INPUT reality (live): digital buttons enumerate via "mtk-kpd" (SoC keypad
- * matrix @0x10010000) + analog sticks via "ADC keytouch" (soc:joystick@, auxadc).
- * Mainline has NO mt8173 keypad driver (mt6779-keypad covers only mt6779/mt6873)
- * and NO keypad node in mt8173.dtsi. The gpio-keys node below is a BEST-EFFORT
- * fallback and is UNVERIFIED — if the buttons are truly matrix-scanned it will
- * not read them. Needs: verify GPIO-vs-matrix on live HW, else port a keypad
- * driver / write a keymap. (Follow-on blocker for gamepad input.)
+ * INPUT: gamepad buttons and Back/Tasks/Mapper are plain GPIOs the vendor
+ * polls; volume is on the SoC keypad; power is the PMIC key. Analog sticks
+ * ("ADC keytouch", auxadc) are not ported.
  *
  * Wifi (MT6630) is deferred — no mainline driver exists. The wifi node
  * is omitted entirely for now.
@@ -204,32 +200,28 @@
 		regulator-boot-on;
 	};
 
-	/* Gaming controller buttons (gpio-keys) */
+	/*
+	 * Gaming controller buttons. The vendor driver polls these GPIOs every
+	 * 10 ms and never uses their EINTs; the IRQ-driven gpio-keys saw none.
+	 * Name and codes follow the vendor "XBOX" device.
+	 */
 	gpio_keys: gpio-keys {
-		compatible = "gpio-keys";
+		compatible = "gpio-keys-polled";
+		label = "XBOX";
+		poll-interval = <10>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&gpio_keys_pins>;
 
-		/*
-		 * GPD XD+ gaming controls. GPIO numbers from wisky8176_tb_n.dts
-		 * joystick node. These are active-low with pull-up.
-		 *
-		 * NOTE: The BSP uses a custom "joystick" node with MTK-specific
-		 * bindings. For mainline, we use standard gpio-keys. Key codes
-		 * are mapped to gamepad buttons (BTN_GAMEPAD family).
-		 *
-		 * TODO: verify GPIO numbers and active state on live device.
-		 */
 		key-a {
 			label = "A";
 			gpios = <&pio 95 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_EAST>;
+			linux,code = <BTN_SOUTH>;
 			debounce-interval = <10>;
 		};
 		key-b {
 			label = "B";
 			gpios = <&pio 94 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_SOUTH>;
+			linux,code = <BTN_EAST>;
 			debounce-interval = <10>;
 		};
 		key-x {
@@ -314,6 +306,34 @@
 			label = "Select";
 			gpios = <&pio 131 GPIO_ACTIVE_LOW>;
 			linux,code = <BTN_SELECT>;
+			debounce-interval = <10>;
+		};
+	};
+
+	/* Back, Tasks and the "Gamepad Mapper" key; named as on the vendor kernel. */
+	nav_keys: nav-keys {
+		compatible = "gpio-keys-polled";
+		label = "mtk-kpd";
+		poll-interval = <20>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nav_keys_pins>;
+
+		key-back {
+			label = "Back";
+			gpios = <&pio 12 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_BACK>;
+			debounce-interval = <10>;
+		};
+		key-tasks {
+			label = "Tasks";
+			gpios = <&pio 71 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_APPSELECT>;
+			debounce-interval = <10>;
+		};
+		key-mapper {
+			label = "Gamepad Mapper";
+			gpios = <&pio 72 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_F12>;
 			debounce-interval = <10>;
 		};
 	};
@@ -714,6 +734,25 @@
 	status = "okay";
 };
 
+/*
+ * SoC keypad: only volume is wired to it (vendor keymap codes 0 and 1).
+ * Register-compatible with the mt6779 block.
+ */
+&{/soc} {
+	keypad: keypad@10010000 {
+		compatible = "mediatek,mt6779-keypad";
+		reg = <0 0x10010000 0 0x1000>;
+		interrupts = <GIC_SPI 154 IRQ_TYPE_EDGE_FALLING>;
+		clocks = <&infracfg CLK_INFRA_KP>;
+		clock-names = "kpd";
+		keypad,num-rows = <1>;
+		keypad,num-columns = <2>;
+		linux,keymap = <MATRIX_KEY(0, 0, KEY_VOLUMEUP)
+				MATRIX_KEY(0, 1, KEY_VOLUMEDOWN)>;
+		debounce-delay-ms = <32>;
+	};
+};
+
 /* PMIC via pwrap */
 &pwrap {
 	pmic: pmic {
@@ -976,6 +1015,16 @@
 				 <MT8173_PIN_70_SPI_MI__FUNC_GPIO70>,
 				 <MT8173_PIN_96_URXD1__FUNC_GPIO96>,
 				 <MT8173_PIN_131_I2S0_DATA0__FUNC_GPIO131>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	nav_keys_pins: nav-keys-pins {
+		pins {
+			pinmux = <MT8173_PIN_12_EINT12__FUNC_GPIO12>,
+				 <MT8173_PIN_71_SPI_MO__FUNC_GPIO71>,
+				 <MT8173_PIN_72_SPI_CS__FUNC_GPIO72>;
 			input-enable;
 			bias-pull-up;
 		};
