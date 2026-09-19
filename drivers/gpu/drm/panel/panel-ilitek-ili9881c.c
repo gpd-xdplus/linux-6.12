@@ -1295,13 +1295,17 @@ static int ili9881c_prepare(struct drm_panel *panel)
 			return ret;
 	}
 
-	ret = ili9881c_switch_page(ctx, 0);
-	if (ret)
-		return ret;
+	/* A panel running from its OTP calibration gets no register writes */
+	if (ctx->desc->init_length) {
+		ret = ili9881c_switch_page(ctx, 0);
+		if (ret)
+			return ret;
 
-	ret = mipi_dsi_dcs_set_tear_on(ctx->dsi, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
-	if (ret)
-		return ret;
+		ret = mipi_dsi_dcs_set_tear_on(ctx->dsi,
+					       MIPI_DSI_DCS_TEAR_MODE_VBLANK);
+		if (ret)
+			return ret;
+	}
 
 	ret = mipi_dsi_dcs_exit_sleep_mode(ctx->dsi);
 	if (ret)
@@ -1544,7 +1548,8 @@ static void ili9881c_dsi_remove(struct mipi_dsi_device *dsi)
 	drm_panel_remove(&ctx->panel);
 }
 
-static const struct ili9881c_instr gpd_xdplus_init[] = {
+/* Unused: the vendor ships this table disabled and relies on the OTP */
+static const struct ili9881c_instr gpd_xdplus_init[] __maybe_unused = {
 	ILI9881C_SWITCH_PAGE_INSTR(3),
 	ILI9881C_COMMAND_INSTR(0x01, 0x00),
 	ILI9881C_COMMAND_INSTR(0x02, 0x00),
@@ -1760,8 +1765,8 @@ static const struct drm_display_mode gpd_xdplus_default_mode = {
 };
 
 static const struct ili9881c_desc gpd_xdplus_desc = {
-	.init = gpd_xdplus_init,
-	.init_length = ARRAY_SIZE(gpd_xdplus_init),
+	.init = NULL,
+	.init_length = 0,
 	.mode = &gpd_xdplus_default_mode,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
 		      MIPI_DSI_MODE_LPM,
