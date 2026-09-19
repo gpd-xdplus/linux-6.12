@@ -513,13 +513,19 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 
 	con = mtk_ovl_fmt_convert(ovl, state);
 	if (state->base.fb) {
+		/*
+		 * Without blend modes the bottom layer only ever blends with the
+		 * black background, where premultiplied alpha changes nothing.
+		 */
+		bool opaque = !ovl->data->blend_modes && idx == 0;
+
 		con |= state->base.alpha & OVL_CON_ALPHA;
 
 		/*
 		 * For blend_modes supported SoCs, always enable alpha blending.
 		 * For blend_modes unsupported SoCs, enable alpha blending when has_alpha is set.
 		 */
-		if (blend_mode || state->base.fb->format->has_alpha)
+		if (!opaque && (blend_mode || state->base.fb->format->has_alpha))
 			con |= OVL_CON_AEN;
 
 		/*
@@ -528,7 +534,8 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 		 * For RGB888 related formats, whether CONST_BLD is enabled or not won't
 		 * affect the result. Therefore we use !has_alpha as the condition.
 		 */
-		if (blend_mode == DRM_MODE_BLEND_PIXEL_NONE || !state->base.fb->format->has_alpha)
+		if (opaque || blend_mode == DRM_MODE_BLEND_PIXEL_NONE ||
+		    !state->base.fb->format->has_alpha)
 			ignore_pixel_alpha = OVL_CONST_BLEND;
 	}
 
