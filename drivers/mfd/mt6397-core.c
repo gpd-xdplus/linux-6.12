@@ -259,7 +259,29 @@ struct chip_data {
 	const struct mfd_cell *cells;
 	int cell_size;
 	int (*irq_init)(struct mt6397_chip *chip);
+	int (*sleep_init)(struct mt6397_chip *chip);
 };
+
+/* MT6397 sleep handshake bits. Both only take effect once the SoC drives
+ * SRCLKEN low, so they are inert until the platform actually suspends.
+ */
+#define MT6397_SRCLKPERI_HW_AUTO_EN	BIT(11)
+#define MT6397_VIO18_VSLEEP_EN		BIT(8)
+
+static int mt6397_sleep_init(struct mt6397_chip *chip)
+{
+	int ret;
+
+	ret = regmap_update_bits(chip->regmap, MT6397_TOP_CKCON1,
+				 MT6397_SRCLKPERI_HW_AUTO_EN,
+				 MT6397_SRCLKPERI_HW_AUTO_EN);
+	if (ret)
+		return ret;
+
+	return regmap_update_bits(chip->regmap, MT6397_VIO18_CON18,
+				  MT6397_VIO18_VSLEEP_EN,
+				  MT6397_VIO18_VSLEEP_EN);
+}
 
 static const struct chip_data mt6323_core = {
 	.cid_addr = MT6323_CID,
@@ -307,6 +329,7 @@ static const struct chip_data mt6397_core = {
 	.cells = mt6397_devs,
 	.cell_size = ARRAY_SIZE(mt6397_devs),
 	.irq_init = mt6397_irq_init,
+	.sleep_init = mt6397_sleep_init,
 };
 
 static int mt6397_probe(struct platform_device *pdev)
@@ -351,6 +374,12 @@ static int mt6397_probe(struct platform_device *pdev)
 	ret = pmic_core->irq_init(pmic);
 	if (ret)
 		return ret;
+
+	if (pmic_core->sleep_init) {
+		ret = pmic_core->sleep_init(pmic);
+		if (ret)
+			dev_warn(&pdev->dev, "sleep setup failed: %d\n", ret);
+	}
 
 	ret = devm_mfd_add_devices(&pdev->dev, PLATFORM_DEVID_NONE,
 				   pmic_core->cells, pmic_core->cell_size,
