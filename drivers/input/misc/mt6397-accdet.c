@@ -3,8 +3,8 @@
  * MediaTek MT6397 PMIC accessory (headset) detect.
  *
  * Two independent signals decide what is in the jack. A board GPIO is the
- * mechanical presence switch and says whether anything is plugged in at
- * all; the PMIC's own comparator then says whether that something has a
+ * jack's presence switch and says whether anything is plugged in at all;
+ * the PMIC's own comparator then says whether that something has a
  * microphone. The PMIC alone cannot tell "unplugged" from "plugged with a
  * button held", so the GPIO is the authority on presence.
  */
@@ -58,9 +58,8 @@
 #define MT6397_ACCDET_IRQ_POLL_US	200
 #define MT6397_ACCDET_IRQ_TIMEOUT_US	60000
 /*
- * Jack switches bounce hard: a single insertion produced thousands of
- * edges on one board. The debounce is armed from the first edge and
- * never re-armed, so chatter cannot postpone the update indefinitely.
+ * Armed from the first edge and never re-armed, so contact chatter cannot
+ * postpone the update indefinitely.
  */
 #define MT6397_ACCDET_SETTLE_MS		150
 
@@ -155,8 +154,8 @@ static void mt6397_accdet_report(struct mt6397_accdet *accdet)
 }
 
 /*
- * The comparator only means anything while something is in the jack, and
- * it needs the block running and a debounce period to settle first.
+ * The comparator only means anything while something is in the jack. The
+ * block stays powered either way: gating its clock freezes the result.
  */
 static void mt6397_accdet_jack_work(struct work_struct *work)
 {
@@ -168,18 +167,13 @@ static void mt6397_accdet_jack_work(struct work_struct *work)
 	plugged = gpiod_get_value_cansleep(accdet->jack_gpio) > 0;
 
 	if (!plugged) {
-		mt6397_accdet_enable(accdet, false);
 		accdet->plugged = false;
 		accdet->has_mic = false;
 		mt6397_accdet_report(accdet);
 		return;
 	}
 
-	if (!accdet->plugged) {
-		mt6397_accdet_hw_init(accdet);
-		mt6397_accdet_enable(accdet, true);
-		accdet->plugged = true;
-	}
+	accdet->plugged = true;
 
 	if (mt6397_accdet_read_ab(accdet, &ab))
 		return;
@@ -315,6 +309,7 @@ static int mt6397_accdet_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&accdet->jack_work, mt6397_accdet_jack_work);
 
 	mt6397_accdet_hw_init(accdet);
+	mt6397_accdet_enable(accdet, true);
 
 	irq = platform_get_irq_byname(pdev, "accdet");
 	if (irq < 0)
