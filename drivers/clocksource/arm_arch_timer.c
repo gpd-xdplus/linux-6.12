@@ -676,8 +676,18 @@ static struct xd_hb __iomem *xd_hb;
 #define XD_GICD_PA	0x10221000UL
 #define XD_GICC_PA	0x10222000UL
 static void __iomem *xd_gicd, *xd_gicc;
+bool xd612_witness;
+EXPORT_SYMBOL(xd612_witness);
+static int __init xd612_witness_setup(char *s)
+{
+	return kstrtobool(s, &xd612_witness);
+}
+early_param("xd612_witness", xd612_witness_setup);
+
 static int __init xd_hb_init(void)
 {
+	if (!xd612_witness)
+		return 0;
 	xd_hb = ioremap_wc(XD_HB_PA, SZ_4K);
 	if (xd_hb)
 		memset_io(xd_hb, 0, SZ_4K);
@@ -950,6 +960,8 @@ void xd_hb_probe(const char *name, u32 ev, int ret)
 	char n[28] = { 0 };
 	u32 i;
 
+	if (!xd612_witness)
+		return;
 	if (!xd_pr_base) {
 		xd_pr_base = ioremap_wc(XD_PROBE_PA, SZ_16K);
 		if (!xd_pr_base)
