@@ -36,6 +36,7 @@
 #include <linux/spinlock.h>
 #include <linux/bitmap.h>
 #include <linux/io.h>
+#include <linux/xd_hb.h>
 #include <asm/pgtable.h>
 
 #include "tz_cross/trustzone.h"
@@ -230,7 +231,7 @@ struct xd_smc { u64 enter, exit, a0, a1, a2, r0, r1, r2, jiffies; u64 pad[7]; };
 static struct xd_smc __iomem *xd_smc;
 static int __init xd_smc_init(void)
 {
-	void __iomem *p = ioremap_wc(0x44541000UL, SZ_4K);
+	void __iomem *p = xd612_witness ? ioremap_wc(0x44541000UL, SZ_4K) : NULL;
 
 	if (p)
 		xd_smc = p + 0x200;

@@ -7,6 +7,7 @@
 
 #include <linux/context_tracking.h>
 #include <linux/io.h>
+#include <linux/xd_hb.h>
 #include <linux/kasan.h>
 #include <linux/linkage.h>
 #include <linux/lockdep.h>
@@ -574,7 +575,7 @@ struct xd_exc { u64 count, esr, elr, far, sp; u64 pad[3]; };
 static struct xd_exc __iomem *xd_exc_sync, __iomem *xd_exc_serr;
 static int __init xd_exc_init(void)
 {
-	void __iomem *p = ioremap_wc(0x44541000UL, SZ_4K);
+	void __iomem *p = xd612_witness ? ioremap_wc(0x44541000UL, SZ_4K) : NULL;
 
 	if (p) {
 		xd_exc_sync = p + 0x600;
