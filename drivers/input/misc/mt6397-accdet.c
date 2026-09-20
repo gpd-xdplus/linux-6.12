@@ -57,7 +57,12 @@
 
 #define MT6397_ACCDET_IRQ_POLL_US	200
 #define MT6397_ACCDET_IRQ_TIMEOUT_US	60000
-#define MT6397_ACCDET_SETTLE_MS		60
+/*
+ * Jack switches bounce hard: a single insertion produced thousands of
+ * edges on one board. The debounce is armed from the first edge and
+ * never re-armed, so chatter cannot postpone the update indefinitely.
+ */
+#define MT6397_ACCDET_SETTLE_MS		150
 
 struct mt6397_accdet {
 	struct regmap *regmap;
@@ -187,8 +192,8 @@ static irqreturn_t mt6397_accdet_jack_irq(int irq, void *data)
 {
 	struct mt6397_accdet *accdet = data;
 
-	mod_delayed_work(system_wq, &accdet->jack_work,
-			 msecs_to_jiffies(MT6397_ACCDET_SETTLE_MS));
+	queue_delayed_work(system_wq, &accdet->jack_work,
+			   msecs_to_jiffies(MT6397_ACCDET_SETTLE_MS));
 	return IRQ_HANDLED;
 }
 
@@ -344,8 +349,8 @@ static int mt6397_accdet_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, accdet);
 
 	/* Settle whatever is already in the jack at boot. */
-	mod_delayed_work(system_wq, &accdet->jack_work,
-			 msecs_to_jiffies(MT6397_ACCDET_SETTLE_MS));
+	queue_delayed_work(system_wq, &accdet->jack_work,
+			   msecs_to_jiffies(MT6397_ACCDET_SETTLE_MS));
 	return 0;
 }
 
