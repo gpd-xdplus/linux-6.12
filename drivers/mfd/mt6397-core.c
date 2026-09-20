@@ -250,6 +250,9 @@ static const struct mfd_cell mt6397_devs[] = {
 	}, {
 		.name = "mt6397-led",
 		.of_compatible = "mediatek,mt6397-led",
+	}, {
+		.name = "mt6397-auxadc",
+		.of_compatible = "mediatek,mt6397-auxadc",
 	}
 };
 
