@@ -601,6 +601,19 @@ config INPUT_PCF8574
 	  To compile this driver as a module, choose M here: the
 	  module will be called pcf8574_keypad.
 
+config INPUT_MT6397_ACCDET
+	tristate "MediaTek MT6397 PMIC headset detect"
+	depends on MFD_MT6397
+	depends on GPIOLIB
+	help
+	  Say Y here to report headphone and headset insertion on boards
+	  using the MediaTek MT6397 PMIC. The jack's presence switch is a
+	  board GPIO; the PMIC comparator distinguishes a 3-pole plug from
+	  a 4-pole one.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called mt6397-accdet.
+
 config INPUT_PWM_BEEPER
 	tristate "PWM beeper support"
 	depends on PWM
