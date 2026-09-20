@@ -370,6 +370,9 @@ static void mt8173_afe_adda_shutdown(struct snd_pcm_substream *substream,
 	if (snd_soc_dai_active(dai))
 		return;
 
+	/* Paired with the I2S DAC output enabled in prepare for playback. */
+	regmap_update_bits(afe->regmap, AFE_I2S_CON1, AFE_I2S_CON1_EN, 0);
+
 	regmap_update_bits(afe->regmap, AFE_ADDA_DL_SRC2_CON0, 0x1, 0x0);
 	regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0, 0x1, 0x0);
 	regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0, 0x1, 0x0);
