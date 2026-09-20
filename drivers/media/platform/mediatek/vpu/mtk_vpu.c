@@ -8,11 +8,13 @@
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 #include <linux/sched.h>
 #include <linux/sizes.h>
 #include <linux/dma-mapping.h>
@@ -64,6 +66,12 @@
 #define VPU_SP_REG		0x0064
 #define VPU_RA_REG		0x0068
 #define VPU_WDT_REG		0x0084
+
+/* SPM: the VPU's TCM is an SRAM the bootloader may leave powered down */
+#define SPM_POWERON_CONFIG_SET	0x0000
+#define SPM_REGWR_CFG_KEY	(0x0b16 << 16)
+#define SPM_MD32_SRAM_CON	0x02c8
+#define SPM_MD32_SRAM_PDN	0xf
 
 /* vpu inter-processor communication interrupt */
 #define VPU_IPC_INT		BIT(8)
@@ -812,6 +820,7 @@ static int mtk_vpu_probe(struct platform_device *pdev)
 {
 	struct mtk_vpu *vpu;
 	struct device *dev;
+	struct regmap *spm;
 	int ret = 0;
 
 	dev_dbg(&pdev->dev, "initialization\n");
@@ -866,6 +875,13 @@ static int mtk_vpu_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(dev, "Failed to init ipi\n");
 		goto disable_vpu_clk;
+	}
+
+	/* Coreboot powers the TCM on Chromebooks; nothing does on other boards. */
+	spm = syscon_regmap_lookup_by_compatible("mediatek,mt8173-scpsys");
+	if (!IS_ERR(spm)) {
+		regmap_write(spm, SPM_POWERON_CONFIG_SET, SPM_REGWR_CFG_KEY | BIT(0));
+		regmap_update_bits(spm, SPM_MD32_SRAM_CON, SPM_MD32_SRAM_PDN, 0);
 	}
 
 	/* register vpu initialization IPI */
