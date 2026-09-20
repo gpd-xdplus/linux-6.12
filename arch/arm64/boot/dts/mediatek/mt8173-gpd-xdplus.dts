@@ -202,12 +202,7 @@
 		compatible = "gpd,xdplus-battery";
 		gpd,charger = <&bq25892>;
 		monitored-battery = <&battery>;
-		/*
-		 * Parked: the driver builds and the charger lookup is sound,
-		 * but enabling the node stops the boot reaching userspace and
-		 * the step has not been isolated yet.
-		 */
-		status = "disabled";
+		status = "okay";
 	};
 
 	/* 3.3V panel power */
