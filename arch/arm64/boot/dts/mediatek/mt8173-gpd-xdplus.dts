@@ -839,6 +839,13 @@
 				linux,keycodes = <KEY_POWER>;
 				wakeup-source;
 			};
+
+			/* Home is a PMIC key here, not a GPIO; 172 is the code the
+			 * vendor reports and the only one mtk-kpd.kl maps to HOME.
+			 */
+			home {
+				linux,keycodes = <KEY_HOMEPAGE>;
+			};
 		};
 
 		mt6397codec: codec {
