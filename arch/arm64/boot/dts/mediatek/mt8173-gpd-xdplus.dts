@@ -852,12 +852,13 @@
 		};
 
 		/*
-		 * Headset detect. GPIO37 is the jack's mechanical presence
-		 * switch; the PMIC comparator only tells mic from no mic.
+		 * Headset detect. GPIO37 is the jack's presence switch and
+		 * is high with a plug in; the PMIC comparator only tells
+		 * mic from no mic.
 		 */
 		pmic_accdet: accdet {
 			compatible = "mediatek,mt6397-accdet";
-			jack-gpios = <&pio 37 GPIO_ACTIVE_LOW>;
+			jack-gpios = <&pio 37 GPIO_ACTIVE_HIGH>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&accdet_pins>;
 		};
@@ -1103,11 +1104,13 @@
 		};
 	};
 
+	/* The vendor leaves this pin unbiased; it only settles once the
+	 * PMIC accdet block is powered. */
 	accdet_pins: accdet-pins {
 		pins {
 			pinmux = <MT8173_PIN_37_EINT16__FUNC_GPIO37>;
 			input-enable;
-			bias-pull-up;
+			bias-disable;
 		};
 	};
 
