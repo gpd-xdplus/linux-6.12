@@ -18,6 +18,8 @@
 
 #include <linux/debugfs.h>
 #include <linux/device.h>
+#include <linux/platform_device.h>
+#include <linux/xd_hb.h>
 #include <linux/delay.h>
 #include <linux/dma-map-ops.h>
 #include <linux/init.h>
@@ -302,9 +304,59 @@ int driver_deferred_probe_check_state(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(driver_deferred_probe_check_state);
 
+/* XDDEFER: driverless platform devices at the timeout and their waits. */
+struct xd_defer_ctx { void __iomem *w; size_t o; };
+static void xd_defer_put(struct xd_defer_ctx *c, const char *t)
+{
+	size_t n = strlen(t);
+
+	if (c->w && c->o + n + 1 < SZ_8K) {
+		memcpy_toio(c->w + c->o, t, n);
+		c->o += n;
+	}
+}
+static int xd_defer_dev(struct device *dev, void *data)
+{
+	struct xd_defer_ctx *c = data;
+	struct device_link *link;
+	struct fwnode_link *fl;
+	char line[160];
+
+	if (dev->driver)
+		return 0;
+	scnprintf(line, sizeof(line), "%s:", dev_name(dev));
+	xd_defer_put(c, line);
+	list_for_each_entry(link, &dev->links.suppliers, c_node) {
+		scnprintf(line, sizeof(line), " dl=%s(%d)", dev_name(link->supplier), link->status);
+		xd_defer_put(c, line);
+	}
+	if (dev->fwnode)
+		list_for_each_entry(fl, &dev->fwnode->suppliers, c_hook) {
+			scnprintf(line, sizeof(line), " fw=%pfwP", fl->supplier);
+			xd_defer_put(c, line);
+		}
+	xd_defer_put(c, "\n");
+	return 0;
+}
+
 static void deferred_probe_timeout_work_func(struct work_struct *work)
 {
 	struct device_private *p;
+
+	/*
+	 * XDDEFER: every platform device still without a driver when the
+	 * timeout fires, with its device-link and fwnode-link suppliers, into
+	 * reserved RAM (0x44550000, 8 KB, inside the display-map reservation) for the DA peek.
+	 */
+	{
+		struct xd_defer_ctx c = { ioremap_wc(0x44550000UL, SZ_8K), 0 };
+
+		if (c.w)
+			memset_io(c.w, 0, SZ_8K);
+		bus_for_each_dev(&platform_bus_type, NULL, &c, xd_defer_dev);
+		if (c.w)
+			iounmap(c.w);
+	}
 
 	fw_devlink_drivers_done();
 
@@ -714,7 +766,9 @@ re_probe:
 			goto probe_failed;
 	}
 
+	xd_hb_probe(dev_name(dev), 1, 0);
 	ret = call_driver_probe(dev, drv);
+	xd_hb_probe(dev_name(dev), 2, ret);
 	if (ret) {
 		/*
 		 * If fw_devlink_best_effort is active (denoted by -EAGAIN), the

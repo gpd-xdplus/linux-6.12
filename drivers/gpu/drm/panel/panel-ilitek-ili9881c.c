@@ -1267,6 +1267,53 @@ static int ili9881c_send_cmd_data(struct ili9881c *ctx, u8 cmd, u8 data)
 	return 0;
 }
 
+static void ili9881c_xd_pm(struct ili9881c *ctx, const char *when)
+{
+	u8 mode = 0xee;
+	int ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
+
+	dev_info(&ctx->dsi->dev, "XDPANEL %s: power mode ret=%d val=0x%02x\n",
+		 when, ret, mode);
+}
+
+/* XD612 probe: read the init table back and log what did not stick. */
+static void ili9881c_xd_verify(struct ili9881c *ctx)
+{
+	unsigned int i, bad = 0, err = 0, n = 0;
+	u8 page = 0xff;
+	char buf[200];
+	int len = 0;
+
+	for (i = 0; i < ctx->desc->init_length; i++) {
+		const struct ili9881c_instr *instr = &ctx->desc->init[i];
+		u8 v = 0;
+		int ret;
+
+		if (instr->op == ILI9881C_SWITCH_PAGE) {
+			page = instr->arg.page;
+			ili9881c_switch_page(ctx, page);
+			continue;
+		}
+		n++;
+		ret = mipi_dsi_dcs_read(ctx->dsi, instr->arg.cmd.cmd, &v, 1);
+		if (ret < 0) {
+			err++;
+			continue;
+		}
+		if (v != instr->arg.cmd.data) {
+			bad++;
+			if (len < (int)sizeof(buf) - 16)
+				len += scnprintf(buf + len, sizeof(buf) - len,
+						 " %u:%02x=%02x/%02x", page,
+						 instr->arg.cmd.cmd, v,
+						 instr->arg.cmd.data);
+		}
+	}
+	buf[len] = 0;
+	dev_info(&ctx->dsi->dev, "XDPANEL verify: %u regs, %u differ, %u unread:%s\n",
+		 n, bad, err, buf);
+}
+
 static int ili9881c_prepare(struct drm_panel *panel)
 {
 	struct ili9881c *ctx = panel_to_ili9881c(panel);
@@ -1293,6 +1340,8 @@ static int ili9881c_prepare(struct drm_panel *panel)
 		return ret;
 	msleep(5);
 
+	ili9881c_xd_pm(ctx, "before-reset");
+
 	/* And reset it */
 	gpiod_set_value_cansleep(ctx->reset, 1);
 	msleep(20);
@@ -1316,6 +1365,8 @@ init:
 
 	/* A panel running from its OTP calibration gets no register writes */
 	if (ctx->desc->init_length) {
+		ili9881c_xd_verify(ctx);
+
 		ret = ili9881c_switch_page(ctx, 0);
 		if (ret)
 			return ret;
@@ -1330,6 +1381,9 @@ init:
 	if (ret)
 		return ret;
 
+	msleep(120);
+	ili9881c_xd_pm(ctx, "after-init");
+
 	return 0;
 }
 
@@ -1340,6 +1394,18 @@ static int ili9881c_enable(struct drm_panel *panel)
 	msleep(120);
 
 	mipi_dsi_dcs_set_display_on(ctx->dsi);
+	msleep(20);
+	ili9881c_xd_pm(ctx, "after-display-on");
+	{
+		u8 v[4] = { 0xee, 0xee, 0xee, 0xee };
+
+		mipi_dsi_dcs_read(ctx->dsi, 0x0b, &v[0], 1);
+		mipi_dsi_dcs_read(ctx->dsi, 0x0c, &v[1], 1);
+		mipi_dsi_dcs_read(ctx->dsi, 0x0d, &v[2], 1);
+		mipi_dsi_dcs_read(ctx->dsi, 0x0f, &v[3], 1);
+		dev_info(&ctx->dsi->dev, "XDPANEL state: 0b=%02x 0c=%02x 0d=%02x 0f=%02x\n",
+			 v[0], v[1], v[2], v[3]);
+	}
 
 	return 0;
 }

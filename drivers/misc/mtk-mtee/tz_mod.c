@@ -1142,8 +1142,18 @@ static struct platform_driver tz_driver = {
 	},
 };
 
+/* Control experiment: no SMC at all, to see whether the bad-boot class
+ * needs the TEE. Leaves FBE and the larb TEE config unavailable.
+ */
+static bool tz_disable;
+module_param_named(disable, tz_disable, bool, 0444);
+
 static int __init tz_client_init(void)
 {
+	if (tz_disable) {
+		pr_info("init: disabled by parameter, no TEE this boot\n");
+		return 0;
+	}
 	tz_sys_init_once();
 	return platform_driver_register(&tz_driver);
 }

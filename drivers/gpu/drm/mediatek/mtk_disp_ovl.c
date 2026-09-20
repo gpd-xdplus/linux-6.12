@@ -8,7 +8,9 @@
 #include <drm/drm_framebuffer.h>
 
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/component.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -18,6 +20,7 @@
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
+#include "mtk_gem.h"
 #include "mtk_drm_drv.h"
 
 #define DISP_REG_OVL_INTEN			0x0004
@@ -315,6 +318,22 @@ void mtk_ovl_config(struct device *dev, unsigned int w,
 		    unsigned int bpc, struct cmdq_pkt *cmdq_pkt)
 {
 	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+	static bool xd_dumped;
+
+	/*
+	 * First call is before this driver has written anything, so the
+	 * registers still hold what LK left -- and LK drives this panel
+	 * correctly. That is the only golden reference available.
+	 */
+	if (!xd_dumped) {
+		int i;
+
+		xd_dumped = true;
+		for (i = 0; i < 0x60; i += 0x10)
+			pr_info("XDTRACE ovlpre +0x%02x: %08x %08x %08x %08x\n", i,
+				readl(ovl->regs + i), readl(ovl->regs + i + 4),
+				readl(ovl->regs + i + 8), readl(ovl->regs + i + 12));
+	}
 
 	if (w != 0 && h != 0)
 		mtk_ddp_write_relaxed(cmdq_pkt, h << 16 | w, &ovl->cmdq_reg, ovl->regs,
@@ -576,6 +595,75 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 
 	mtk_ovl_set_bit_depth(dev, idx, fmt, cmdq_pkt);
 	mtk_ovl_layer_on(dev, idx, cmdq_pkt);
+
+	/*
+	 * Readback proves whether the writes above reached the hardware: with a
+	 * cmdq packet they are only queued, so a stale value here on a later
+	 * frame means the GCE never executed them.
+	 */
+	{
+		u32 r_con = readl(ovl->regs + DISP_REG_OVL_CON(idx));
+		u32 r_addr = readl(ovl->regs + DISP_REG_OVL_ADDR(ovl, idx));
+		u32 r_size = readl(ovl->regs + DISP_REG_OVL_SRC_SIZE(idx));
+		u32 r_roi = readl(ovl->regs + DISP_REG_OVL_ROI_SIZE);
+		u32 r_src = readl(ovl->regs + DISP_REG_OVL_SRC_CON);
+		u32 r_dp = readl(ovl->regs + DISP_REG_OVL_DATAPATH_CON);
+		u32 r_en = readl(ovl->regs + DISP_REG_OVL_EN);
+
+		/*
+		 * Called per layer per commit, so 60 Hz: unlimited printing
+		 * evicts the evidence it is here to collect. First few frames
+		 * answer the question; after that one line a second is plenty.
+		 */
+		static unsigned int xd_n;
+
+		/*
+		 * Is there anything in the buffer the OVL is told to fetch? A
+		 * correct address over zeroed memory looks exactly like a dead
+		 * pipeline on the glass.
+		 */
+		u32 px[2] = { 0, 0 };
+		bool have_px = false;
+
+		if (state->base.fb && state->base.fb->obj[0]) {
+			struct mtk_gem_obj *mg = to_mtk_gem_obj(state->base.fb->obj[0]);
+
+			if (mg->kvaddr) {
+				/* Centre of the image: the top-left corner is
+				 * legitimately black in a launcher or bootanim.
+				 */
+				size_t off = (size_t)(pending->height / 2) *
+					     pending->pitch +
+					     (size_t)(pending->width / 2) * 4;
+
+				if (off + sizeof(px) <= state->base.fb->obj[0]->size)
+					memcpy(px, (u8 *)mg->kvaddr + off, sizeof(px));
+				else
+					memcpy(px, mg->kvaddr, sizeof(px));
+				have_px = true;
+			}
+		}
+
+		/* A new address is a new buffer; log every one of those too. */
+		static unsigned int xd_last_addr;
+		bool xd_new = addr != xd_last_addr;
+
+		xd_last_addr = addr;
+		if (xd_n++ < 8 || xd_n % 300 == 0 || xd_new) {
+			struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
+			phys_addr_t pa = dom ? iommu_iova_to_phys(dom, addr) : 0;
+
+			pr_info("XDTRACE ovl%u #%u: cmdq=%s want con=0x%x addr=0x%x pa=%pa dom=%d size=0x%x | hw con=0x%x addr=0x%x size=0x%x roi=0x%x src_con=0x%x\n",
+				idx, xd_n, cmdq_pkt ? "pkt" : "cpu", con, addr, &pa, !!dom,
+				src_size, r_con, r_addr, r_size, r_roi, r_src);
+		}
+		if (xd_n < 8 || xd_n % 300 == 0)
+			pr_info("XDTRACE ovldp #%u: datapath=0x%08x en=0x%x\n",
+				xd_n, r_dp, r_en);
+		if (xd_n < 8 || xd_n % 300 == 0)
+			pr_info("XDTRACE ovlpx #%u: have=%d px0=0x%08x px1=0x%08x\n",
+				xd_n, have_px, px[0], px[1]);
+	}
 }
 
 void mtk_ovl_bgclr_in_on(struct device *dev)
@@ -649,6 +737,20 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 	priv->data = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, priv);
 
+	/*
+	 * A bootloader splash is fetched by physical address. Stop the layers
+	 * before the IOMMU is switched on under them, or the larb hangs.
+	 */
+	ret = clk_prepare_enable(priv->clk);
+	if (!ret) {
+		if (readl(priv->regs + DISP_REG_OVL_EN) & 1) {
+			writel(0, priv->regs + DISP_REG_OVL_SRC_CON);
+			msleep(40);
+			dev_info(dev, "bootloader layers stopped\n");
+		}
+		clk_disable_unprepare(priv->clk);
+	}
+
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
 	if (ret < 0)
@@ -683,6 +785,8 @@ static const struct mtk_disp_ovl_data mt2701_ovl_driver_data = {
 static const struct mtk_disp_ovl_data mt8173_ovl_driver_data = {
 	.addr = DISP_REG_OVL_ADDR_MT8173,
 	.gmc_bits = 8,
+	/* LK leaves DATAPATH_CON bit 0 set and OVL_RST clears it. */
+	.smi_id_en = true,
 	.layer_nr = 4,
 	.fmt_rgb565_is_0 = true,
 	.formats = mt8173_formats,

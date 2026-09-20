@@ -662,9 +662,114 @@ static bool arch_timer_counter_has_wa(void)
 #define arch_timer_counter_has_wa()			({false;})
 #endif /* CONFIG_ARM_ARCH_TIMER_OOL_WORKAROUND */
 
+/*
+ * Bring-up heartbeat: every tick, each CPU records jiffies and the context it
+ * interrupted into a fixed RAM window a DA peek can read after a silent hang.
+ */
+#include <linux/io.h>
+#include <linux/sched.h>
+#include <linux/stacktrace.h>
+#include <asm/irq_regs.h>
+#define XD_HB_PA	0x44541000UL
+struct xd_hb { u64 jiffies, pc, lr, sp; char comm[16]; u32 cpu, count; u32 pstate; u32 pad; };
+static struct xd_hb __iomem *xd_hb;
+#define XD_GICD_PA	0x10221000UL
+#define XD_GICC_PA	0x10222000UL
+static void __iomem *xd_gicd, *xd_gicc;
+static int __init xd_hb_init(void)
+{
+	xd_hb = ioremap_wc(XD_HB_PA, SZ_4K);
+	if (xd_hb)
+		memset_io(xd_hb, 0, SZ_4K);
+	xd_gicd = ioremap(XD_GICD_PA, SZ_4K);
+	xd_gicc = ioremap(XD_GICC_PA, SZ_8K);
+	return 0;
+}
+early_initcall(xd_hb_init);
+/*
+ * Liveness marks at +0xa00 (per CPU: count, arch timer count, site, caller)
+ * and a global ring of the last 32 marks at +0xb00. Callers are scheduler,
+ * idle, and the clock/voltage paths under suspicion.
+ */
+struct xd_mark { u64 cnt, tval, arg; u32 site, cpu; u64 caller; u32 daif, cntp_ctl; };
+
+/*
+ * GIC witness at +0xf00, one record per CPU, refreshed every 64th mark. RPR is
+ * the running priority: 0xff means nothing is active, anything else means an
+ * interrupt was taken and not yet EOI'd, which blocks every equal or lower
+ * priority interrupt on that CPU while it keeps executing normally.
+ */
+struct xd_gw { u32 rpr, hppir, ctlr, pmr, isenabler0, ispendr0, isactiver0, ms, prio28_31, bpr; };
+static void xd_gw_sample(int cpu, u64 tval)
+{
+	struct xd_gw __iomem *g;
+
+	if (!xd_gicc || !xd_gicd)
+		return;
+	g = (struct xd_gw __iomem *)((void __iomem *)xd_hb + 0xcc0) + cpu;
+	writel(readl(xd_gicc + 0x14), &g->rpr);
+	writel(readl(xd_gicc + 0x18), &g->hppir);
+	writel(readl(xd_gicc + 0x00), &g->ctlr);
+	writel(readl(xd_gicc + 0x04), &g->pmr);
+	writel(readl(xd_gicd + 0x100), &g->isenabler0);
+	writel(readl(xd_gicd + 0x200), &g->ispendr0);
+	writel(readl(xd_gicd + 0x300), &g->isactiver0);
+	writel((u32)div_u64(tval, 13000), &g->ms);
+	/* Priorities for INTID 28-31 are banked per CPU; the timer PPI is 30.
+	 * A value >= PMR is never signalled to this core. */
+	writel(readl(xd_gicd + 0x41c), &g->prio28_31);
+	writel(readl(xd_gicc + 0x08), &g->bpr);
+}
+void xd_hb_mark(unsigned int site, unsigned long arg)
+{
+	struct xd_mark __iomem *m;
+	int cpu = raw_smp_processor_id();
+	u64 tval;
+	u32 i;
+
+	if (!xd_hb || cpu >= 8)
+		return;
+	tval = arch_timer_read_counter();
+	m = (struct xd_mark __iomem *)((void __iomem *)xd_hb + 0xa00) + cpu;
+	writeq(readq(&m->cnt) + 1, &m->cnt);
+	writeq(tval, &m->tval);
+	writeq(arg, &m->arg);
+	writel(site, &m->site);
+	writel(cpu, &m->cpu);
+	writeq((u64)__builtin_return_address(0), &m->caller);
+	writel(read_sysreg(daif), &m->daif);
+	writel(read_sysreg(cntp_ctl_el0) & 7, &m->cntp_ctl);
+	if (!(readq(&m->cnt) & 63))
+		xd_gw_sample(cpu, tval);
+
+}
+EXPORT_SYMBOL(xd_hb_mark);
+
+static inline void xd_hb_tick(void)
+{
+	struct pt_regs *regs = get_irq_regs();
+	int cpu = raw_smp_processor_id();
+	struct xd_hb __iomem *h;
+
+	if (!xd_hb || cpu >= 8)
+		return;
+	h = xd_hb + cpu;
+	writeq(jiffies, &h->jiffies);
+	if (regs) {
+		writeq(regs->pc, &h->pc);
+		writeq(regs->regs[30], &h->lr);
+		writeq(regs->sp, &h->sp);
+		writel(regs->pstate, &h->pstate);
+	}
+	memcpy_toio(h->comm, current->comm, 16);
+	writel(cpu, &h->cpu);
+	writel(readl(&h->count) + 1, &h->count);
+}
+
 static __always_inline irqreturn_t timer_handler(const int access,
 					struct clock_event_device *evt)
 {
+	xd_hb_tick();
 	unsigned long ctrl;
 
 	ctrl = arch_timer_reg_read(access, ARCH_TIMER_REG_CTRL, evt);
@@ -678,8 +783,11 @@ static __always_inline irqreturn_t timer_handler(const int access,
 	return IRQ_NONE;
 }
 
+static void xd_tw_irq(void);
+
 static irqreturn_t arch_timer_handler_virt(int irq, void *dev_id)
 {
+	xd_tw_irq();
 	struct clock_event_device *evt = dev_id;
 
 	return timer_handler(ARCH_TIMER_VIRT_ACCESS, evt);
@@ -687,6 +795,7 @@ static irqreturn_t arch_timer_handler_virt(int irq, void *dev_id)
 
 static irqreturn_t arch_timer_handler_phys(int irq, void *dev_id)
 {
+	xd_tw_irq();
 	struct clock_event_device *evt = dev_id;
 
 	return timer_handler(ARCH_TIMER_PHYS_ACCESS, evt);
@@ -738,6 +847,138 @@ static int arch_timer_shutdown_phys_mem(struct clock_event_device *clk)
 	return arch_timer_shutdown(ARCH_TIMER_MEM_PHYS_ACCESS, clk);
 }
 
+
+/*
+ * Timer witness at +0xd80, per CPU: how often this CPU armed its clockevent
+ * against how often the interrupt arrived, plus the last CVAL and the control
+ * register read back at arm time. A core whose arm count keeps climbing while
+ * the interrupt count stops has a delivery problem, not a programming one.
+ */
+struct xd_tw { u64 arms, irqs, cval, ctrl, tval, ipis, ipi_t, irq_t; };
+static void xd_tw_arm(u64 cval, u64 ctrl)
+{
+	struct xd_tw __iomem *t;
+	int cpu = raw_smp_processor_id();
+
+	if (!xd_hb || cpu >= 8)
+		return;
+	t = (struct xd_tw __iomem *)((void __iomem *)xd_hb + 0xb20) + cpu;
+	writeq(readq(&t->arms) + 1, &t->arms);
+	writeq(cval, &t->cval);
+	writeq(ctrl, &t->ctrl);
+	writeq(arch_timer_read_counter(), &t->tval);
+}
+void xd_hb_ipi(void)
+{
+	struct xd_tw __iomem *t;
+	int cpu = raw_smp_processor_id();
+
+	if (!xd_hb || cpu >= 8)
+		return;
+	/* An IPI arriving after the timer stopped means only the PPI is dead. */
+	t = (struct xd_tw __iomem *)((void __iomem *)xd_hb + 0xb20) + cpu;
+	writeq(readq(&t->ipis) + 1, &t->ipis);
+	writeq(arch_timer_read_counter(), &t->ipi_t);
+}
+EXPORT_SYMBOL(xd_hb_ipi);
+
+/*
+ * sysirq witness at +0xe00: every polarity write upstream makes into MCUSYS,
+ * which the vendor kernel only ever writes through an ATF SMC. Counts writes
+ * and read-back mismatches, and keeps the last one.
+ */
+struct xd_si { u32 writes, mismatches, idx, want, got, ms, cpu, hwirq; char comm[16]; u64 stack[10]; };
+void xd_hb_sysirq(u32 idx, u32 want, u32 got)
+{
+	struct xd_si __iomem *r;
+
+	if (!xd_hb)
+		return;
+	r = (struct xd_si __iomem *)((void __iomem *)xd_hb + 0xe00);
+	writel(readl(&r->writes) + 1, &r->writes);
+	if (want != got)
+		writel(readl(&r->mismatches) + 1, &r->mismatches);
+	writel(idx, &r->idx);
+	writel(want, &r->want);
+	writel(got, &r->got);
+	writel((u32)div_u64(arch_timer_read_counter(), 13000), &r->ms);
+	writel(raw_smp_processor_id(), &r->cpu);
+	memcpy_toio(r->comm, current->comm, 16);
+	{
+		unsigned long st[10] = { 0 };
+		unsigned int n = stack_trace_save(st, 10, 1), i;
+
+		for (i = 0; i < 10; i++)
+			writeq(i < n ? st[i] : 0, &r->stack[i]);
+	}
+}
+EXPORT_SYMBOL(xd_hb_sysirq);
+
+/* Power-domain ring at +0xe80: the last 16 domain on/off events. */
+struct xd_pd { u64 tval; u32 cpu, ev; char name[8]; };
+static atomic_t xd_pd_idx;
+void xd_hb_pd(const char *name, u32 ev)
+{
+	struct xd_pd __iomem *r;
+	char n[8] = { 0 };
+	u32 i;
+
+	if (!xd_hb)
+		return;
+	i = atomic_inc_return(&xd_pd_idx) & 15;
+	r = (struct xd_pd __iomem *)((void __iomem *)xd_hb + 0xe80) + i;
+	strscpy_pad(n, name ? name : "?", sizeof(n));
+	writeq(arch_timer_read_counter(), &r->tval);
+	writel(raw_smp_processor_id(), &r->cpu);
+	writel(ev, &r->ev);
+	memcpy_toio(r->name, n, 8);
+}
+EXPORT_SYMBOL(xd_hb_pd);
+
+/*
+ * Probe ring in the display map reservation (0x44552000, 16 KB; the map
+ * snapshot that shares it is off in these builds): last 256 driver probes,
+ * start and end, with core and device name.
+ */
+#define XD_PROBE_PA	0x44552000UL
+struct xd_pr { u64 tval; u32 cpu, ev; s32 ret; char name[28]; };
+static void __iomem *xd_pr_base;
+static atomic_t xd_pr_idx;
+void xd_hb_probe(const char *name, u32 ev, int ret)
+{
+	struct xd_pr __iomem *r;
+	char n[28] = { 0 };
+	u32 i;
+
+	if (!xd_pr_base) {
+		xd_pr_base = ioremap_wc(XD_PROBE_PA, SZ_16K);
+		if (!xd_pr_base)
+			return;
+		memset_io(xd_pr_base, 0, SZ_16K);
+	}
+	i = atomic_inc_return(&xd_pr_idx) & 255;
+	r = (struct xd_pr __iomem *)xd_pr_base + i;
+	strscpy_pad(n, name ? name : "?", sizeof(n));
+	writeq(arch_timer_read_counter(), &r->tval);
+	writel(raw_smp_processor_id(), &r->cpu);
+	writel(ev, &r->ev);
+	writel(ret, &r->ret);
+	memcpy_toio(r->name, n, 28);
+}
+EXPORT_SYMBOL(xd_hb_probe);
+
+static void xd_tw_irq(void)
+{
+	struct xd_tw __iomem *t;
+	int cpu = raw_smp_processor_id();
+
+	if (!xd_hb || cpu >= 8)
+		return;
+	t = (struct xd_tw __iomem *)((void __iomem *)xd_hb + 0xb20) + cpu;
+	writeq(readq(&t->irqs) + 1, &t->irqs);
+	writeq(arch_timer_read_counter(), &t->irq_t);
+}
+
 static __always_inline void set_next_event(const int access, unsigned long evt,
 					   struct clock_event_device *clk)
 {
@@ -755,6 +996,7 @@ static __always_inline void set_next_event(const int access, unsigned long evt,
 
 	arch_timer_reg_write(access, ARCH_TIMER_REG_CVAL, evt + cnt, clk);
 	arch_timer_reg_write(access, ARCH_TIMER_REG_CTRL, ctrl, clk);
+	xd_tw_arm(evt + cnt, arch_timer_reg_read(access, ARCH_TIMER_REG_CTRL, clk));
 }
 
 static int arch_timer_set_next_event_virt(unsigned long evt,
