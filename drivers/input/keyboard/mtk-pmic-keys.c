@@ -28,6 +28,9 @@
 #define MTK_PMIC_MT6331_PWRKEY_RST	BIT(9)
 #define MTK_PMIC_MT6331_HOMEKEY_RST	BIT(8)
 
+/* MT6397 GPIO_SMT_CON3: internal pull-up on the HOME input, off out of reset */
+#define MTK_PMIC_MT6397_HOMEKEY_PUEN	BIT(8)
+
 #define MTK_PMIC_PWRKEY_INDEX	0
 #define MTK_PMIC_HOMEKEY_INDEX	1
 #define MTK_PMIC_MAX_KEY_COUNT	2
@@ -54,6 +57,9 @@ struct mtk_pmic_regs {
 	const struct mtk_pmic_keys_regs keys_regs[MTK_PMIC_MAX_KEY_COUNT];
 	u32 pmic_rst_reg;
 	u32 rst_lprst_mask; /* Long-press reset timeout bitmask */
+	/* Home input pull-up, where the PMIC has one and it is not default-on */
+	u32 homekey_pu_reg;
+	u32 homekey_pu_mask;
 };
 
 static const struct mtk_pmic_regs mt6397_regs = {
@@ -65,6 +71,8 @@ static const struct mtk_pmic_regs mt6397_regs = {
 		0x10, MT6397_INT_RSV, 0x8, MTK_PMIC_HOMEKEY_RST),
 	.pmic_rst_reg = MT6397_TOP_RST_MISC,
 	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
+	.homekey_pu_reg = MT6397_GPIO_SMT_CON3,
+	.homekey_pu_mask = MTK_PMIC_MT6397_HOMEKEY_PUEN,
 };
 
 static const struct mtk_pmic_regs mt6323_regs = {
@@ -383,6 +391,16 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		}
 
 		index++;
+	}
+
+	/* The HOME input floats without its pull-up, so the key never toggles. */
+	if (mtk_pmic_regs->homekey_pu_mask && index > MTK_PMIC_HOMEKEY_INDEX) {
+		error = regmap_update_bits(keys->regmap,
+					   mtk_pmic_regs->homekey_pu_reg,
+					   mtk_pmic_regs->homekey_pu_mask,
+					   mtk_pmic_regs->homekey_pu_mask);
+		if (error)
+			return error;
 	}
 
 	error = input_register_device(input_dev);
