@@ -1395,12 +1395,11 @@
 };
 
 /*
- * Mainline binds a driver to the first MDP read engine only, so the write
- * engines' IOMMU ports are never enabled and they would emit raw IOVAs.
- * One larb per device: the larb0 engines are the ones the firmware uses.
+ * Mainline binds a driver to the first MDP read engine only, so no other
+ * engine's IOMMU port is ever enabled and it would emit raw IOVAs. The VPU
+ * firmware runs RDMA1 -> RSZ2 -> WROT1, all larb4; one larb per device.
  */
 &mdp_rdma0 {
-	iommus = <&iommu M4U_PORT_MDP_RDMA0>,
-		 <&iommu M4U_PORT_MDP_WDMA>,
-		 <&iommu M4U_PORT_MDP_WROT0>;
+	iommus = <&iommu M4U_PORT_MDP_RDMA1>,
+		 <&iommu M4U_PORT_MDP_WROT1>;
 };
