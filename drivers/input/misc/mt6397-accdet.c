@@ -13,6 +13,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/iio/consumer.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/mt6397/core.h>
@@ -55,6 +56,21 @@
 #define MT6397_ACCDET_AB_MIC		1	/* mic bias loaded: 4-pole */
 #define MT6397_ACCDET_AB_OPEN		3	/* open circuit */
 
+/*
+ * CON0 doubles as the mode register the vendor calls ACCDET_RSV. Bit 5
+ * routes the sense line into AUXADC channel 5 for a button read.
+ */
+#define MT6397_ACCDET_RSV_ADC_ON	0x10b0
+#define MT6397_ACCDET_RSV_ADC_OFF	0x1090
+
+/*
+ * Button thresholds in millivolts, from the vendor. A press pulls the
+ * sense line down by an amount the button's series resistor picks.
+ */
+#define MT6397_ACCDET_KEY_MAX_MV	500
+#define MT6397_ACCDET_KEY_NEXT_MV	240
+#define MT6397_ACCDET_KEY_PREV_MV	90
+
 #define MT6397_ACCDET_IRQ_POLL_US	200
 #define MT6397_ACCDET_IRQ_TIMEOUT_US	60000
 /*
@@ -68,9 +84,12 @@ struct mt6397_accdet {
 	struct input_dev *input;
 	struct device *dev;
 	struct gpio_desc *jack_gpio;
+	struct iio_channel *key_adc;
 	struct delayed_work jack_work;
 	bool plugged;
 	bool has_mic;
+	/* Key currently held, 0 when none. */
+	unsigned int key_down;
 	/* PWM and debounce timings, from firmware */
 	u32 pwm_width;
 	u32 pwm_thresh;
@@ -140,6 +159,79 @@ static int mt6397_accdet_read_ab(struct mt6397_accdet *accdet, unsigned int *ab)
 	return 0;
 }
 
+/*
+ * The button sits on the mic line, so a press is only distinguishable from
+ * an empty jack on a headset that declared a microphone at insertion.
+ */
+static unsigned int mt6397_accdet_keycode(struct mt6397_accdet *accdet)
+{
+	int mv, ret;
+
+	if (!accdet->key_adc)
+		return 0;
+
+	ret = regmap_write(accdet->regmap, MT6397_ACCDET_CON0,
+			   MT6397_ACCDET_RSV_ADC_ON);
+	if (ret)
+		return 0;
+
+	ret = iio_read_channel_processed(accdet->key_adc, &mv);
+
+	regmap_write(accdet->regmap, MT6397_ACCDET_CON0,
+		     MT6397_ACCDET_RSV_ADC_OFF);
+
+	if (ret < 0) {
+		dev_dbg(accdet->dev, "button adc read failed: %d\n", ret);
+		return 0;
+	}
+
+	if (mv >= MT6397_ACCDET_KEY_MAX_MV)
+		return 0;
+	if (mv >= MT6397_ACCDET_KEY_NEXT_MV)
+		return KEY_NEXTSONG;
+	if (mv >= MT6397_ACCDET_KEY_PREV_MV)
+		return KEY_PREVIOUSSONG;
+	return KEY_PLAYPAUSE;
+}
+
+static void mt6397_accdet_key_release(struct mt6397_accdet *accdet)
+{
+	if (!accdet->key_down)
+		return;
+
+	input_report_key(accdet->input, accdet->key_down, 0);
+	input_sync(accdet->input);
+	accdet->key_down = 0;
+}
+
+static void mt6397_accdet_key_update(struct mt6397_accdet *accdet,
+				     unsigned int ab)
+{
+	unsigned int key;
+
+	if (!accdet->plugged || !accdet->has_mic) {
+		mt6397_accdet_key_release(accdet);
+		return;
+	}
+
+	/* The comparator only leaves the mic state while a button is held. */
+	if (ab != MT6397_ACCDET_AB_LOW) {
+		mt6397_accdet_key_release(accdet);
+		return;
+	}
+
+	if (accdet->key_down)
+		return;
+
+	key = mt6397_accdet_keycode(accdet);
+	if (!key)
+		return;
+
+	accdet->key_down = key;
+	input_report_key(accdet->input, key, 1);
+	input_sync(accdet->input);
+}
+
 static void mt6397_accdet_report(struct mt6397_accdet *accdet)
 {
 	input_report_switch(accdet->input, SW_HEADPHONE_INSERT,
@@ -169,16 +261,21 @@ static void mt6397_accdet_jack_work(struct work_struct *work)
 	if (!plugged) {
 		accdet->plugged = false;
 		accdet->has_mic = false;
+		mt6397_accdet_key_release(accdet);
 		mt6397_accdet_report(accdet);
 		return;
 	}
 
 	accdet->plugged = true;
 
+	/*
+	 * The comparator is not trustworthy on this board: AB reads MIC with
+	 * the jack empty as readily as with a headset in, so every jack is
+	 * reported 3-pole until it is understood.
+	 */
 	if (mt6397_accdet_read_ab(accdet, &ab))
 		return;
 
-	accdet->has_mic = (ab == MT6397_ACCDET_AB_MIC);
 	mt6397_accdet_report(accdet);
 }
 
@@ -242,10 +339,11 @@ static irqreturn_t mt6397_accdet_irq(int irq, void *data)
 	if (mt6397_accdet_read_ab(accdet, &ab))
 		return IRQ_HANDLED;
 
-	if (ab == MT6397_ACCDET_AB_MIC && !accdet->has_mic) {
-		accdet->has_mic = true;
-		mt6397_accdet_report(accdet);
-	}
+	/*
+	 * Buttons ride on the mic line and need a comparator that moves; this
+	 * one does not, so the key path stays inert until has_mic can be set.
+	 */
+	mt6397_accdet_key_update(accdet, ab);
 
 	return IRQ_HANDLED;
 }
@@ -297,6 +395,16 @@ static int mt6397_accdet_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(accdet->jack_gpio),
 				     "no jack presence gpio\n");
 
+	/* Without the ADC the jack still works; only its buttons are lost. */
+	accdet->key_adc = devm_iio_channel_get(dev, "accdet");
+	if (IS_ERR(accdet->key_adc)) {
+		if (PTR_ERR(accdet->key_adc) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		dev_info(dev, "no button adc channel: %ld\n",
+			 PTR_ERR(accdet->key_adc));
+		accdet->key_adc = NULL;
+	}
+
 	accdet->input = devm_input_allocate_device(dev);
 	if (!accdet->input)
 		return -ENOMEM;
@@ -305,6 +413,9 @@ static int mt6397_accdet_probe(struct platform_device *pdev)
 	accdet->input->id.bustype = BUS_HOST;
 	input_set_capability(accdet->input, EV_SW, SW_HEADPHONE_INSERT);
 	input_set_capability(accdet->input, EV_SW, SW_MICROPHONE_INSERT);
+	input_set_capability(accdet->input, EV_KEY, KEY_PLAYPAUSE);
+	input_set_capability(accdet->input, EV_KEY, KEY_PREVIOUSSONG);
+	input_set_capability(accdet->input, EV_KEY, KEY_NEXTSONG);
 
 	INIT_DELAYED_WORK(&accdet->jack_work, mt6397_accdet_jack_work);
 

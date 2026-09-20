@@ -859,6 +859,8 @@
 		pmic_accdet: accdet {
 			compatible = "mediatek,mt6397-accdet";
 			jack-gpios = <&pio 37 GPIO_ACTIVE_HIGH>;
+			io-channels = <&pmic_auxadc 5>;
+			io-channel-names = "accdet";
 			pinctrl-names = "default";
 			pinctrl-0 = <&accdet_pins>;
 		};
