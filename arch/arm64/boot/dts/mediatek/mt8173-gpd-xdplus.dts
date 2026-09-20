@@ -851,6 +851,17 @@
 			#io-channel-cells = <1>;
 		};
 
+		/*
+		 * Headset detect. GPIO37 is the jack's mechanical presence
+		 * switch; the PMIC comparator only tells mic from no mic.
+		 */
+		pmic_accdet: accdet {
+			compatible = "mediatek,mt6397-accdet";
+			jack-gpios = <&pio 37 GPIO_ACTIVE_LOW>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&accdet_pins>;
+		};
+
 		/* 10 mOhm sense resistor; 93 % is the vendor's per-pack gain. */
 		pmic_fgadc: fgadc {
 			compatible = "mediatek,mt6397-fgadc";
@@ -1087,6 +1098,14 @@
 				 <MT8173_PIN_70_SPI_MI__FUNC_GPIO70>,
 				 <MT8173_PIN_96_URXD1__FUNC_GPIO96>,
 				 <MT8173_PIN_131_I2S0_DATA0__FUNC_GPIO131>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	accdet_pins: accdet-pins {
+		pins {
+			pinmux = <MT8173_PIN_37_EINT16__FUNC_GPIO37>;
 			input-enable;
 			bias-pull-up;
 		};

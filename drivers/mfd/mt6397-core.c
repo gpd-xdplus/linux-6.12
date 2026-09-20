@@ -99,6 +99,10 @@ static const struct resource mt6331_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6331_IRQ_STATUS_HOMEKEY, "homekey"),
 };
 
+static const struct resource mt6397_accdet_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6397_IRQ_ACCDET, "accdet"),
+};
+
 static const struct resource mt6397_keys_resources[] = {
 	DEFINE_RES_IRQ_NAMED(MT6397_IRQ_PWRKEY, "powerkey"),
 	DEFINE_RES_IRQ_NAMED(MT6397_IRQ_HOMEKEY, "homekey"),
@@ -256,6 +260,11 @@ static const struct mfd_cell mt6397_devs[] = {
 	}, {
 		.name = "mt6397-fgadc",
 		.of_compatible = "mediatek,mt6397-fgadc",
+	}, {
+		.name = "mt6397-accdet",
+		.num_resources = ARRAY_SIZE(mt6397_accdet_resources),
+		.resources = mt6397_accdet_resources,
+		.of_compatible = "mediatek,mt6397-accdet",
 	}
 };
 
