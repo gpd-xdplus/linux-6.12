@@ -848,6 +848,11 @@
 			};
 		};
 
+		pmic_auxadc: auxadc {
+			compatible = "mediatek,mt6397-auxadc";
+			#io-channel-cells = <1>;
+		};
+
 		mt6397codec: codec {
 			compatible = "mediatek,mt6397-codec";
 			/* raised from 10000: capture rails at stream start,
