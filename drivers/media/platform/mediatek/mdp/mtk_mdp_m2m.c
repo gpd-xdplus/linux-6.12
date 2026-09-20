@@ -432,8 +432,10 @@ static void mtk_mdp_prepare_addr(struct mtk_mdp_ctx *ctx,
 
 	pix_size = frame->width * frame->height;
 	planes = min_t(u32, frame->fmt->num_planes, ARRAY_SIZE(addr->addr));
+	/* One dma-buf may carry every plane: data_offset places each of them. */
 	for (i = 0; i < planes; i++)
-		addr->addr[i] = vb2_dma_contig_plane_dma_addr(vb, i);
+		addr->addr[i] = vb2_dma_contig_plane_dma_addr(vb, i) +
+				vb->planes[i].data_offset;
 
 	if (planes == 1) {
 		if (frame->fmt->pixelformat == V4L2_PIX_FMT_YVU420) {

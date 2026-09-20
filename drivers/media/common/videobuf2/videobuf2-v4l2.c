@@ -263,6 +263,15 @@ static int vb2_fill_vb2_v4l2_buffer(struct vb2_buffer *vb, struct v4l2_buffer *b
 						psrc->bytesused : pdst->length;
 				pdst->data_offset = psrc->data_offset;
 			}
+		} else if (b->memory == VB2_MEMORY_DMABUF) {
+			/* Lets one dma-buf back every plane of a capture buffer. */
+			for (plane = 0; plane < vb->num_planes; ++plane) {
+				if (b->m.planes[plane].data_offset >=
+				    planes[plane].length)
+					return -EINVAL;
+				planes[plane].data_offset =
+					b->m.planes[plane].data_offset;
+			}
 		}
 	} else {
 		/*
