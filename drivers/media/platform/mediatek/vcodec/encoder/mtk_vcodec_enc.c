@@ -1171,11 +1171,14 @@ static void mtk_venc_worker(struct work_struct *work)
 	}
 
 	memset(&frm_buf, 0, sizeof(frm_buf));
+	/* One dma-buf may carry every plane: data_offset places each of them. */
 	for (i = 0; i < src_buf->vb2_buf.num_planes ; i++) {
+		unsigned int off = src_buf->vb2_buf.planes[i].data_offset;
+
 		frm_buf.fb_addr[i].dma_addr =
-				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i);
+				vb2_dma_contig_plane_dma_addr(&src_buf->vb2_buf, i) + off;
 		frm_buf.fb_addr[i].size =
-				(size_t)src_buf->vb2_buf.planes[i].length;
+				(size_t)src_buf->vb2_buf.planes[i].length - off;
 	}
 	bs_buf.va = vb2_plane_vaddr(&dst_buf->vb2_buf, 0);
 	bs_buf.dma_addr = vb2_dma_contig_plane_dma_addr(&dst_buf->vb2_buf, 0);
