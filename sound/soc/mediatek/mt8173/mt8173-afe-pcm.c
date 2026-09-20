@@ -387,14 +387,40 @@ static int mt8173_afe_adda_prepare(struct snd_pcm_substream *substream,
 				   struct snd_soc_dai *dai)
 {
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt8173_afe_private *afe_priv = afe->platform_priv;
 	unsigned int rate = substream->runtime->rate;
 	unsigned int val;
 	int fs;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+		int i2s_fs;
+
 		fs = mt8173_afe_adda_dl_fs(rate);
 		if (fs < 0)
 			return fs;
+
+		/*
+		 * Samples reach the PMIC over the I2S DAC output block, so it
+		 * has to run for this back end too. Without it every ADDA
+		 * register reads correct, the DMA runs, and the codec is fed
+		 * nothing but silence.
+		 */
+		i2s_fs = mt8173_afe_i2s_fs(rate);
+		if (i2s_fs < 0)
+			return i2s_fs;
+
+		regmap_update_bits(afe->regmap, AUDIO_TOP_CON0,
+				   AUD_TCON0_PDN_22M | AUD_TCON0_PDN_24M, 0);
+		mt8173_afe_dais_set_clks(afe,
+					 afe_priv->clocks[MT8173_CLK_I2S1_M],
+					 rate * 256, NULL, 0);
+
+		regmap_update_bits(afe->regmap, AFE_I2S_CON1,
+				   ~(unsigned int)AFE_I2S_CON1_EN,
+				   AFE_I2S_CON1_RATE(i2s_fs) |
+				   AFE_I2S_CON1_FORMAT_I2S);
+		regmap_update_bits(afe->regmap, AFE_I2S_CON1,
+				   AFE_I2S_CON1_EN, AFE_I2S_CON1_EN);
 
 		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON0, 0);
 		regmap_write(afe->regmap, AFE_ADDA_PREDIS_CON1, 0);
