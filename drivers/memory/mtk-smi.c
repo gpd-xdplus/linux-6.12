@@ -244,9 +244,9 @@ static int mtk_smi_larb_config_port_mt8167(struct device *dev)
 #define MT8173_INFRA_MISC		0xf00
 #define MT8173_INFRA_4GB_EN		BIT(13)
 
-/* Vendor global port id of each larb's port 0; only the display larbs. */
+/* Vendor global port id of each larb's port 0. */
 static const int mt8173_larb_port_base[MTK_LARB_NR_MAX] = {
-	[0] = 0, [1] = 8, [2] = -1, [3] = -1, [4] = 54, [5] = -1,
+	[0] = 0, [1] = 8, [2] = 18, [3] = 39, [4] = 54, [5] = 60,
 };
 
 static bool xd612_m4u_tee_enable = true;
