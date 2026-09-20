@@ -263,6 +263,14 @@ config MANAGER_SBS
 	  This driver can also be built as a module. If so, the module will be
 	  called sbs-manager.
 
+config BATTERY_MT6397_FGADC
+	tristate "MediaTek MT6397 PMIC coulomb counter"
+	depends on MFD_MT6397
+	help
+	  Say Y here to enable the hardware coulomb counter inside the
+	  MediaTek MT6397 PMIC. It reports battery current and accumulated
+	  charge for a board fuel gauge to consume.
+
 config BATTERY_XDPLUS
 	tristate "GPD XD+ voltage-derived battery gauge"
 	depends on OF
