@@ -1393,3 +1393,14 @@
 		opp-microvolt = <1080000>;
 	};
 };
+
+/*
+ * Mainline binds a driver to the first MDP read engine only, so the write
+ * engines' IOMMU ports are never enabled and they would emit raw IOVAs.
+ * One larb per device: the larb0 engines are the ones the firmware uses.
+ */
+&mdp_rdma0 {
+	iommus = <&iommu M4U_PORT_MDP_RDMA0>,
+		 <&iommu M4U_PORT_MDP_WDMA>,
+		 <&iommu M4U_PORT_MDP_WROT0>;
+};
