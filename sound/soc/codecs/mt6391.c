@@ -1384,6 +1384,12 @@ static void mt6391_turn_on_adc(struct mt6391_priv *codec_data, int adc_type)
 		mt6391_set_reg(codec_data, MT6397_NCP_CLKDIV_CON1, 0x0000, 0xffff);
 		mt6391_set_reg(codec_data, MT6397_AUDDIGMI_CON0, 0x0180, 0x0180);
 
+		/* capture rails at the start of every stream; test whether the
+		 * bias/preamp caps need longer than the DT default to settle.
+		 */
+		pr_info("XDTRACE audio: adc_on type=%d rate=%u warmup_us=%u\n",
+			adc_type, rate, warmup_time);
+
 		if (warmup_time > 0)
 			usleep_range(warmup_time, warmup_time + 1);
 	}

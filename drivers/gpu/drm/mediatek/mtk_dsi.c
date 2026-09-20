@@ -5,6 +5,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/component.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
@@ -31,6 +32,31 @@
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
+#include "xd612_dispdump.h"
+#include <linux/xd_hb.h>
+
+/* 1: program the vendor kernel's DSI link values instead of the computed ones. */
+static int xd612_vendor_dsi;
+module_param(xd612_vendor_dsi, int, 0444);
+static int xd612_dsi_hs;
+module_param(xd612_dsi_hs, int, 0444);
+/* 1: read twice in every read-modify-write; the DSI block hands back the previous read. */
+static int xd612_dsi_dblread = 1;
+module_param(xd612_dsi_dblread, int, 0444);
+static struct delayed_work xd612_post_dump;
+static int xd612_post_n;
+static void xd612_post_dump_fn(struct work_struct *w)
+{
+	/* Three samples a second apart: a running stream moves the state regs. */
+	if (xd612_post_n == 0)
+		xd612_dispdump("post", XDD_ALL);
+	else if (xd612_post_n < 3)
+		xd612_dispdump(xd612_post_n == 1 ? "post2" : "post3", XDD_DSI0 | XDD_OVL0 | XDD_RDMA0 | XDD_MUTEX | XDD_LARB0 | XDD_M4U | XDD_PM);
+	/* Map snapshot keeps refreshing so the DA peek gets the latest. */
+	xd612_regmap_snap();
+	xd612_post_n++;
+	schedule_delayed_work(&xd612_post_dump, xd612_post_n < 3 ? HZ : 2 * HZ);
+}
 
 #define DSI_START		0x00
 
@@ -240,6 +266,8 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
 {
 	u32 temp = readl(dsi->regs + offset);
 
+	if (xd612_dsi_dblread)
+		temp = readl(dsi->regs + offset);
 	writel((temp & ~mask) | (data & mask), dsi->regs + offset);
 }
 
@@ -365,6 +393,12 @@ static void mtk_dsi_set_mode(struct mtk_dsi *dsi)
 	}
 
 	writel(vid_mode, dsi->regs + DSI_MODE_CTRL);
+	{
+		u32 rb = readl(dsi->regs + DSI_MODE_CTRL);
+
+		pr_info("XDTRACE dsi: set_mode flags=0x%lx vid_mode=%u rb=%u\n",
+			dsi->mode_flags, vid_mode, rb);
+	}
 }
 
 static void mtk_dsi_set_vm_cmd(struct mtk_dsi *dsi)
@@ -644,6 +678,7 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 	u32 status, tmp;
 	u32 flag = LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG | VM_DONE_INT_FLAG;
 
+	xd_hb_mark(XD_HB_DSI_IRQ, dsi->refcount);
 	status = readl(dsi->regs + DSI_INTSTA) & flag;
 
 	if (status) {
@@ -691,6 +726,8 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 
 	dsi->data_rate = DIV_ROUND_UP_ULL(dsi->vm.pixelclock * bit_per_pixel,
 					  dsi->lanes);
+	if (xd612_vendor_dsi)
+		dsi->data_rate = 406000000;
 
 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 	if (ret < 0) {
@@ -712,7 +749,22 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 		goto err_disable_engine_clk;
 	}
 
+	{
+		u32 a1 = readl(dsi->regs + DSI_PSCTRL);
+		u32 a2 = readl(dsi->regs + DSI_PSCTRL);
+		u32 b1 = readl(dsi->regs + DSI_VACT_NL);
+		u32 b2 = readl(dsi->regs + DSI_VACT_NL);
+		u32 b3;
+
+		udelay(20);
+		b3 = readl(dsi->regs + DSI_VACT_NL);
+		pr_info("XDTRACE dsi lag: ps %x %x vact %x %x %x | eng=%lu dig=%lu hs=%lu\n",
+			a1, a2, b1, b2, b3, clk_get_rate(dsi->engine_clk),
+			clk_get_rate(dsi->digital_clk), clk_get_rate(dsi->hs_clk));
+	}
 	mtk_dsi_enable(dsi);
+	pr_info("XDTRACE dsi con_ctrl after enable: %x %x\n",
+		readl(dsi->regs + DSI_CON_CTRL), readl(dsi->regs + DSI_CON_CTRL));
 
 	if (dsi->driver_data->has_shadow_ctl)
 		writel(FORCE_COMMIT | BYPASS_SHADOW,
@@ -731,6 +783,25 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
 	mtk_dsi_ps_control(dsi, true);
 	mtk_dsi_set_vm_cmd(dsi);
 	mtk_dsi_config_vdo_timing(dsi);
+	if (xd612_vendor_dsi) {
+		/* Values read off the vendor kernel with the panel working. */
+		writel(0x0d080304, dsi->regs + DSI_PHY_TIMECON0);
+		writel(0x16140610, dsi->regs + DSI_PHY_TIMECON1);
+		writel(0x0f140000, dsi->regs + DSI_PHY_TIMECON2);
+		writel(0x00081603, dsi->regs + DSI_PHY_TIMECON3);
+		writel(8, dsi->regs + DSI_HSA_WC);
+		writel(116, dsi->regs + DSI_HBP_WC);
+		writel(108, dsi->regs + DSI_HFP_WC);
+		writel(0x10000, dsi->regs + DSI_HSTX_CKL_WC);
+		mtk_dsi_mask(dsi, DSI_TXRX_CTRL, HSTX_CKLP_EN | EXT_TE_EN,
+			     HSTX_CKLP_EN | EXT_TE_EN);
+	}
+	pr_info("XDTRACE dsi: vendor=%d rate=%u hsa=%u hbp=%u hfp=%u txrx=0x%x tim=%08x %08x %08x %08x\n",
+		xd612_vendor_dsi, dsi->data_rate,
+		readl(dsi->regs + DSI_HSA_WC), readl(dsi->regs + DSI_HBP_WC),
+		readl(dsi->regs + DSI_HFP_WC), readl(dsi->regs + DSI_TXRX_CTRL),
+		readl(dsi->regs + DSI_PHY_TIMECON0), readl(dsi->regs + DSI_PHY_TIMECON1),
+		readl(dsi->regs + DSI_PHY_TIMECON2), readl(dsi->regs + DSI_PHY_TIMECON3));
 	mtk_dsi_set_interrupt_enable(dsi);
 	enable_irq(dsi->irq);
 
@@ -799,13 +870,35 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 	if (dsi->enabled)
 		return;
 
+	pr_info("XDTRACE dsi: output_enable entry data_rate=%u lanes=%u\n",
+		dsi->data_rate, dsi->lanes);
 	mtk_dsi_lane_ready(dsi);
 	mtk_dsi_set_mode(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
 
 	mtk_dsi_start(dsi);
+	{
+		u32 mc = readl(dsi->regs + DSI_MODE_CTRL);
+		u32 st = readl(dsi->regs + DSI_START);
+		u32 ie = readl(dsi->regs + DSI_INTEN);
+
+		pr_info("XDTRACE dsi: started mode_ctrl=%u start=%u inten=%u\n",
+			mc, st, ie);
+	}
 
 	dsi->enabled = true;
+	{
+		static bool once;
+
+		if (!once) {
+			once = true;
+			INIT_DELAYED_WORK(&xd612_post_dump, xd612_post_dump_fn);
+		}
+	}
+	xd612_post_n = 0;
+#ifndef XD612_NO_POST
+	schedule_delayed_work(&xd612_post_dump, HZ);
+#endif
 }
 
 static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
@@ -813,6 +906,7 @@ static void mtk_output_dsi_disable(struct mtk_dsi *dsi)
 	if (!dsi->enabled)
 		return;
 
+	cancel_delayed_work_sync(&xd612_post_dump);
 	dsi->enabled = false;
 }
 
@@ -1065,39 +1159,43 @@ static u32 mtk_dsi_recv_cnt(u8 type, u8 *read_data)
 
 static void mtk_dsi_cmdq(struct mtk_dsi *dsi, const struct mipi_dsi_msg *msg)
 {
-	const char *tx_buf = msg->tx_buf;
-	u8 config, cmdq_size, cmdq_off, type = msg->type;
-	u32 reg_val, cmdq_mask, i;
+	const u8 *tx_buf = msg->tx_buf;
+	u8 config, type = msg->type;
 	u32 reg_cmdq_off = dsi->driver_data->reg_cmdq_off;
+	u32 words[1 + DIV_ROUND_UP(256, 4)] = { 0 };
+	u32 cmdq_size, cmdq_off, i;
 
 	if (MTK_DSI_HOST_IS_READ(type))
 		config = BTA;
 	else
 		config = (msg->tx_len > 2) ? LONG_PACKET : SHORT_PACKET;
+	/* XD612 experiment: writes in HS (CMDQ config bit 3). */
+	if (xd612_dsi_hs && !MTK_DSI_HOST_IS_READ(type))
+		config |= BIT(3);
 
 	if (msg->tx_len > 2) {
 		cmdq_size = 1 + (msg->tx_len + 3) / 4;
 		cmdq_off = 4;
-		cmdq_mask = CONFIG | DATA_ID | DATA_0 | DATA_1;
-		reg_val = (msg->tx_len << 16) | (type << 8) | config;
+		words[0] = (msg->tx_len << 16) | (type << 8) | config;
 	} else {
 		cmdq_size = 1;
 		cmdq_off = 2;
-		cmdq_mask = CONFIG | DATA_ID;
-		reg_val = (type << 8) | config;
+		words[0] = (type << 8) | config;
 	}
 
-	for (i = 0; i < msg->tx_len; i++)
-		mtk_dsi_mask(dsi, (reg_cmdq_off + cmdq_off + i) & (~0x3U),
-			     (0xffUL << (((i + cmdq_off) & 3U) * 8U)),
-			     tx_buf[i] << (((i + cmdq_off) & 3U) * 8U));
+	/*
+	 * Compose whole words and only ever write them: a read-modify-write
+	 * per byte corrupts the packet when a read of this block goes stale.
+	 */
+	for (i = 0; i < msg->tx_len && (cmdq_off + i) / 4 < ARRAY_SIZE(words); i++)
+		words[(cmdq_off + i) / 4] |= (u32)tx_buf[i] << (((cmdq_off + i) & 3U) * 8U);
 
-	mtk_dsi_mask(dsi, reg_cmdq_off, cmdq_mask, reg_val);
-	mtk_dsi_mask(dsi, DSI_CMDQ_SIZE, CMDQ_SIZE, cmdq_size);
-	if (dsi->driver_data->cmdq_long_packet_ctl) {
-		/* Disable setting cmdq_size automatically for long packets */
-		mtk_dsi_mask(dsi, DSI_CMDQ_SIZE, CMDQ_SIZE_SEL, CMDQ_SIZE_SEL);
-	}
+	for (i = 0; i < cmdq_size && i < ARRAY_SIZE(words); i++)
+		writel(words[i], dsi->regs + reg_cmdq_off + i * 4);
+
+	if (dsi->driver_data->cmdq_long_packet_ctl)
+		cmdq_size |= CMDQ_SIZE_SEL;
+	writel(cmdq_size, dsi->regs + DSI_CMDQ_SIZE);
 }
 
 static ssize_t mtk_dsi_host_send_cmd(struct mtk_dsi *dsi,
@@ -1138,7 +1236,18 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
 
 	mtk_dsi_lane_ready(dsi);
 
-	ret = mtk_dsi_host_send_cmd(dsi, msg, irq_flag);
+	/* XD612 experiment: HS writes need the clock lane in HS too. */
+	if (xd612_dsi_hs && !MTK_DSI_HOST_IS_READ(msg->type)) {
+		bool clk_hs = mtk_dsi_clk_hs_state(dsi);
+
+		if (!clk_hs)
+			mtk_dsi_clk_hs_mode(dsi, 1);
+		ret = mtk_dsi_host_send_cmd(dsi, msg, irq_flag);
+		if (!clk_hs)
+			mtk_dsi_clk_hs_mode(dsi, 0);
+	} else {
+		ret = mtk_dsi_host_send_cmd(dsi, msg, irq_flag);
+	}
 	if (ret)
 		goto restore_dsi_mode;
 

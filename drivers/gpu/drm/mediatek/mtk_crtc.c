@@ -22,6 +22,7 @@
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
 #include "mtk_drm_drv.h"
+#include "xd612_dispdump.h"
 #include "mtk_gem.h"
 #include "mtk_plane.h"
 
@@ -384,6 +385,16 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 	if (ret < 0) {
 		DRM_ERROR("Failed to enable component clocks: %d\n", ret);
 		goto err_mutex_unprepare;
+	}
+
+	{
+		/* LK's engine state, clocks on, nothing of ours written yet. */
+		static bool dumped;
+
+		if (!dumped) {
+			dumped = true;
+			xd612_dispdump("pre", XDD_ENGINES | XDD_MEM);
+		}
 	}
 
 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
@@ -1125,18 +1136,20 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 	mtk_crtc->cmdq_client.chan =
 			mbox_request_channel(&mtk_crtc->cmdq_client.client, i);
 	if (IS_ERR(mtk_crtc->cmdq_client.chan)) {
-		dev_dbg(dev, "mtk_crtc %d failed to create mailbox client, writing register by CPU now\n",
+		dev_info(dev, "mtk_crtc %d failed to create mailbox client, writing register by CPU now\n",
 			drm_crtc_index(&mtk_crtc->base));
 		mtk_crtc->cmdq_client.chan = NULL;
 	}
 
+	dev_info(dev, "XDTRACE crtc%d cmdq chan=%s\n", drm_crtc_index(&mtk_crtc->base),
+		 mtk_crtc->cmdq_client.chan ? "GCE" : "CPU");
 	if (mtk_crtc->cmdq_client.chan) {
 		ret = of_property_read_u32_index(priv->mutex_node,
 						 "mediatek,gce-events",
 						 i,
 						 &mtk_crtc->cmdq_event);
 		if (ret) {
-			dev_dbg(dev, "mtk_crtc %d failed to get mediatek,gce-events property\n",
+			dev_info(dev, "mtk_crtc %d failed to get mediatek,gce-events property\n",
 				drm_crtc_index(&mtk_crtc->base));
 			mbox_free_channel(mtk_crtc->cmdq_client.chan);
 			mtk_crtc->cmdq_client.chan = NULL;
@@ -1145,7 +1158,7 @@ int mtk_crtc_create(struct drm_device *drm_dev, const unsigned int *path,
 					      &mtk_crtc->cmdq_handle,
 					      PAGE_SIZE);
 			if (ret) {
-				dev_dbg(dev, "mtk_crtc %d failed to create cmdq packet\n",
+				dev_info(dev, "mtk_crtc %d failed to create cmdq packet\n",
 					drm_crtc_index(&mtk_crtc->base));
 				mbox_free_channel(mtk_crtc->cmdq_client.chan);
 				mtk_crtc->cmdq_client.chan = NULL;

@@ -6,6 +6,7 @@
  */
 
 #include <linux/context_tracking.h>
+#include <linux/io.h>
 #include <linux/kasan.h>
 #include <linux/linkage.h>
 #include <linux/lockdep.h>
@@ -566,10 +567,41 @@ static void noinstr el1_fpac(struct pt_regs *regs, unsigned long esr)
 	exit_to_kernel_mode(regs);
 }
 
+/* Per-CPU witness of the last EL1 synchronous exception and SError, in the
+ * heartbeat page (0x44541000 + 0x600 / + 0x800): a CPU that dies in a fault
+ * leaves its ESR/ELR/FAR behind for the DA peek. */
+struct xd_exc { u64 count, esr, elr, far, sp; u64 pad[3]; };
+static struct xd_exc __iomem *xd_exc_sync, __iomem *xd_exc_serr;
+static int __init xd_exc_init(void)
+{
+	void __iomem *p = ioremap_wc(0x44541000UL, SZ_4K);
+
+	if (p) {
+		xd_exc_sync = p + 0x600;
+		xd_exc_serr = p + 0x800;
+	}
+	return 0;
+}
+early_initcall(xd_exc_init);
+static __always_inline void xd_exc_note(struct xd_exc __iomem *base, struct pt_regs *regs, unsigned long esr)
+{
+	struct xd_exc __iomem *w;
+
+	if (!base)
+		return;
+	w = base + raw_smp_processor_id();
+	writeq(esr, &w->esr);
+	writeq(regs->pc, &w->elr);
+	writeq(read_sysreg(far_el1), &w->far);
+	writeq(regs->sp, &w->sp);
+	writeq(readq(&w->count) + 1, &w->count);
+}
+
 asmlinkage void noinstr el1h_64_sync_handler(struct pt_regs *regs)
 {
 	unsigned long esr = read_sysreg(esr_el1);
 
+	xd_exc_note(xd_exc_sync, regs, esr);
 	switch (ESR_ELx_EC(esr)) {
 	case ESR_ELx_EC_DABT_CUR:
 	case ESR_ELx_EC_IABT_CUR:
@@ -655,6 +687,7 @@ asmlinkage void noinstr el1h_64_error_handler(struct pt_regs *regs)
 {
 	unsigned long esr = read_sysreg(esr_el1);
 
+	xd_exc_note(xd_exc_serr, regs, esr);
 	local_daif_restore(DAIF_ERRCTX);
 	arm64_enter_nmi(regs);
 	do_serror(regs, esr);

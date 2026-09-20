@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
+#include <linux/xd_hb.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
@@ -122,8 +123,11 @@ static void mtk_pll_set_rate_regs(struct mtk_clk_pll *pll, u32 pcw,
 
 	/* restore tuner_en */
 	__mtk_pll_tuner_enable(pll);
+	xd_hb_mark(XD_HB_CLK_PLL, pcw);
 
-	udelay(20);
+	/* The vendor mt8173 driver waits 30 us here and marks it as not to be
+	 * changed; the mux is released after this delay. */
+	udelay(30);
 }
 
 /*

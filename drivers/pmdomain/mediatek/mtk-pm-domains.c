@@ -3,6 +3,7 @@
  * Copyright (c) 2020 Collabora Ltd.
  */
 #include <linux/clk.h>
+#include <linux/xd_hb.h>
 #include <linux/clk-provider.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -230,7 +231,7 @@ static int scpsys_regulator_disable(struct regulator *supply)
 	return supply ? regulator_disable(supply) : 0;
 }
 
-static int scpsys_power_on(struct generic_pm_domain *genpd)
+static int scpsys_power_on_inner(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
 	struct scpsys *scpsys = pd->scpsys;
@@ -307,7 +308,7 @@ err_reg:
 	return ret;
 }
 
-static int scpsys_power_off(struct generic_pm_domain *genpd)
+static int scpsys_power_off_inner(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
 	struct scpsys *scpsys = pd->scpsys;
@@ -346,6 +347,27 @@ static int scpsys_power_off(struct generic_pm_domain *genpd)
 	scpsys_regulator_disable(pd->supply);
 
 	return 0;
+}
+
+/* Power-domain witness: every on/off, start and end, on the core doing it. */
+static int scpsys_power_on(struct generic_pm_domain *genpd)
+{
+	int ret;
+
+	xd_hb_pd(genpd->name, 1);
+	ret = scpsys_power_on_inner(genpd);
+	xd_hb_pd(genpd->name, 2);
+	return ret;
+}
+
+static int scpsys_power_off(struct generic_pm_domain *genpd)
+{
+	int ret;
+
+	xd_hb_pd(genpd->name, 3);
+	ret = scpsys_power_off_inner(genpd);
+	xd_hb_pd(genpd->name, 4);
+	return ret;
 }
 
 static struct

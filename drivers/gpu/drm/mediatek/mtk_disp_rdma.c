@@ -194,6 +194,12 @@ void mtk_rdma_config(struct device *dev, unsigned int width,
 			   DISP_REG_RDMA_SIZE_CON_0, 0xfff);
 	mtk_ddp_write_mask(cmdq_pkt, height, &rdma->cmdq_reg, rdma->regs,
 			   DISP_REG_RDMA_SIZE_CON_1, 0xfffff);
+	/* Readback: a stale size here means the packets are not executing. */
+	pr_info("XDTRACE rdma: cmdq=%s want %ux%u | hw size0=0x%x size1=0x%x gcon=0x%x\n",
+		cmdq_pkt ? "pkt" : "cpu", width, height,
+		readl(rdma->regs + DISP_REG_RDMA_SIZE_CON_0),
+		readl(rdma->regs + DISP_REG_RDMA_SIZE_CON_1),
+		readl(rdma->regs + DISP_REG_RDMA_GLOBAL_CON));
 
 	if (rdma->fifo_size)
 		rdma_fifo_size = rdma->fifo_size;

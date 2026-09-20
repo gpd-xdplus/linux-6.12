@@ -334,6 +334,10 @@ static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int ban
  * Additionally, The iommu consumers always use the CPU phyiscal address.
  */
 #define MTK_IOMMU_4GB_MODE_REMAP_BASE	 0x140000000UL
+static bool xd612_no4gb = false;
+module_param(xd612_no4gb, bool, 0444);
+static unsigned int xd612_vld_pa_rng = 0x301;
+module_param(xd612_vld_pa_rng, uint, 0444);
 
 static LIST_HEAD(m4ulist);	/* List all the M4U HWs */
 
@@ -610,6 +614,10 @@ static int mtk_iommu_config(struct mtk_iommu_data *data, struct device *dev,
 			larb_mmu->mmu |= portid_msk;
 		else
 			larb_mmu->mmu &= ~portid_msk;
+		pr_info("XDTRACE m4u config %s: larb%u ports 0x%lx enable=%d mmu now 0x%x larbdev %s rpm=%d\n",
+			dev_name(dev), larbid, portid_msk, enable, larb_mmu->mmu,
+			larb_mmu->dev ? dev_name(larb_mmu->dev) : "none",
+			larb_mmu->dev ? larb_mmu->dev->power.runtime_status : -1);
 	} else if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_INFRA)) {
 		if (MTK_IOMMU_HAS_FLAG(data->plat_data, CFG_IFA_MASTER_IN_ATF)) {
 			arm_smccc_smc(MTK_SIP_KERNEL_IOMMU_CONTROL,
@@ -1054,7 +1062,13 @@ static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int ban
 	}
 	writel_relaxed(regval, bank0->base + REG_MMU_CTRL_REG);
 
-	if (data->enable_4GB &&
+	if (xd612_no4gb) {
+		/* PTEs carry no bit 32 here: validate the 1-4 GB window itself. */
+		writel_relaxed(xd612_vld_pa_rng, bank0->base + REG_MMU_VLD_PA_RNG);
+		pr_info("XDTRACE m4u: vld_pa_rng=%#x ivrp=%#x\n",
+			readl_relaxed(bank0->base + REG_MMU_VLD_PA_RNG),
+			readl_relaxed(bank0->base + REG_MMU_IVRP_PADDR));
+	} else if (data->enable_4GB &&
 	    MTK_IOMMU_HAS_FLAG(data->plat_data, HAS_VLD_PA_RNG)) {
 		/*
 		 * If 4GB mode is enabled, the validate PA range is from
@@ -1339,6 +1353,13 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 		data->enable_4GB = !!(val & F_DDR_4GB_SUPPORT_EN);
+		/* Experiment: the panel shows white with bit 32 in the PTEs. */
+		if (xd612_no4gb) {
+			/* DRAM is used below 4 GB only; the bootloader's 4 GB mode
+			 * makes the M4U reject every PA without bit 32. */
+			pr_info("XDTRACE m4u: infra 4GB bit %d, forcing enable_4GB off\n", data->enable_4GB);
+			data->enable_4GB = false;
+		}
 	}
 
 	banks_num = data->plat_data->banks_num;
