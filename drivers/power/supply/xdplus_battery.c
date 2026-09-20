@@ -12,6 +12,8 @@
  * voltage and the reading reads high.
  */
 
+#include <linux/iio/consumer.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -21,7 +23,40 @@ struct xdplus_battery {
 	struct power_supply *psy;
 	struct power_supply *charger;
 	struct power_supply_battery_info *info;
+	struct power_supply *fg;
+	struct iio_channel *vbat;
+	struct iio_channel *ocv;
+	int charge_offset_uah;	/* counter reading that means "empty" */
+	bool coulomb;
 };
+
+/*
+ * The charger's own battery ADC steps 20 mV, and the OCV curve is flat
+ * enough here that one step moves the reported capacity by three points.
+ * The PMIC's battery sense channel steps about 4.7 mV, so prefer it and
+ * keep the charger only as a fallback.
+ */
+static int xdplus_battery_voltage(struct xdplus_battery *bat, int *uv)
+{
+	union power_supply_propval v;
+	int mv, ret;
+
+	if (bat->vbat) {
+		ret = iio_read_channel_processed(bat->vbat, &mv);
+		if (!ret) {
+			*uv = mv * 1000;
+			return 0;
+		}
+	}
+
+	ret = power_supply_get_property(bat->charger,
+					POWER_SUPPLY_PROP_VOLTAGE_NOW, &v);
+	if (ret)
+		return ret;
+
+	*uv = v.intval;
+	return 0;
+}
 
 static enum power_supply_property xdplus_battery_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
@@ -33,6 +68,8 @@ static enum power_supply_property xdplus_battery_props[] = {
 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 };
 
 /* Pass a property straight through from the charger. */
@@ -43,24 +80,61 @@ static int xdplus_battery_from_charger(struct xdplus_battery *bat,
 	return power_supply_get_property(bat->charger, psp, val);
 }
 
+static int xdplus_battery_charge(struct xdplus_battery *bat, int *uah)
+{
+	union power_supply_propval c;
+	int ret;
+
+	if (!bat->fg)
+		return -ENODATA;
+
+	ret = power_supply_get_property(bat->fg,
+					POWER_SUPPLY_PROP_CHARGE_COUNTER, &c);
+	if (ret)
+		return ret;
+
+	*uah = c.intval - bat->charge_offset_uah;
+	return 0;
+}
+
+/*
+ * Coulomb counting once the counter has been seeded, because the OCV curve
+ * is flat enough here that terminal voltage alone swings several points
+ * under load. Voltage remains the fallback and the seed.
+ */
 static int xdplus_battery_capacity(struct xdplus_battery *bat, int *capacity)
 {
-	union power_supply_propval v, t;
-	int temp = 20, ret;
+	union power_supply_propval t;
+	int temp = 20, uv, ret;
 
-	ret = power_supply_get_property(bat->charger,
-					POWER_SUPPLY_PROP_VOLTAGE_NOW, &v);
+	ret = xdplus_battery_voltage(bat, &uv);
 	if (ret)
 		return ret;
 
 	if (!power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_TEMP, &t))
 		temp = t.intval / 10;
 
-	ret = power_supply_batinfo_ocv2cap(bat->info, v.intval, temp);
+	ret = power_supply_batinfo_ocv2cap(bat->info, uv, temp);
 	if (ret < 0)
 		return ret;
 
 	*capacity = ret;
+	return 0;
+}
+
+static int xdplus_battery_capacity_now(struct xdplus_battery *bat, int *capacity)
+{
+	int full = bat->info->charge_full_design_uah;
+	int uah, ret;
+
+	if (!bat->coulomb || full <= 0)
+		return xdplus_battery_capacity(bat, capacity);
+
+	ret = xdplus_battery_charge(bat, &uah);
+	if (ret)
+		return xdplus_battery_capacity(bat, capacity);
+
+	*capacity = clamp(DIV_ROUND_CLOSEST(uah / 100, full / 10000), 0, 100);
 	return 0;
 }
 
@@ -74,12 +148,18 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_HEALTH:
-	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 	case POWER_SUPPLY_PROP_TEMP:
 		return xdplus_battery_from_charger(bat, psp, val);
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		return xdplus_battery_voltage(bat, &val->intval);
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		if (!bat->fg)
+			return -ENODATA;
+		return power_supply_get_property(bat->fg, psp, val);
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		return xdplus_battery_charge(bat, &val->intval);
 	case POWER_SUPPLY_PROP_CAPACITY:
-		ret = xdplus_battery_capacity(bat, &val->intval);
-		return ret;
+		return xdplus_battery_capacity_now(bat, &val->intval);
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		return 0;
@@ -105,6 +185,42 @@ static const struct power_supply_desc xdplus_battery_desc = {
 	.get_property = xdplus_battery_get_property,
 };
 
+/*
+ * Anchor the counter to a real charge. The PMIC latches the battery
+ * voltage at power-on, before any load, so that reading is a true
+ * open-circuit voltage and the OCV table converts it honestly. Without
+ * it the counter only ever reports charge moved since boot.
+ */
+static void xdplus_battery_seed(struct xdplus_battery *bat)
+{
+	struct device *dev = &bat->psy->dev;
+	union power_supply_propval c;
+	int full = bat->info->charge_full_design_uah;
+	int mv, cap, ret;
+
+	if (!bat->fg || !bat->ocv || full <= 0)
+		return;
+
+	ret = iio_read_channel_processed(bat->ocv, &mv);
+	if (ret) {
+		dev_info(dev, "no boot OCV, capacity stays voltage based\n");
+		return;
+	}
+
+	cap = power_supply_batinfo_ocv2cap(bat->info, mv * 1000, 20);
+	if (cap < 0)
+		return;
+
+	ret = power_supply_get_property(bat->fg,
+					POWER_SUPPLY_PROP_CHARGE_COUNTER, &c);
+	if (ret)
+		return;
+
+	bat->charge_offset_uah = c.intval - (int)div_u64((u64)full * cap, 100);
+	bat->coulomb = true;
+	dev_info(dev, "seeded at %d%% from a %d mV boot OCV\n", cap, mv);
+}
+
 static int xdplus_battery_probe(struct platform_device *pdev)
 {
 	struct power_supply_config cfg = { };
@@ -123,7 +239,6 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	 * time out every i2c and mmc transfer on the system. A private
 	 * property gets the same phandle without the supplicant link.
 	 */
-	dev_info(dev, "xdbat: probe enter\n");
 	bat->charger = devm_power_supply_get_by_phandle(dev, "gpd,charger");
 	if (IS_ERR(bat->charger))
 		return dev_err_probe(dev, PTR_ERR(bat->charger),
@@ -131,7 +246,30 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	if (!bat->charger)
 		return dev_err_probe(dev, -EPROBE_DEFER, "charger not ready\n");
 
-	dev_info(dev, "xdbat: charger ok\n");
+	/* The coulomb counter is optional: without it capacity is voltage only. */
+	bat->fg = devm_power_supply_get_by_phandle(dev, "gpd,fuel-gauge");
+	if (IS_ERR(bat->fg)) {
+		if (PTR_ERR(bat->fg) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(bat->fg),
+					     "bad fuel gauge\n");
+		bat->fg = NULL;
+	} else if (!bat->fg) {
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "fuel gauge not ready\n");
+	}
+
+	bat->ocv = devm_iio_channel_get(dev, "batsns_ocv");
+	if (IS_ERR(bat->ocv))
+		bat->ocv = NULL;
+
+	bat->vbat = devm_iio_channel_get(dev, "batsns");
+	if (IS_ERR(bat->vbat)) {
+		if (PTR_ERR(bat->vbat) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		bat->vbat = NULL;
+		dev_info(dev, "no PMIC battery sense channel, using the charger\n");
+	}
+
 	cfg.drv_data = bat;
 	cfg.fwnode = dev_fwnode(dev);
 
@@ -140,7 +278,6 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(bat->psy),
 				     "failed to register battery\n");
 
-	dev_info(dev, "xdbat: psy registered\n");
 	ret = power_supply_get_battery_info(bat->psy, &bat->info);
 	if (ret)
 		return dev_err_probe(dev, ret, "no monitored-battery info\n");
@@ -151,7 +288,8 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 				     "battery node has no OCV table\n");
 	}
 
-	dev_info(dev, "xdbat: probe done\n");
+	xdplus_battery_seed(bat);
+
 	platform_set_drvdata(pdev, bat);
 	return 0;
 }

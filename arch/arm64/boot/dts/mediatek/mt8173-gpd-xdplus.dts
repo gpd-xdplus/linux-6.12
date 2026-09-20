@@ -202,6 +202,9 @@
 		compatible = "gpd,xdplus-battery";
 		gpd,charger = <&bq25892>;
 		monitored-battery = <&battery>;
+		io-channels = <&pmic_auxadc 0>, <&pmic_auxadc 8>;
+		io-channel-names = "batsns", "batsns_ocv";
+		gpd,fuel-gauge = <&pmic_fgadc>;
 		status = "okay";
 	};
 
@@ -846,6 +849,13 @@
 		pmic_auxadc: auxadc {
 			compatible = "mediatek,mt6397-auxadc";
 			#io-channel-cells = <1>;
+		};
+
+		/* 10 mOhm sense resistor; 93 % is the vendor's per-pack gain. */
+		pmic_fgadc: fgadc {
+			compatible = "mediatek,mt6397-fgadc";
+			mediatek,sense-resistor-micro-ohms = <10000>;
+			mediatek,gain-percent = <93>;
 		};
 
 		mt6397codec: codec {
