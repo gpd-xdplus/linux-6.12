@@ -718,7 +718,8 @@ static int raw_to_mcelsius_v1(struct mtk_thermal *mt, int sensno, s32 raw)
 	tmp = 203450520 << 3;
 	tmp /= mt->conf->cali_val + mt->o_slope;
 	tmp /= 10000 + mt->adc_ge;
-	tmp *= raw - mt->vts[sensno] - 3350;
+	/* vts[] is indexed by fuse slot, which is not the sensor number for TSABB. */
+	tmp *= raw - mt->vts[mt->conf->vts_index[sensno]] - 3350;
 	tmp >>= 3;
 
 	return mt->degc_cali * 500 - tmp;
