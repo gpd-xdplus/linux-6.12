@@ -71,6 +71,7 @@ enum mt6397_auxadc_channel {
 	MT6397_AUXADC_ACCDET,
 	MT6397_AUXADC_CH6,
 	MT6397_AUXADC_CH7,
+	MT6397_AUXADC_OCV,
 	MT6397_AUXADC_CHANS_MAX
 };
 
@@ -79,11 +80,13 @@ enum mt6397_auxadc_channel {
  * @hw_chan:	value written to CHSEL; ISENSE is measured on channel 0
  * @num:	scale numerator, the external divider ratio
  * @den:	scale denominator
+ * @latched:	result the hardware captured on its own; read it, never convert
  */
 struct mt6397_auxadc_desc {
 	u8 hw_chan;
 	u16 num;
 	u16 den;
+	bool latched;
 };
 
 static const struct mt6397_auxadc_desc mt6397_auxadc_descs[] = {
@@ -95,6 +98,12 @@ static const struct mt6397_auxadc_desc mt6397_auxadc_descs[] = {
 	[MT6397_AUXADC_ACCDET]	= { .hw_chan = 5, .num = 1,   .den = 1 },
 	[MT6397_AUXADC_CH6]	= { .hw_chan = 6, .num = 1,   .den = 1 },
 	[MT6397_AUXADC_CH7]	= { .hw_chan = 7, .num = 1,   .den = 1 },
+	/*
+	 * The battery voltage the hardware sampled at power-on, before any
+	 * load: an open-circuit reading a fuel gauge can be seeded from.
+	 */
+	[MT6397_AUXADC_OCV]	= { .hw_chan = 8, .num = 4, .den = 1,
+				    .latched = true },
 };
 
 #define MT6397_AUXADC_CHAN(_idx, _name)					\
@@ -124,6 +133,7 @@ static const struct iio_chan_spec mt6397_auxadc_channels[] = {
 	MT6397_AUXADC_CHAN(ACCDET, "accdet"),
 	MT6397_AUXADC_CHAN(CH6, "adc6"),
 	MT6397_AUXADC_CHAN(CH7, "adc7"),
+	MT6397_AUXADC_CHAN(OCV, "batsns_ocv"),
 };
 
 struct mt6397_auxadc {
@@ -219,6 +229,18 @@ static int mt6397_auxadc_read_adc(struct mt6397_auxadc *adc,
 		&mt6397_auxadc_descs[chan->address];
 	unsigned int val;
 	int ret;
+
+	if (desc->latched) {
+		ret = regmap_read(adc->regmap,
+				  MT6397_AUXADC_ADC0 + (desc->hw_chan << 1),
+				  &val);
+		if (ret)
+			return ret;
+		if (!(val & MT6397_AUXADC_RDY))
+			return -ENODATA;
+		*out = val & MT6397_AUXADC_VAL;
+		return 0;
+	}
 
 	ret = mt6397_auxadc_setup(adc, chan->address);
 	if (ret)
