@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 
 #define MT6397_TOP_CKPDN_CLR		0x0106
 #define MT6397_TOP_CKPDN2_CLR		0x010c
@@ -46,10 +47,35 @@ struct mt6397_led {
 
 struct mt6397_leds {
 	struct regmap *regmap;
-	/* ISINKS_CON2 is shared between channels */
+	/*
+	 * The indicator anode sits on the panel rail, which the display
+	 * pipeline drops when it runtime-suspends. An enabled sink then
+	 * lights nothing, so the rail is held for as long as any channel is.
+	 */
+	struct regulator *vled;
+	unsigned int lit;
+	/* ISINKS_CON2 is shared between channels, as is the rail above */
 	struct mutex lock;
 	struct mt6397_led led[MT6397_MAX_LEDS];
 };
+
+static int mt6397_led_supply(struct mt6397_leds *leds, unsigned int ch, bool on)
+{
+	bool was = leds->lit;
+	int ret = 0;
+
+	if (!leds->vled)
+		return 0;
+	if (on)
+		leds->lit |= BIT(ch);
+	else
+		leds->lit &= ~BIT(ch);
+	if (!was && leds->lit)
+		ret = regulator_enable(leds->vled);
+	else if (was && !leds->lit)
+		ret = regulator_disable(leds->vled);
+	return ret;
+}
 
 static int mt6397_led_set(struct led_classdev *cdev,
 			  enum led_brightness brightness)
@@ -61,12 +87,19 @@ static int mt6397_led_set(struct led_classdev *cdev,
 
 	mutex_lock(&led->parent->lock);
 
+	if (brightness) {
+		ret = mt6397_led_supply(led->parent, ch, true);
+		if (ret)
+			goto out;
+	}
+
 	if (!brightness) {
 		ret = regmap_update_bits(map, MT6397_ISINKS_CON3,
 					 MT6397_ISINK_CH_EN(ch), 0);
 		if (!ret)
 			ret = regmap_update_bits(map, MT6397_ISINKS_CON2,
 						 MT6397_ISINK_RSV2(ch), 0);
+		mt6397_led_supply(led->parent, ch, false);
 		goto out;
 	}
 
@@ -118,6 +151,13 @@ static int mt6397_led_probe(struct platform_device *pdev)
 
 	leds->regmap = hw->regmap;
 	mutex_init(&leds->lock);
+
+	leds->vled = devm_regulator_get_optional(dev, "vled");
+	if (IS_ERR(leds->vled)) {
+		if (PTR_ERR(leds->vled) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		leds->vled = NULL;
+	}
 
 	for_each_available_child_of_node(dev_of_node(dev), child) {
 		struct led_init_data init_data = {
