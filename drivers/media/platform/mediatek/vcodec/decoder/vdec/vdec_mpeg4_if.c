@@ -195,6 +195,10 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	inst->reg_base.mc = mtk_vcodec_get_reg_addr(reg_base, VDEC_CM);
 	inst->reg_base.av = mtk_vcodec_get_reg_addr(reg_base, VDEC_AV);
 	inst->reg_base.pp = mtk_vcodec_get_reg_addr(reg_base, VDEC_PP);
+	/* XDPLUS-DEBUG: names for the pointers the write trace prints. */
+	pr_info("XDMP4 BASE MISC=%px VLD=%px VLDTOP=%px MC=%px MV=%px PP=%px\n",
+		inst->reg_base.misc, inst->reg_base.vld, inst->reg_base.top,
+		inst->reg_base.mc, inst->reg_base.av, inst->reg_base.pp);
 
 	if (!inst->reg_base.misc || !inst->reg_base.vld || !inst->reg_base.top ||
 	    !inst->reg_base.mc || !inst->reg_base.av || !inst->reg_base.pp) {
@@ -646,12 +650,8 @@ static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	u32 len = bs->size;
 	u32 val;
 
-	/* 0x101 when the previous picture was a B, and bit 1 after an I. */
-	val = (hdr->prev_pic_type == MP4_PIC_P ||
-	       hdr->prev_pic_type == MP4_PIC_B) ? 0x100 : 0x101;
-	if (hdr->prev_pic_type == MP4_PIC_I)
-		val |= 2;
-	mp4_w(vld, 0x1e8, val);
+	/* Constant over every picture of the capture, I, P and B alike. */
+	mp4_w(vld, 0x1e8, 0x00000100);
 	mp4_w(vld, 0x1c8, 0x00010001);
 
 	/* Packed picture type and mode flags; only two bits are ever set. */
