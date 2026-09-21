@@ -504,8 +504,11 @@ static void mp4_write_mv_window(struct vdec_mpeg4_inst *inst)
 	mp4_w(av, 0x2ec, 0xffffffff);
 	mp4_w(av, 0x2f0, ratio);
 	mp4_w(av, 0x2f4, 0x00000000);
-	mp4_w(av, 0x2f8, 0x40000000);
-	mp4_w(av, 0x2fc, 0x40000000);
+	/* MPEG-4 only: neither appears anywhere in an H.263 trace. */
+	if (!inst->h263) {
+		mp4_w(av, 0x2f8, 0x40000000);
+		mp4_w(av, 0x2fc, 0x40000000);
+	}
 	mp4_w(av, 0x2d8, 0x00000000);
 	mp4_w(av, 0x2dc, 0x00000000);
 	mp4_w(av, 0x20c, (u32)(mv >> 4));
