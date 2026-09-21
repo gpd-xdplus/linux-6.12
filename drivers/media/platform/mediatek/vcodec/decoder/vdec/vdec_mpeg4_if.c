@@ -54,6 +54,7 @@
 #define MP4_MISC_DCM_CON		0x0ec
 #define MP4_MISC_SRST			0x0f4
 #define MP4_MISC_IRQ_CFG		0x0a4
+#define MP4_MISC_IRQ_DONE		0x00001000
 #define MP4_MISC_BREAK			0x100
 #define MP4_MISC_BREAK_STAT		0x104
 #define MP4_MISC_BREAK_DONE		0x00000011
@@ -826,6 +827,25 @@ static void mp4_log_state(struct vdec_mpeg4_inst *inst, const char *when)
 }
 
 /*
+ * Completion, read rather than waited for: this block raises bit 12 of the
+ * interrupt status and the shared handler tests bit 16, so no interrupt ever
+ * arrives. 60 ms is well past a 1080p picture's decode time.
+ */
+static bool mp4_wait_done(struct vdec_mpeg4_inst *inst)
+{
+	unsigned int i;
+
+	for (i = 0; i < 60; i++) {
+		if (readl(inst->reg_base.misc + MP4_MISC_IRQ_CFG) &
+		    MP4_MISC_IRQ_DONE)
+			return true;
+		udelay(1000);
+	}
+
+	return false;
+}
+
+/*
  * The vendor's hardware break, issued only when the block is still marked
  * running after the wait. The 20 ms cap on the status poll is the vendor's.
  */
@@ -906,11 +926,13 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (mp4_dbg)
 		mp4_log_state(inst, "trigger");
 
-	if (mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
-					 WAIT_INTR_TIMEOUT_MS, 0)) {
-		if (inst->frm_cnt < 4)
-			mp4_log_state(inst, "timeout");
-	}
+	/*
+	 * This block signals done on bit 12 of the interrupt status, not the
+	 * bit 16 the shared handler tests, so the interrupt never arrives and
+	 * the status register is the only thing that knows.
+	 */
+	if (!mp4_wait_done(inst))
+		mp4_log_state(inst, "timeout");
 	else if (mp4_dbg)
 		mp4_log_state(inst, "done");
 
