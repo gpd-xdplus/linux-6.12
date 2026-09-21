@@ -61,8 +61,21 @@ static irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 
 	ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_CORE);
 
+	/*
+	 * An interrupt can arrive after the context that armed it is gone --
+	 * the AP-driven decoders do not wait on it, so it is always late.
+	 * There is nothing to wake and nothing to record: clear it and go.
+	 */
+	if (!ctx) {
+		writel(readl(vdec_misc_addr) | VDEC_IRQ_CFG,
+		       dev->reg_base[VDEC_MISC] + VDEC_IRQ_CFG_REG);
+		writel(readl(vdec_misc_addr) & ~VDEC_IRQ_CLR,
+		       dev->reg_base[VDEC_MISC] + VDEC_IRQ_CFG_REG);
+		return IRQ_HANDLED;
+	}
+
 	/* An AP-driven decoder leaves the block marked active at done. */
-	if (!(ctx && ctx->ap_driven) && !mtk_vcodec_is_hw_active(dev)) {
+	if (!ctx->ap_driven && !mtk_vcodec_is_hw_active(dev)) {
 		mtk_v4l2_vdec_err(ctx, "DEC ISR, VDEC active is not 0x0");
 		return IRQ_HANDLED;
 	}
