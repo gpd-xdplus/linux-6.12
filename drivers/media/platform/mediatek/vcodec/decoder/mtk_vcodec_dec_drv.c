@@ -61,7 +61,8 @@ static irqreturn_t mtk_vcodec_dec_irq_handler(int irq, void *priv)
 
 	ctx = mtk_vcodec_get_curr_ctx(dev, MTK_VDEC_CORE);
 
-	if (!mtk_vcodec_is_hw_active(dev)) {
+	/* An AP-driven decoder leaves the block marked active at done. */
+	if (!(ctx && ctx->ap_driven) && !mtk_vcodec_is_hw_active(dev)) {
 		mtk_v4l2_vdec_err(ctx, "DEC ISR, VDEC active is not 0x0");
 		return IRQ_HANDLED;
 	}

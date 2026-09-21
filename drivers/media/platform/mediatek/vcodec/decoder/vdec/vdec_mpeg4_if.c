@@ -43,7 +43,8 @@
 #define MP4_PIC_S			3
 
 /* SYS is a syscon here and is reached through mtk_vcodec_write_vdecsys(). */
-#define MP4_SYS_TRIGGER			0x000
+#define MP4_SYS_CG			0x000
+#define MP4_SYS_CG_ACTIVE		0x00000010
 #define MP4_SYS_CKEN			0x018
 
 #define MP4_MISC_SRST_SEL		0x004
@@ -52,7 +53,10 @@
 #define MP4_MISC_FUNC_CON		0x0cc
 #define MP4_MISC_DCM_CON		0x0ec
 #define MP4_MISC_SRST			0x0f4
-#define MP4_MISC_START			0x100
+#define MP4_MISC_IRQ_CFG		0x0a4
+#define MP4_MISC_BREAK			0x100
+#define MP4_MISC_BREAK_STAT		0x104
+#define MP4_MISC_BREAK_DONE		0x00000011
 #define MP4_MISC_IRQ_CON		0x178
 
 #define MP4_VLD_SRST			0x108
@@ -763,6 +767,7 @@ static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
 		return -ENOMEM;
 
 	inst->ctx = ctx;
+	ctx->ap_driven = true;
 	inst->h263 = ctx->q_data[MTK_Q_DATA_SRC].fmt &&
 		     ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc == V4L2_PIX_FMT_H263;
 
@@ -805,6 +810,42 @@ static int mp4_stage_bitstream(struct vdec_mpeg4_inst *inst,
 	memcpy(inst->bs_buf.va, bs->va, bs->size);
 	memset(inst->bs_buf.va + bs->size, 0, MP4_BS_SLACK);
 	return 0;
+}
+
+/* Trigger-time and done-time state, for bring-up only. */
+static void mp4_log_state(struct vdec_mpeg4_inst *inst, const char *when)
+{
+	unsigned int cg = 0;
+
+	regmap_read(inst->ctx->dev->vdecsys_regmap, MP4_SYS_CG, &cg);
+	mtk_v4l2_vdec_err(inst->ctx,
+			  "mp4 %s frm=%u cg=0x%08x irq=0x%08x brk=0x%08x",
+			  when, inst->frm_cnt, cg,
+			  readl(inst->reg_base.misc + MP4_MISC_IRQ_CFG),
+			  readl(inst->reg_base.misc + MP4_MISC_BREAK_STAT));
+}
+
+/*
+ * The vendor's hardware break, issued only when the block is still marked
+ * running after the wait. The 20 ms cap on the status poll is the vendor's.
+ */
+static void mp4_break_hw(struct vdec_mpeg4_inst *inst)
+{
+	unsigned int cg = 0, i;
+
+	regmap_read(inst->ctx->dev->vdecsys_regmap, MP4_SYS_CG, &cg);
+	if (!(cg & MP4_SYS_CG_ACTIVE))
+		return;
+
+	mp4_w(inst->reg_base.misc, MP4_MISC_BREAK, 0x00000001);
+	for (i = 0; i < 20; i++) {
+		u32 st = readl(inst->reg_base.misc + MP4_MISC_BREAK_STAT);
+
+		if ((st & MP4_MISC_BREAK_DONE) == MP4_MISC_BREAK_DONE)
+			return;
+		udelay(1000);
+	}
+	mtk_vdec_err(inst->ctx, "MPEG-4 HW break did not complete");
 }
 
 static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
@@ -858,53 +899,35 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	mp4_w(inst->reg_base.misc, MP4_MISC_SRST_SEL, 0x00000001);
 	mp4_write_mv_window(inst);
 	mp4_write_mc_window(inst, fb);
+
+	/* The last write of the VLD program is the decode trigger. */
 	mp4_write_vld_window(inst, bs);
 
+	if (mp4_dbg)
+		mp4_log_state(inst, "trigger");
+
+	if (mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
+					 WAIT_INTR_TIMEOUT_MS, 0)) {
+		if (inst->frm_cnt < 4)
+			mp4_log_state(inst, "timeout");
+	}
+	else if (mp4_dbg)
+		mp4_log_state(inst, "done");
+
 	/*
-	 * The interrupt acknowledge and the trigger sit strictly on the far
-	 * side of the wait; the vendor list is split here and the order is
-	 * load-bearing.
+	 * Post-decode: re-arm the block, then read back the motion-vector
+	 * state the hardware just produced. P pictures only.
 	 */
 	mp4_w(inst->reg_base.misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
 	mp4_w(inst->reg_base.misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
 	mp4_w(inst->reg_base.misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
-	mp4_sys_w(inst, MP4_SYS_TRIGGER, 0x00000001);
+	mp4_sys_w(inst, MP4_SYS_CG, 0x00000001);
 
 	if (hdr->pic_type == MP4_PIC_P)
 		mp4_mc_sram_walk(inst);
 
-	mp4_w(inst->reg_base.misc, MP4_MISC_START, 0x00000001);
-
+	mp4_break_hw(inst);
 	mp4_dbg = 0;
-
-	/* XDPLUS-DEBUG: does the block start, and does the done bit ever set? */
-	if (inst->frm_cnt < 2) {
-		unsigned int act = 0, st, i;
-
-		regmap_read(inst->ctx->dev->vdecsys_regmap, 0, &act);
-		st = readl(inst->reg_base.misc + 0xa4);
-		mtk_v4l2_vdec_err(inst->ctx,
-				  "mp4 trig frm=%u sys0=0x%08x a4=0x%08x",
-				  inst->frm_cnt, act, st);
-		for (i = 0; i < 60; i++) {
-			udelay(1000);
-			st = readl(inst->reg_base.misc + 0xa4);
-			if (st & 0x10000)
-				break;
-		}
-		regmap_read(inst->ctx->dev->vdecsys_regmap, 0, &act);
-		mtk_v4l2_vdec_err(inst->ctx,
-				  "mp4 after %ums sys0=0x%08x a4=0x%08x", i,
-				  act, st);
-	}
-
-	/*
-	 * The vendor pipelines and waits for the previous kick inside the next
-	 * frame's program. This interface must hand back a finished buffer, so
-	 * the wait is placed after the trigger instead of being reordered.
-	 */
-	mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
-				     WAIT_INTR_TIMEOUT_MS, 0);
 
 	inst->frm_cnt++;
 	inst->disp_fb = fb;

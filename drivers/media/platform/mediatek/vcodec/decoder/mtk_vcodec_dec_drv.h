@@ -145,6 +145,7 @@ struct mtk_vcodec_dec_pdata {
  * @picinfo: store picture info after header parsing
  * @dpb_size: store dpb count after header parsing
  *
+ * @ap_driven: decoder drives the hardware from the AP, without VPU firmware
  * @int_cond: variable used by the waitqueue
  * @int_type: type of the last interrupt
  * @queue: waitqueue that can be used to wait for this context to finish
@@ -191,6 +192,12 @@ struct mtk_vcodec_dec_ctx {
 
 	struct vdec_pic_info picinfo;
 	int dpb_size;
+
+	/*
+	 * Set by decoders that program the registers from the AP. On those the
+	 * cg-status bit is still set when the done interrupt arrives.
+	 */
+	bool ap_driven;
 
 	int int_cond[MTK_VDEC_HW_MAX];
 	int int_type[MTK_VDEC_HW_MAX];
