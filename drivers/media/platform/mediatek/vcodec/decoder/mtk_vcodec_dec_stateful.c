@@ -38,6 +38,12 @@ static struct mtk_video_fmt mtk_video_formats[] = {
 		.type = MTK_FMT_FRAME,
 		.num_planes = 2,
 	},
+	{
+		/* The AP-driven decoders write plain blocks, not MT21C. */
+		.fourcc = V4L2_PIX_FMT_MM21,
+		.type = MTK_FMT_FRAME,
+		.num_planes = 2,
+	},
 	/*
 	 * Appended rather than grouped with the other decode formats so that
 	 * DEFAULT_OUT_FMT_IDX and DEFAULT_CAP_FMT_IDX keep their values.
