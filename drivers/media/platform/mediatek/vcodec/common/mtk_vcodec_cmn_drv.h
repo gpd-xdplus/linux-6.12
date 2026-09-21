@@ -43,6 +43,8 @@ enum mtk_hw_reg_idx {
 	VDEC_HWQ,
 	VDEC_HWB,
 	VDEC_HWG,
+	/* HEVC's own VLD window; claimed by the vcodec_dec node's "hev" region */
+	VDEC_HEV,
 	NUM_MAX_VDEC_REG_BASE,
 	/* h264 encoder */
 	VENC_SYS = NUM_MAX_VDEC_REG_BASE,

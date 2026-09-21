@@ -52,6 +52,9 @@ int vdec_if_init(struct mtk_vcodec_dec_ctx *ctx, unsigned int fourcc)
 	case V4L2_PIX_FMT_MPEG4:
 	case V4L2_PIX_FMT_H263:
 		ctx->dec_if = &vdec_mpeg4_if;
+		break;
+	case V4L2_PIX_FMT_HEVC:
+		ctx->dec_if = &vdec_hevc_if;
 		ctx->hw_id = MTK_VDEC_CORE;
 		break;
 	case V4L2_PIX_FMT_HEVC_SLICE:
