@@ -59,6 +59,14 @@ static struct mtk_video_fmt mtk_video_formats[] = {
 		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
 			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_HEVC,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
 };
 
 static const unsigned int num_supported_formats =
