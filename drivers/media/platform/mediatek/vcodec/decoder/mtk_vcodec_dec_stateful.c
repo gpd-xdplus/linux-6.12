@@ -38,6 +38,27 @@ static struct mtk_video_fmt mtk_video_formats[] = {
 		.type = MTK_FMT_FRAME,
 		.num_planes = 2,
 	},
+	/*
+	 * Appended rather than grouped with the other decode formats so that
+	 * DEFAULT_OUT_FMT_IDX and DEFAULT_CAP_FMT_IDX keep their values.
+	 * AP-driven: no firmware exists for either on this SoC.
+	 */
+	{
+		.fourcc = V4L2_PIX_FMT_MPEG4,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_H263,
+		.type = MTK_FMT_DEC,
+		.num_planes = 1,
+		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
+		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
+	},
 };
 
 static const unsigned int num_supported_formats =
