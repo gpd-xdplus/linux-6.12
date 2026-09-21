@@ -211,15 +211,20 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	return 0;
 }
 
-/* XDPLUS-DEBUG: log frame 0's whole write sequence for a diff against the trace. */
-static int mp4_dbg;
-
-/* XDPLUS-DEBUG: the syscon writes are invisible to the accessor log. */
-static void mp4_sys_w(struct vdec_mpeg4_inst *inst, unsigned int reg, u32 val)
+/* XDPLUS-DEBUG: log every register access with the physical base, not the
+ * ioremap'd pointer, so the XDMP4 lines are byte-comparable to the vendor's
+ * `MW base +off val` events. The six windows the driver uses map to fixed
+ * physical addresses via the eHalCmdProc table at ghidra_util/eHalCmdProc.c.
+ */
+static u32 mp4_phys(struct vdec_mpeg4_inst *inst, void __iomem *base)
 {
-	mtk_vcodec_write_vdecsys(inst->ctx, reg, val);
-	if (mp4_dbg)
-		pr_info("XDMP4 SYS +0x%05x 0x%08x\n", reg, val);
+	if (base == inst->reg_base.misc) return 0x16020000;
+	if (base == inst->reg_base.vld)  return 0x16021000;
+	if (base == inst->reg_base.top)  return 0x16021800;
+	if (base == inst->reg_base.mc)   return 0x16022000;
+	if (base == inst->reg_base.av)   return 0x16024000;
+	if (base == inst->reg_base.pp)   return 0x16025000;
+	return 0;
 }
 
 /*
@@ -233,27 +238,52 @@ static const u16 mp4_snap_vld[] = {
 	0x828, 0x844, 0x868, 0x870,
 };
 
+/* XDPLUS-DEBUG: the syscon writes are invisible to the accessor log. */
+static void mp4_sys_w(struct vdec_mpeg4_inst *inst, unsigned int reg, u32 val)
+{
+	mtk_vcodec_write_vdecsys(inst->ctx, reg, val);
+	pr_info("XDMP4 W   0x00000000 +0x%05x 0x%08x\n", reg, val);
+}
+
 static const u16 mp4_snap_mc[] = {
 	0x000, 0x004, 0x008, 0x00c, 0x018, 0x024, 0x09c, 0x0a0, 0x1fc, 0x200,
 	0x204, 0x208, 0x20c, 0x21c, 0x220, 0x224, 0x228, 0x22c, 0x238, 0x250,
 	0x260, 0x264, 0x658, 0x700, 0x920, 0x980,
 };
 
-static void mp4_w(void __iomem *base, unsigned int reg, u32 val)
+static void mp4_w(struct vdec_mpeg4_inst *inst, void __iomem *base,
+		 unsigned int reg, u32 val)
 {
 	writel(val, base + reg);
-	if (mp4_dbg)
-		pr_info("XDMP4 W   %px +0x%05x 0x%08x\n", base, reg, val);
+	pr_info("XDMP4 W   0x%08x +0x%05x 0x%08x\n",
+		mp4_phys(inst, base), reg, val);
 }
 
 /* The vendor's op 6: reg = val | (pad & old). The read half is real. */
-static void mp4_rmw(void __iomem *base, unsigned int reg, u32 val, u32 pad)
+static void mp4_rmw(struct vdec_mpeg4_inst *inst, void __iomem *base,
+		    unsigned int reg, u32 val, u32 pad)
 {
 	u32 v = val | (pad & readl(base + reg));
 
 	writel(v, base + reg);
-	if (mp4_dbg)
-		pr_info("XDMP4 RMW %px +0x%05x 0x%08x\n", base, reg, v);
+	pr_info("XDMP4 W   0x%08x +0x%05x 0x%08x\n",
+		mp4_phys(inst, base), reg, v);
+}
+
+/*
+ * Read accessor. Wraps readl() on the six known-live windows so the trace
+ * diff against the vendor capture sees reads too. ⚠ Reading a reserved offset
+ * in VLD/MC hangs the block; only known-safe offsets are wrapped at call
+ * sites — the cmp tool never sees one.
+ */
+static u32 mp4_r(struct vdec_mpeg4_inst *inst, void __iomem *base,
+		 unsigned int reg)
+{
+	u32 v = readl(base + reg);
+
+	pr_info("XDMP4 R   0x%08x +0x%05x 0x%08x\n",
+		mp4_phys(inst, base), reg, v);
+	return v;
 }
 
 /*
@@ -569,8 +599,8 @@ static int mp4_parse_header(struct vdec_mpeg4_inst *inst,
 static void mp4_write_plane(struct vdec_mpeg4_inst *inst, unsigned int reg_y,
 			    unsigned int reg_c, dma_addr_t y, dma_addr_t c)
 {
-	mp4_w(inst->reg_base.mc, reg_y, (u32)(y >> 9));
-	mp4_w(inst->reg_base.mc, reg_c, (u32)(c >> 8));
+	mp4_w(inst, inst->reg_base.mc, reg_y, (u32)(y >> 9));
+	mp4_w(inst, inst->reg_base.mc, reg_c, (u32)(c >> 8));
 }
 
 static void mp4_write_mv_window(struct vdec_mpeg4_inst *inst)
@@ -585,33 +615,33 @@ static void mp4_write_mv_window(struct vdec_mpeg4_inst *inst)
 			  hdr->time_delta) & 0xffff) |
 			(((hdr->time_delta_b << 14) / hdr->time_delta) << 16);
 
-	mp4_w(av, 0x2e0, (u32)(hdr->time_delta & 0xffff) |
+	mp4_w(inst, av, 0x2e0, (u32)(hdr->time_delta & 0xffff) |
 			 ((u32)hdr->time_delta_b << 16));
 	/*
 	 * The four fields behind 0x2e4..0x2ec and 0x2f4 are zero in both vendor
 	 * captures, which collapses their expressions to these constants.
 	 */
-	mp4_w(av, 0x2e4, 0x00000000);
-	mp4_w(av, 0x2e8, 0x00010001);
-	mp4_w(av, 0x2ec, 0xffffffff);
-	mp4_w(av, 0x2f0, ratio);
-	mp4_w(av, 0x2f4, 0x00000000);
+	mp4_w(inst, av, 0x2e4, 0x00000000);
+	mp4_w(inst, av, 0x2e8, 0x00010001);
+	mp4_w(inst, av, 0x2ec, 0xffffffff);
+	mp4_w(inst, av, 0x2f0, ratio);
+	mp4_w(inst, av, 0x2f4, 0x00000000);
 	/* MPEG-4 only: neither appears anywhere in an H.263 trace. */
 	if (!inst->h263) {
-		mp4_w(av, 0x2f8, 0x40000000);
-		mp4_w(av, 0x2fc, 0x40000000);
+		mp4_w(inst, av, 0x2f8, 0x40000000);
+		mp4_w(inst, av, 0x2fc, 0x40000000);
 	}
-	mp4_w(av, 0x2d8, 0x00000000);
-	mp4_w(av, 0x2dc, 0x00000000);
-	mp4_w(av, 0x20c, (u32)(mv >> 4));
-	mp4_rmw(av, 0x218,
+	mp4_w(inst, av, 0x2d8, 0x00000000);
+	mp4_w(inst, av, 0x2dc, 0x00000000);
+	mp4_w(inst, av, 0x20c, (u32)(mv >> 4));
+	mp4_rmw(inst, av, 0x218,
 		(hdr->pic_type == MP4_PIC_B && hdr->prev_pic_type == MP4_PIC_I) ?
 			1 : 0, 0xfffffffe);
-	mp4_rmw(av, 0x220, 0x2000, 0xffffffff);
-	mp4_w(av, 0x30c, (u32)(mv >> 4));
-	mp4_w(av, 0x310, (u32)((mv + inst->mb_cnt * 0x10) >> 4) - 1);
-	mp4_w(av, 0x314, (u32)((mv + inst->mb_cnt * 0x10) >> 4) - 1);
-	mp4_rmw(av, 0x220, 0x2, 0xffffffff);
+	mp4_rmw(inst, av, 0x220, 0x2000, 0xffffffff);
+	mp4_w(inst, av, 0x30c, (u32)(mv >> 4));
+	mp4_w(inst, av, 0x310, (u32)((mv + inst->mb_cnt * 0x10) >> 4) - 1);
+	mp4_w(inst, av, 0x314, (u32)((mv + inst->mb_cnt * 0x10) >> 4) - 1);
+	mp4_rmw(inst, av, 0x220, 0x2, 0xffffffff);
 }
 
 static const unsigned int mp4_frm_reg_y[MP4_MAX_FB] = { 0x000, 0x008, 0x09c };
@@ -625,12 +655,12 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 	unsigned int frm_bytes = inst->coded_w * inst->frm_h;
 	unsigned int i;
 
-	mp4_w(mc, 0x1fc, 0x00000001);
-	mp4_w(mc, 0x200, 0x00000000);
-	mp4_w(mc, 0x204, hdr->rounding);
-	mp4_w(mc, 0x208, hdr->width & 0x1fff);
-	mp4_w(mc, 0x20c, hdr->height & 0x1fff);
-	mp4_w(mc, 0x21c, 0x00000000);
+	mp4_w(inst, mc, 0x1fc, 0x00000001);
+	mp4_w(inst, mc, 0x200, 0x00000000);
+	mp4_w(inst, mc, 0x204, hdr->rounding);
+	mp4_w(inst, mc, 0x208, hdr->width & 0x1fff);
+	mp4_w(inst, mc, 0x20c, hdr->height & 0x1fff);
+	mp4_w(inst, mc, 0x21c, 0x00000000);
 
 	/* The three internal frame stores are contiguous, chroma at +W*H. */
 	for (i = 0; i < MP4_MAX_FB; i++) {
@@ -640,23 +670,23 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 				base + frm_bytes);
 	}
 
-	mp4_w(mc, 0x024, hdr->pic_type == MP4_PIC_B ? 4 : inst->ref_slot);
-	mp4_w(mc, 0x018, inst->ref_slot ^ 1);
-	mp4_rmw(mc, 0x920, 0x01000000, 0xfeffffff);
-	mp4_w(mc, 0x980, inst->mb_w);
+	mp4_w(inst, mc, 0x024, hdr->pic_type == MP4_PIC_B ? 4 : inst->ref_slot);
+	mp4_w(inst, mc, 0x018, inst->ref_slot ^ 1);
+	mp4_rmw(inst, mc, 0x920, 0x01000000, 0xfeffffff);
+	mp4_w(inst, mc, 0x980, inst->mb_w);
 
-	mp4_w(inst->reg_base.pp, MP4_PP_CON, 0x10000000);
+	mp4_w(inst, inst->reg_base.pp, MP4_PP_CON, 0x10000000);
 
-	mp4_w(mc, 0x220, 0x00000001);
+	mp4_w(inst, mc, 0x220, 0x00000001);
 	mp4_write_plane(inst, 0x224, 0x228, fb->base_y.dma_addr,
 			fb->base_c.dma_addr);
-	mp4_w(mc, 0x22c, inst->mb_w);
-	mp4_w(mc, 0x700, 0x00000000);
-	mp4_w(mc, 0x238, 0x00000003);
-	mp4_w(mc, 0x250, 0x00000000);
-	mp4_w(mc, 0x658, 0x0310000a);
-	mp4_w(mc, 0x260, inst->mb_w - 1);
-	mp4_w(mc, 0x264, inst->mb_h - 1);
+	mp4_w(inst, mc, 0x22c, inst->mb_w);
+	mp4_w(inst, mc, 0x700, 0x00000000);
+	mp4_w(inst, mc, 0x238, 0x00000003);
+	mp4_w(inst, mc, 0x250, 0x00000000);
+	mp4_w(inst, mc, 0x658, 0x0310000a);
+	mp4_w(inst, mc, 0x260, inst->mb_w - 1);
+	mp4_w(inst, mc, 0x264, inst->mb_h - 1);
 }
 
 static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
@@ -671,76 +701,76 @@ static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	u32 val;
 
 	/* Constant over every picture of the capture, I, P and B alike. */
-	mp4_w(vld, 0x1e8, 0x00000100);
-	mp4_w(vld, 0x1c8, 0x00010001);
+	mp4_w(inst, vld, 0x1e8, 0x00000100);
+	mp4_w(inst, vld, 0x1c8, 0x00010001);
 
 	/* Packed picture type and mode flags; only two bits are ever set. */
 	val = hdr->pic_type << 21;
 	if (inst->h263)
 		val |= 0x1000;
-	mp4_w(vld, 0x088, val);
+	mp4_w(inst, vld, 0x088, val);
 
 	val = inst->h263 ? (0x04000000 | 0x00080000) : 0;
-	mp4_w(vld, 0x1c4, val + hdr->time_res);
-	mp4_w(vld, 0x1d8, hdr->src_fmt);
-	mp4_w(vld, 0x1d4, hdr->quant | (hdr->intra_dc_vlc_thr << 8));
-	mp4_w(vld, 0x090, 0x000001ff);
-	mp4_w(vld, 0x094, 0x000001ff);
-	mp4_w(vld, 0x868, ((inst->mb_h - 1) << 16) | (inst->mb_w - 1));
-	mp4_w(vld, 0x870, ((hdr->height + 15) << 16) | (hdr->width + 15));
-	mp4_w(vld, 0x828, (u32)inst->dcac_buf.dma_addr);
-	mp4_w(vld, 0x2d4, (u32)work);
-	mp4_w(vld, 0x2d8, (u32)(work + sram_sz));
-	mp4_w(vld, 0x2dc, 0x06000000 | (sram_sz >> 4));
-	mp4_w(vld, 0x1fc, inst->h263 ? 0x21 : 0x31);
-	mp4_rmw(vld, 0x2f8, inst->h263 ? 0x840 : 0, 0xfffff7bf);
+	mp4_w(inst, vld, 0x1c4, val + hdr->time_res);
+	mp4_w(inst, vld, 0x1d8, hdr->src_fmt);
+	mp4_w(inst, vld, 0x1d4, hdr->quant | (hdr->intra_dc_vlc_thr << 8));
+	mp4_w(inst, vld, 0x090, 0x000001ff);
+	mp4_w(inst, vld, 0x094, 0x000001ff);
+	mp4_w(inst, vld, 0x868, ((inst->mb_h - 1) << 16) | (inst->mb_w - 1));
+	mp4_w(inst, vld, 0x870, ((hdr->height + 15) << 16) | (hdr->width + 15));
+	mp4_w(inst, vld, 0x828, (u32)inst->dcac_buf.dma_addr);
+	mp4_w(inst, vld, 0x2d4, (u32)work);
+	mp4_w(inst, vld, 0x2d8, (u32)(work + sram_sz));
+	mp4_w(inst, vld, 0x2dc, 0x06000000 | (sram_sz >> 4));
+	mp4_w(inst, vld, 0x1fc, inst->h263 ? 0x21 : 0x31);
+	mp4_rmw(inst, vld, 0x2f8, inst->h263 ? 0x840 : 0, 0xfffff7bf);
 	if (inst->h263)
-		mp4_rmw(vld, 0x2f4, 0, 0xffefffff);
-	mp4_rmw(vld, 0x304, 0x03800000, 0xfc7fffff);
-	mp4_w(vld, 0x308, inst->mb_cnt << 16);
-	mp4_w(vld, 0x30c, inst->mb_cnt | (inst->mb_cnt << 16));
-	mp4_w(vld, 0x2e8, 0x00000000);
-	mp4_w(vld, 0x1d0, 0x00000100);
+		mp4_rmw(inst, vld, 0x2f4, 0, 0xffefffff);
+	mp4_rmw(inst, vld, 0x304, 0x03800000, 0xfc7fffff);
+	mp4_w(inst, vld, 0x308, inst->mb_cnt << 16);
+	mp4_w(inst, vld, 0x30c, inst->mb_cnt | (inst->mb_cnt << 16));
+	mp4_w(inst, vld, 0x2e8, 0x00000000);
+	mp4_w(inst, vld, 0x1d0, 0x00000100);
 
 	/* Barrel-shifter window, in both unit scales; +0x240 is the margin. */
-	mp4_w(vld, 0x0b4, base >> 6);
-	mp4_w(vld, 0x0b8, ((base + len) >> 6) + 9);
-	mp4_w(vld, 0x0b0, base);
-	mp4_w(vld, 0x110, base + len + 0x240);
+	mp4_w(inst, vld, 0x0b4, base >> 6);
+	mp4_w(inst, vld, 0x0b8, ((base + len) >> 6) + 9);
+	mp4_w(inst, vld, 0x0b0, base);
+	mp4_w(inst, vld, 0x110, base + len + 0x240);
 
-	mp4_w(vld, MP4_VLD_SRST, 0x00000100);
-	mp4_w(vld, MP4_VLD_SRST, 0x00000000);
-	mp4_w(vld, 0x1d0, 0x00000100);
-	mp4_w(vld, 0x08c, 0x00100000);
-	mp4_w(vld, 0x08c, 0x00800000);
-	mp4_w(vld, 0x1cc, 0x00000001);
-	mp4_w(vld, 0x1cc, 0x00000000);
-	mp4_w(vld, 0x1d0, 0x00000001);
-	mp4_w(vld, 0x1d0, 0x00000000);
-	mp4_w(vld, 0x08c, 0x08000000);
-	mp4_w(vld, 0x1d0, 0x00000000);
-	mp4_w(vld, 0x844, 0xffffffff);
-	mp4_w(vld, 0x084, 0xfffff600);
-	mp4_w(vld, 0x0dc, 0x00010000);
+	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
+	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
+	mp4_w(inst, vld, 0x1d0, 0x00000100);
+	mp4_w(inst, vld, 0x08c, 0x00100000);
+	mp4_w(inst, vld, 0x08c, 0x00800000);
+	mp4_w(inst, vld, 0x1cc, 0x00000001);
+	mp4_w(inst, vld, 0x1cc, 0x00000000);
+	mp4_w(inst, vld, 0x1d0, 0x00000001);
+	mp4_w(inst, vld, 0x1d0, 0x00000000);
+	mp4_w(inst, vld, 0x08c, 0x08000000);
+	mp4_w(inst, vld, 0x1d0, 0x00000000);
+	mp4_w(inst, vld, 0x844, 0xffffffff);
+	mp4_w(inst, vld, 0x084, 0xfffff600);
+	mp4_w(inst, vld, 0x0dc, 0x00010000);
 
 	if (hdr->pic_type == MP4_PIC_I) {
-		mp4_rmw(vld, 0x2ec, 0, 0xfffffffc);
-		mp4_rmw(vld, 0x2f0, 0x000103ff, 0xfc00fc00);
+		mp4_rmw(inst, vld, 0x2ec, 0, 0xfffffffc);
+		mp4_rmw(inst, vld, 0x2f0, 0x000103ff, 0xfc00fc00);
 	} else {
-		mp4_rmw(vld, 0x2ec, 0x45, 0xffffffb0);
+		mp4_rmw(inst, vld, 0x2ec, 0x45, 0xffffffb0);
 	}
 
 	if (inst->h263) {
-		mp4_rmw(vld, 0x2e8, 0x00080000, 0xfff7ffff);
-		mp4_rmw(vld, 0x2f0, 0x10000000, 0xefffffff);
+		mp4_rmw(inst, vld, 0x2e8, 0x00080000, 0xfff7ffff);
+		mp4_rmw(inst, vld, 0x2f0, 0x10000000, 0xefffffff);
 	} else {
-		mp4_rmw(vld, 0x2e8, 0x00020000, 0xfffdffff);
-		mp4_rmw(vld, 0x2f0, 0x08000000, 0xf7ffffff);
+		mp4_rmw(inst, vld, 0x2e8, 0x00020000, 0xfffdffff);
+		mp4_rmw(inst, vld, 0x2f0, 0x08000000, 0xf7ffffff);
 	}
-	mp4_rmw(vld, 0x304, 0x00008000, 0xffff7fff);
+	mp4_rmw(inst, vld, 0x304, 0x00008000, 0xffff7fff);
 
-	mp4_w(vld, 0x1e4, 0x00000001);
-	mp4_w(vld, 0x1e4, 0x00000000);
+	mp4_w(inst, vld, 0x1e4, 0x00000001);
+	mp4_w(inst, vld, 0x1e4, 0x00000000);
 }
 
 /* set_hw_init_reg. Re-emitted every frame; it is not a session-init burst. */
@@ -748,14 +778,14 @@ static void mp4_write_init_regs(struct vdec_mpeg4_inst *inst)
 {
 	void __iomem *misc = inst->reg_base.misc;
 
-	mp4_w(misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
-	mp4_w(misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
-	mp4_w(misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
-	mp4_w(misc, MP4_MISC_SRST, 0x00000000);
-	mp4_w(misc, MP4_MISC_SYS_SEL, 0x00000001);
-	mp4_w(inst->reg_base.vld, MP4_VLD_SRST, 0x00000000);
+	mp4_w(inst, misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
+	mp4_w(inst, misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
+	mp4_w(inst, misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
+	mp4_w(inst, misc, MP4_MISC_SRST, 0x00000000);
+	mp4_w(inst, misc, MP4_MISC_SYS_SEL, 0x00000001);
+	mp4_w(inst, inst->reg_base.vld, MP4_VLD_SRST, 0x00000000);
 	mp4_sys_w(inst, MP4_SYS_CKEN, 0x00000001);
-	mp4_w(misc, MP4_MISC_DCM_CON, 0x00000001);
+	mp4_w(inst, misc, MP4_MISC_DCM_CON, 0x00000001);
 }
 
 /*
@@ -773,8 +803,8 @@ static void mp4_mc_sram_walk(struct vdec_mpeg4_inst *inst)
 		return;
 
 	for (i = 0; i < sram_sz / 4; i++) {
-		mp4_w(mc, MP4_MC_SRAM_ADDR, MP4_MC_SRAM_BASE + i);
-		dst[i] = readl(mc + MP4_MC_SRAM_DATA);
+		mp4_w(inst, mc, MP4_MC_SRAM_ADDR, MP4_MC_SRAM_BASE + i);
+		dst[i] = mp4_r(inst, mc, MP4_MC_SRAM_DATA);
 	}
 }
 
@@ -850,8 +880,8 @@ static void mp4_log_state(struct vdec_mpeg4_inst *inst, const char *when)
 	mtk_v4l2_vdec_err(inst->ctx,
 			  "mp4 %s frm=%u cg=0x%08x irq=0x%08x brk=0x%08x",
 			  when, inst->frm_cnt, cg,
-			  readl(inst->reg_base.misc + MP4_MISC_IRQ_CFG),
-			  readl(inst->reg_base.misc + MP4_MISC_BREAK_STAT));
+			  mp4_r(inst, inst->reg_base.misc, MP4_MISC_IRQ_CFG),
+			  mp4_r(inst, inst->reg_base.misc, MP4_MISC_BREAK_STAT));
 }
 
 /*
@@ -885,7 +915,7 @@ static void mp4_break_hw(struct vdec_mpeg4_inst *inst)
 	if (!(cg & MP4_SYS_CG_ACTIVE))
 		return;
 
-	mp4_w(inst->reg_base.misc, MP4_MISC_BREAK, 0x00000001);
+	mp4_w(inst, inst->reg_base.misc, MP4_MISC_BREAK, 0x00000001);
 	for (i = 0; i < 20; i++) {
 		u32 st = readl(inst->reg_base.misc + MP4_MISC_BREAK_STAT);
 
@@ -904,13 +934,11 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	int ret;
 
 	*res_chg = false;
-	mp4_dbg = (inst->frm_cnt == 0);
-	if (mp4_dbg)
-		mtk_v4l2_vdec_err(inst->ctx,
-				  "bs dma=0x%llx sz=0x%zx  fb y=0x%llx c=0x%llx",
-				  (u64)bs->dma_addr, (size_t)bs->size,
-				  fb ? (u64)fb->base_y.dma_addr : 0,
-				  fb ? (u64)fb->base_c.dma_addr : 0);
+	mtk_v4l2_vdec_err(inst->ctx,
+			  "bs dma=0x%llx sz=0x%zx  fb y=0x%llx c=0x%llx",
+			  (u64)bs->dma_addr, (size_t)bs->size,
+			  fb ? (u64)fb->base_y.dma_addr : 0,
+			  fb ? (u64)fb->base_c.dma_addr : 0);
 
 	/* bs NULL means flush; nothing is queued behind this decoder. */
 	if (!bs)
@@ -942,9 +970,10 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	/* The reference slot rotates once per decoded picture. */
 	inst->ref_slot ^= 1;
 
-	mp4_w(inst->reg_base.vld, MP4_VLD_SRST, 0x00000101);
+	pr_info("XDMP4 === frame %u start ===\n", inst->frm_cnt);
+	mp4_w(inst, inst->reg_base.vld, MP4_VLD_SRST, 0x00000101);
 	mp4_write_init_regs(inst);
-	mp4_w(inst->reg_base.misc, MP4_MISC_SRST_SEL, 0x00000001);
+	mp4_w(inst, inst->reg_base.misc, MP4_MISC_SRST_SEL, 0x00000001);
 	mp4_write_mv_window(inst);
 	mp4_write_mc_window(inst, fb);
 
@@ -956,15 +985,15 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		unsigned int i;
 
 		for (i = 0; i < ARRAY_SIZE(mp4_snap_vld); i++)
-			inst->snap_vld[i] = readl(inst->reg_base.vld +
+			inst->snap_vld[i] = mp4_r(inst, inst->reg_base.vld,
 						  mp4_snap_vld[i]);
 		for (i = 0; i < ARRAY_SIZE(mp4_snap_mc); i++)
-			inst->snap_mc[i] = readl(inst->reg_base.mc +
+			inst->snap_mc[i] = mp4_r(inst, inst->reg_base.mc,
 						 mp4_snap_mc[i]);
 	}
 
 
-	if (mp4_dbg)
+	if (inst->frm_cnt == 0)
 		mp4_log_state(inst, "trigger");
 
 	/*
@@ -974,16 +1003,16 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	 */
 	if (!mp4_wait_done(inst))
 		mp4_log_state(inst, "timeout");
-	else if (mp4_dbg)
+	else if (inst->frm_cnt == 0)
 		mp4_log_state(inst, "done");
 
 	/*
 	 * Post-decode: re-arm the block, then read back the motion-vector
 	 * state the hardware just produced. P pictures only.
 	 */
-	mp4_w(inst->reg_base.misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
-	mp4_w(inst->reg_base.misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
-	mp4_w(inst->reg_base.misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
+	mp4_w(inst, inst->reg_base.misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
+	mp4_w(inst, inst->reg_base.misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
+	mp4_w(inst, inst->reg_base.misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
 	mp4_sys_w(inst, MP4_SYS_CG, 0x00000001);
 
 	if (hdr->pic_type == MP4_PIC_P)
@@ -1023,8 +1052,8 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		}
 		/* The vendor's own progress probe: the macroblock the VLD reached. */
 		pr_info("XDMP4 mbxy VLDTOP+0x28=0x%08x +0x2c=0x%08x, want %ux%u\n",
-			readl(inst->reg_base.top + 0x28),
-			readl(inst->reg_base.top + 0x2c),
+			mp4_r(inst, inst->reg_base.top, 0x28),
+			mp4_r(inst, inst->reg_base.top, 0x2c),
 			inst->mb_w - 1, inst->mb_h - 1);
 
 		p = fb->base_y.va;
@@ -1034,8 +1063,8 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	}
 
 	mp4_break_hw(inst);
-	mp4_dbg = 0;
 
+	pr_info("XDMP4 === frame %u end ===\n", inst->frm_cnt);
 	inst->frm_cnt++;
 	inst->disp_fb = fb;
 
