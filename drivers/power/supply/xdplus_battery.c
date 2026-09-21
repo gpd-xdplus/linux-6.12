@@ -13,6 +13,7 @@
  */
 
 #include <linux/iio/consumer.h>
+#include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -28,7 +29,13 @@ struct xdplus_battery {
 	struct iio_channel *ocv;
 	int charge_offset_uah;	/* counter reading that means "empty" */
 	bool coulomb;
+	unsigned long reanchor_at;	/* jiffies of the last re-anchor */
 };
+
+/* At rest, how far the counter may drift from the voltage estimate. */
+#define XDPLUS_REST_UA		60000
+#define XDPLUS_DRIFT_POINTS	10
+#define XDPLUS_REANCHOR_GAP	(60 * HZ)
 
 /*
  * The charger's own battery ADC steps 20 mV, and the OCV curve is flat
@@ -122,6 +129,62 @@ static int xdplus_battery_capacity(struct xdplus_battery *bat, int *capacity)
 	return 0;
 }
 
+/*
+ * Move the counter's zero so that "now" means @cap percent. The seed is only
+ * as good as the power-on latch it came from, and that latch is not refreshed
+ * by a warm reset — it has been observed identical across a reboot, a kernel
+ * swap and hours of real charge movement, leaving the reported capacity wrong
+ * for the whole boot because a full battery moves no charge to correct it.
+ */
+static void xdplus_battery_reanchor(struct xdplus_battery *bat, int cap,
+				    int counter_uah, const char *why)
+{
+	int full = bat->info->charge_full_design_uah;
+
+	bat->charge_offset_uah = (counter_uah + bat->charge_offset_uah) -
+				 (int)div_u64((u64)full * cap, 100);
+	bat->reanchor_at = jiffies;
+	dev_info(&bat->psy->dev, "re-anchored to %d%% (%s)\n", cap, why);
+}
+
+/*
+ * Terminal voltage sits above the cell's open-circuit voltage while current
+ * flows, so a voltage estimate is only trustworthy at rest. Both rules below
+ * are gated on that, and the charger's own "full" is trusted outright.
+ */
+static void xdplus_battery_check_anchor(struct xdplus_battery *bat, int coulomb,
+					int uah)
+{
+	union power_supply_propval v;
+	int rest_cap, ua;
+
+	if (bat->reanchor_at &&
+	    time_before(jiffies, bat->reanchor_at + XDPLUS_REANCHOR_GAP))
+		return;
+
+	if (!power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS,
+				       &v) &&
+	    v.intval == POWER_SUPPLY_STATUS_FULL && coulomb < 99) {
+		xdplus_battery_reanchor(bat, 100, uah, "charger reports full");
+		return;
+	}
+
+	if (!bat->fg || power_supply_get_property(bat->fg,
+						  POWER_SUPPLY_PROP_CURRENT_NOW,
+						  &v))
+		return;
+	ua = v.intval < 0 ? -v.intval : v.intval;
+	if (ua > XDPLUS_REST_UA)
+		return;
+
+	if (xdplus_battery_capacity(bat, &rest_cap))
+		return;
+	if (abs(rest_cap - coulomb) <= XDPLUS_DRIFT_POINTS)
+		return;
+
+	xdplus_battery_reanchor(bat, rest_cap, uah, "at rest, counter adrift");
+}
+
 static int xdplus_battery_capacity_now(struct xdplus_battery *bat, int *capacity)
 {
 	int full = bat->info->charge_full_design_uah;
@@ -135,6 +198,8 @@ static int xdplus_battery_capacity_now(struct xdplus_battery *bat, int *capacity
 		return xdplus_battery_capacity(bat, capacity);
 
 	*capacity = clamp(DIV_ROUND_CLOSEST(uah / 100, full / 10000), 0, 100);
+
+	xdplus_battery_check_anchor(bat, *capacity, uah);
 	return 0;
 }
 
@@ -194,7 +259,7 @@ static const struct power_supply_desc xdplus_battery_desc = {
 static void xdplus_battery_seed(struct xdplus_battery *bat)
 {
 	struct device *dev = &bat->psy->dev;
-	union power_supply_propval c;
+	union power_supply_propval c, st;
 	int full = bat->info->charge_full_design_uah;
 	int mv, cap, ret;
 
@@ -210,6 +275,24 @@ static void xdplus_battery_seed(struct xdplus_battery *bat)
 	cap = power_supply_batinfo_ocv2cap(bat->info, mv * 1000, 20);
 	if (cap < 0)
 		return;
+
+	/*
+	 * The latch is only as good as the power-on it was taken at: a warm
+	 * reset does not refresh it, and a seed that contradicts the charger
+	 * is wrong for the whole boot because a full battery moves no charge
+	 * for the counter to correct itself with. Live VBAT settles it.
+	 */
+	if (!power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS,
+				       &st) &&
+	    st.intval == POWER_SUPPLY_STATUS_FULL && cap < 95) {
+		int live = cap, uv = 0;
+
+		if (!xdplus_battery_voltage(bat, &uv))
+			live = power_supply_batinfo_ocv2cap(bat->info, uv, 20);
+		dev_info(dev, "charger reports full at a %d%% latch (%d mV); seeding %d%% from live %d mV instead\n",
+			 cap, mv, live < 0 ? 100 : live, uv / 1000);
+		cap = live < 0 ? 100 : live;
+	}
 
 	ret = power_supply_get_property(bat->fg,
 					POWER_SUPPLY_PROP_CHARGE_COUNTER, &c);

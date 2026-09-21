@@ -789,22 +789,32 @@
 		interrupt-controller;
 		#interrupt-cells = <2>;
 
-		/* ISINK1 and ISINK2, as the vendor's cust_leds nodes have them. */
+		/*
+		 * The anode is on the panel rail: without vled-supply the sink
+		 * is enabled into nothing once the display runtime-suspends.
+		 * Channel 0 carries no label of its own - it is instantiated
+		 * because which sink drives the blue half is not established.
+		 */
 		leds {
 			compatible = "mediatek,mt6397-led";
+			vled-supply = <&panel_fixed_3v3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+
+			led@0 {
+				reg = <0>;
+				label = "isink0";
+			};
 
 			led@1 {
 				reg = <1>;
 				label = "red";
-				linux,default-trigger = "bq25890-charger-0-online";
+				linux,default-trigger = "battery-charging";
 			};
 
 			led@2 {
 				reg = <2>;
 				label = "blue";
-				linux,default-trigger = "bq25890-charger-0-full";
 			};
 		};
 
