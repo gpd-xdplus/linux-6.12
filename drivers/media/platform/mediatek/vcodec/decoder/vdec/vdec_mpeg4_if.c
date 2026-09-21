@@ -24,6 +24,8 @@
  * load-bearing and is preserved.
  */
 
+#include <linux/delay.h>
+#include <linux/regmap.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 
@@ -188,15 +190,24 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	return 0;
 }
 
+/* XDPLUS-DEBUG: log frame 0's whole write sequence for a diff against the trace. */
+static int mp4_dbg;
+
 static void mp4_w(void __iomem *base, unsigned int reg, u32 val)
 {
 	writel(val, base + reg);
+	if (mp4_dbg)
+		pr_info("XDMP4 W   %px +0x%05x 0x%08x\n", base, reg, val);
 }
 
 /* The vendor's op 6: reg = val | (pad & old). The read half is real. */
 static void mp4_rmw(void __iomem *base, unsigned int reg, u32 val, u32 pad)
 {
-	writel(val | (pad & readl(base + reg)), base + reg);
+	u32 v = val | (pad & readl(base + reg));
+
+	writel(v, base + reg);
+	if (mp4_dbg)
+		pr_info("XDMP4 RMW %px +0x%05x 0x%08x\n", base, reg, v);
 }
 
 /*
@@ -722,6 +733,7 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	int ret;
 
 	*res_chg = false;
+	mp4_dbg = (inst->frm_cnt == 0);
 
 	/* bs NULL means flush; nothing is queued behind this decoder. */
 	if (!bs)
@@ -770,6 +782,29 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		mp4_mc_sram_walk(inst);
 
 	mp4_w(inst->reg_base.misc, MP4_MISC_START, 0x00000001);
+
+	mp4_dbg = 0;
+
+	/* XDPLUS-DEBUG: does the block start, and does the done bit ever set? */
+	if (inst->frm_cnt < 2) {
+		unsigned int act = 0, st, i;
+
+		regmap_read(inst->ctx->dev->vdecsys_regmap, 0, &act);
+		st = readl(inst->reg_base.misc + 0xa4);
+		mtk_v4l2_vdec_err(inst->ctx,
+				  "mp4 trig frm=%u sys0=0x%08x a4=0x%08x",
+				  inst->frm_cnt, act, st);
+		for (i = 0; i < 60; i++) {
+			udelay(1000);
+			st = readl(inst->reg_base.misc + 0xa4);
+			if (st & 0x10000)
+				break;
+		}
+		regmap_read(inst->ctx->dev->vdecsys_regmap, 0, &act);
+		mtk_v4l2_vdec_err(inst->ctx,
+				  "mp4 after %ums sys0=0x%08x a4=0x%08x", i,
+				  act, st);
+	}
 
 	/*
 	 * The vendor pipelines and waits for the previous kick inside the next
