@@ -114,6 +114,12 @@ struct vdec_mpeg4_inst {
 	bool bufs_valid;
 	/* The frame this decoder just finished, handed back on the next ask. */
 	struct vdec_fb *disp_fb;
+	/*
+	 * The hardware reads the bitstream from this decoder's own allocation,
+	 * never the client's: the vendor copies in and keeps 0x300 of slack
+	 * past the end, which the barrel shifter reads into.
+	 */
+	struct mtk_vcodec_mem bs_buf;
 	unsigned int ref_slot;
 	unsigned int frm_cnt;
 	unsigned int mb_w;
@@ -255,6 +261,7 @@ static void vdec_mpeg4_free_bufs(struct vdec_mpeg4_inst *inst)
 {
 	int i;
 
+	mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
 	mtk_vcodec_mem_free(inst->ctx, &inst->dcac_buf);
 	mtk_vcodec_mem_free(inst->ctx, &inst->work_buf);
 	mtk_vcodec_mem_free(inst->ctx, &inst->mv_buf);
@@ -288,6 +295,14 @@ static int vdec_mpeg4_alloc_bufs(struct vdec_mpeg4_inst *inst,
 	sram_sz = ((inst->mb_cnt + 0x7f) >> 1) & 0x7fffffc0;
 	work2_sz = inst->mb_cnt * 0x20;
 	frm_sz = inst->coded_w * inst->frm_h * 3 / 2;
+
+	/*
+	 * XDPLUS-DEBUG: the vendor's buffers all sat below 512 MB while the
+	 * IOMMU hands us addresses just under 4 GB. Force them low BEFORE the
+	 * allocations and see whether the block starts.
+	 */
+	dma_set_mask_and_coherent(&inst->ctx->dev->plat_dev->dev,
+				  DMA_BIT_MASK(28));
 
 	inst->dcac_buf.size = MP4_DCAC_BUF_SZ;
 	ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->dcac_buf);
@@ -622,7 +637,7 @@ static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	void __iomem *vld = inst->reg_base.vld;
 	unsigned int sram_sz = ((inst->mb_cnt + 0x7f) >> 1) & 0x7fffffc0;
 	dma_addr_t work = inst->work_buf.dma_addr;
-	u32 base = (u32)bs->dma_addr;
+	u32 base = (u32)inst->bs_buf.dma_addr;
 	u32 len = bs->size;
 	u32 val;
 
@@ -762,6 +777,36 @@ static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
 	return 0;
 }
 
+
+#define MP4_BS_SLACK	0x300
+
+/*
+ * Copy the bitstream where the hardware expects it. The slack past the end is
+ * the vendor's: it sizes the buffer len + 0x300 and grows only when the room
+ * runs out, so the shifter can read beyond the last byte without leaving the
+ * allocation.
+ */
+static int mp4_stage_bitstream(struct vdec_mpeg4_inst *inst,
+			       struct mtk_vcodec_mem *bs)
+{
+	int ret;
+
+	if (inst->bs_buf.va && inst->bs_buf.size < bs->size + MP4_BS_SLACK) {
+		mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
+		inst->bs_buf.va = NULL;
+	}
+	if (!inst->bs_buf.va) {
+		inst->bs_buf.size = bs->size + MP4_BS_SLACK;
+		ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->bs_buf);
+		if (ret)
+			return ret;
+	}
+
+	memcpy(inst->bs_buf.va, bs->va, bs->size);
+	memset(inst->bs_buf.va + bs->size, 0, MP4_BS_SLACK);
+	return 0;
+}
+
 static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			     struct vdec_fb *fb, bool *res_chg)
 {
@@ -781,6 +826,10 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	/* bs NULL means flush; nothing is queued behind this decoder. */
 	if (!bs)
 		return 0;
+
+	ret = mp4_stage_bitstream(inst, bs);
+	if (ret)
+		return ret;
 
 	ret = mp4_parse_header(inst, bs);
 	if (ret) {
