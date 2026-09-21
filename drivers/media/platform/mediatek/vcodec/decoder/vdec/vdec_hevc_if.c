@@ -164,6 +164,143 @@
 #define HEVC_DPB_CNT			17
 #define HEVC_BS_SLACK			0x200
 
+#define HEVC_SLICE_B			0
+#define HEVC_SLICE_P			1
+#define HEVC_SLICE_I			2
+
+#define HEVC_MAX_REFS			16
+#define HEVC_MAX_RPS			64
+#define HEVC_MAX_TILE_COLS		20
+#define HEVC_MAX_TILE_ROWS		22
+
+/* One short-term reference picture set, in the spec's ordering. */
+struct hevc_rps {
+	s32 delta_poc[HEVC_MAX_REFS];
+	u8 used[HEVC_MAX_REFS];
+	u8 num_negative;
+	u8 num_positive;
+};
+
+struct hevc_sps {
+	bool valid;
+	unsigned int chroma_format_idc;
+	unsigned int width;
+	unsigned int height;
+	unsigned int bit_depth_luma_minus8;
+	unsigned int bit_depth_chroma_minus8;
+	unsigned int log2_max_poc_lsb;
+	unsigned int max_dec_pic_buffering;
+	unsigned int log2_min_cb;
+	unsigned int log2_ctb;
+	unsigned int log2_min_tb;
+	unsigned int log2_max_tb;
+	unsigned int max_tr_depth_inter;
+	unsigned int max_tr_depth_intra;
+	unsigned int pcm_bd_luma_minus1;
+	unsigned int pcm_bd_chroma_minus1;
+	unsigned int log2_min_pcm_cb;
+	unsigned int log2_max_pcm_cb;
+	unsigned int num_st_rps;
+	unsigned int num_lt_sps;
+	bool scaling_list_enabled;
+	bool amp_enabled;
+	bool sao_enabled;
+	bool pcm_enabled;
+	bool pcm_loop_filter_disabled;
+	bool long_term_present;
+	bool temporal_mvp_enabled;
+	bool strong_intra_smoothing;
+	struct hevc_rps st_rps[HEVC_MAX_RPS];
+};
+
+struct hevc_pps {
+	bool valid;
+	bool dependent_slice_segments;
+	bool output_flag_present;
+	unsigned int num_extra_slice_header_bits;
+	bool sign_data_hiding;
+	bool cabac_init_present;
+	unsigned int num_ref_idx_l0_default;
+	unsigned int num_ref_idx_l1_default;
+	s32 init_qp_minus26;
+	bool constrained_intra_pred;
+	bool transform_skip_enabled;
+	bool cu_qp_delta_enabled;
+	unsigned int diff_cu_qp_delta_depth;
+	s32 cb_qp_offset;
+	s32 cr_qp_offset;
+	bool slice_chroma_qp_offsets_present;
+	bool weighted_pred;
+	bool weighted_bipred;
+	bool transquant_bypass_enabled;
+	bool tiles_enabled;
+	bool entropy_coding_sync_enabled;
+	unsigned int num_tile_cols;
+	unsigned int num_tile_rows;
+	bool uniform_spacing;
+	unsigned int column_width[HEVC_MAX_TILE_COLS];
+	unsigned int row_height[HEVC_MAX_TILE_ROWS];
+	bool loop_filter_across_tiles;
+	bool loop_filter_across_slices;
+	bool deblocking_filter_control_present;
+	bool deblocking_filter_override_enabled;
+	bool deblocking_filter_disabled;
+	s32 beta_offset_div2;
+	s32 tc_offset_div2;
+	bool lists_modification_present;
+	unsigned int log2_parallel_merge_level;
+	bool slice_header_extension_present;
+};
+
+struct hevc_slice {
+	u8 nal_type;
+	bool first_slice_in_pic;
+	bool dependent;
+	unsigned int segment_address;
+	unsigned int slice_type;
+	unsigned int poc_lsb;
+	struct hevc_rps rps;
+	bool temporal_mvp;
+	bool sao_luma;
+	bool sao_chroma;
+	unsigned int num_ref_idx_l0;
+	unsigned int num_ref_idx_l1;
+	bool mvd_l1_zero;
+	bool cabac_init;
+	bool collocated_from_l0;
+	unsigned int collocated_ref_idx;
+	unsigned int five_minus_max_num_merge_cand;
+	s32 qp;
+	s32 cb_qp_offset;
+	s32 cr_qp_offset;
+	bool deblocking_disabled;
+	s32 beta_offset_div2;
+	s32 tc_offset_div2;
+	bool loop_filter_across_slices;
+	u8 list_entry_l0[HEVC_MAX_REFS];
+	u8 list_entry_l1[HEVC_MAX_REFS];
+	bool rpl_modified_l0;
+	bool rpl_modified_l1;
+};
+
+/*
+ * SPS and PPS are parsed in software over the RBSP, the slice header through
+ * the hardware. Everything the two share -- the reference picture sets, the
+ * reference list modification, the weight table -- is written once against
+ * this reader instead of twice.
+ */
+struct hevc_reader {
+	u32 (*u)(void *ctx, unsigned int n);
+	u32 (*ue)(void *ctx);
+	s32 (*se)(void *ctx);
+	void *ctx;
+};
+
+static u32 hevc_rd_bit(const struct hevc_reader *rd)
+{
+	return rd->u(rd->ctx, 1);
+}
+
 struct vdec_hevc_hw_reg_base {
 	void __iomem *misc;
 	void __iomem *vld;
@@ -217,7 +354,15 @@ struct vdec_hevc_inst {
 	struct vdec_pic_info pic_info;
 	struct mtk_vcodec_dec_ctx *ctx;
 	struct vdec_hevc_hdr hdr;
+	struct hevc_sps sps;
+	struct hevc_pps pps;
+	struct hevc_slice slice;
 	struct vdec_hevc_fb dpb[HEVC_DPB_CNT];
+	int poc;
+	int prev_poc;
+	unsigned int vcl_offset;
+	unsigned int nal_len;
+	u8 vcl_type;
 	struct vdec_fb *disp_fb;
 	struct mtk_vcodec_mem bs_buf;
 	struct mtk_vcodec_mem mv_buf[HEVC_DPB_CNT];
@@ -235,12 +380,12 @@ static void hevc_w(void __iomem *base, unsigned int reg, u32 val)
  * The bitstream reader. These land ahead of the slice-header parser that will
  * use them; the interface they wrap is settled from the vendor disassembly.
  */
-static u32 __maybe_unused hevc_bs_peek(struct vdec_hevc_inst *inst)
+static u32 hevc_bs_peek(struct vdec_hevc_inst *inst)
 {
 	return readl(inst->reg_base.hev + HEVC_HEV_BS_WIN);
 }
 
-static void __maybe_unused hevc_bs_skip(struct vdec_hevc_inst *inst,
+static void hevc_bs_skip(struct vdec_hevc_inst *inst,
 					unsigned int n)
 {
 	void __iomem *hev = inst->reg_base.hev;
@@ -253,32 +398,31 @@ static void __maybe_unused hevc_bs_skip(struct vdec_hevc_inst *inst,
 }
 
 /* u(n): the top n bits of the window, then consume them. */
-static u32 __maybe_unused hevc_bs_u(struct vdec_hevc_inst *inst, unsigned int n)
+static u32 hevc_bs_u(struct vdec_hevc_inst *inst, unsigned int n)
 {
-	u32 val = hevc_bs_peek(inst) >> (32 - n);
+	u32 val;
 
+	if (!n)
+		return 0;
+
+	val = hevc_bs_peek(inst) >> (32 - n);
 	hevc_bs_skip(inst, n);
 
 	return val;
 }
 
-static bool __maybe_unused hevc_bs_flag(struct vdec_hevc_inst *inst)
-{
-	return hevc_bs_u(inst, 1);
-}
-
-static u32 __maybe_unused hevc_bs_ue(struct vdec_hevc_inst *inst)
+static u32 hevc_bs_ue(struct vdec_hevc_inst *inst)
 {
 	return readl(inst->reg_base.hev + HEVC_HEV_BS_UE);
 }
 
-static s32 __maybe_unused hevc_bs_se(struct vdec_hevc_inst *inst)
+static s32 hevc_bs_se(struct vdec_hevc_inst *inst)
 {
 	return readl(inst->reg_base.hev + HEVC_HEV_BS_SE);
 }
 
 /* rbsp_trailing_bits: consume up to the next byte boundary. */
-static void __maybe_unused hevc_bs_byte_align(struct vdec_hevc_inst *inst)
+static void hevc_bs_byte_align(struct vdec_hevc_inst *inst)
 {
 	void __iomem *hev = inst->reg_base.hev;
 	u32 pos = (readl(hev + HEVC_HEV_BS_CTRL) & HEVC_HEV_BS_BITPOS) >> 8;
@@ -289,32 +433,13 @@ static void __maybe_unused hevc_bs_byte_align(struct vdec_hevc_inst *inst)
 		readl(hev + 0x020);
 }
 
-static void __maybe_unused hevc_bs_reset_count(struct vdec_hevc_inst *inst)
+static void hevc_bs_reset_count(struct vdec_hevc_inst *inst)
 {
 	void __iomem *hev = inst->reg_base.hev;
 	u32 v = readl(hev + HEVC_HEV_BS_CNT);
 
 	hevc_w(hev, HEVC_HEV_BS_CNT, v | HEVC_HEV_BS_CNT_RST);
 	hevc_w(hev, HEVC_HEV_BS_CNT, v & ~HEVC_HEV_BS_CNT_RST);
-}
-
-/* Advance the reader to the next start code; the scan bit clears when done. */
-static bool __maybe_unused hevc_bs_next_start_code(struct vdec_hevc_inst *inst)
-{
-	void __iomem *hev = inst->reg_base.hev;
-	unsigned int i;
-
-	hevc_w(hev, HEVC_HEV_BS_CTRL,
-	       readl(hev + HEVC_HEV_BS_CTRL) | HEVC_HEV_BS_CTRL_SCAN);
-	hevc_w(hev, HEVC_HEV_SCAN, HEVC_HEV_SCAN_BUSY);
-
-	for (i = 0; i < 100000; i++) {
-		if (!(readl(hev + HEVC_HEV_SCAN) & HEVC_HEV_SCAN_BUSY))
-			return true;
-		cpu_relax();
-	}
-
-	return false;
 }
 
 /*
@@ -416,6 +541,14 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 		mtk_vdec_err(inst->ctx, "HEVC INI_FETCH timeout");
 
 	hevc_w(vld, HEVC_VLD_FETCH, HEVC_VLD_FETCH_SHIFT);
+
+	/*
+	 * The fetch lands on the 16-byte block containing the start address,
+	 * not on the address itself, so the remainder is consumed through the
+	 * reader. Without this the first bit read is not the first bit of the
+	 * slice header.
+	 */
+	hevc_bs_skip(inst, ((base + consumed) & 0xf) * 8);
 }
 
 /*
@@ -680,16 +813,1004 @@ static int hevc_stage_bitstream(struct vdec_hevc_inst *inst,
 }
 
 /*
- * The one piece the captures do not supply. The reader above is the vendor's
- * and is settled; what is missing is the walk over the parameter sets and the
- * slice header that fills the packed words this program writes. Until that
- * exists the decoder programs nothing and says so, rather than presenting a
- * frame it never decoded.
+ * Parameter sets and the slice header.
+ *
+ * SPS and PPS arrive in their own NAL units and are parsed in software, over
+ * the RBSP with its emulation-prevention bytes removed -- the vendor does the
+ * same, and the hardware reader is not armed at that point. The slice header
+ * is parsed through the hardware reader, because the decode continues from the
+ * position that parse leaves behind.
+ */
+
+struct hevc_rbsp {
+	const u8 *data;
+	unsigned int size;
+	unsigned int pos;
+	unsigned int zeros;
+};
+
+static u32 hevc_rbsp_bit(struct hevc_rbsp *r)
+{
+	unsigned int byte = r->pos >> 3;
+	u32 bit;
+
+	if (byte >= r->size)
+		return 0;
+
+	bit = (r->data[byte] >> (7 - (r->pos & 7))) & 1;
+	r->pos++;
+
+	/* Skip the emulation-prevention byte after two zero bytes. */
+	if ((r->pos & 7) == 0) {
+		unsigned int next = r->pos >> 3;
+
+		if (r->data[byte] == 0) {
+			r->zeros++;
+		} else {
+			r->zeros = 0;
+		}
+		if (r->zeros == 2 && next < r->size && r->data[next] == 3) {
+			r->pos += 8;
+			r->zeros = 0;
+		}
+	}
+
+	return bit;
+}
+
+static u32 hevc_rbsp_u(struct hevc_rbsp *r, unsigned int n)
+{
+	u32 val = 0;
+
+	while (n--)
+		val = (val << 1) | hevc_rbsp_bit(r);
+
+	return val;
+}
+
+static u32 hevc_rbsp_ue(struct hevc_rbsp *r)
+{
+	unsigned int lead = 0;
+
+	while (lead < 32 && !hevc_rbsp_bit(r)) {
+		if ((r->pos >> 3) >= r->size)
+			return 0;
+		lead++;
+	}
+
+	if (!lead)
+		return 0;
+
+	return (1U << lead) - 1 + hevc_rbsp_u(r, lead);
+}
+
+static s32 hevc_rbsp_se(struct hevc_rbsp *r)
+{
+	u32 k = hevc_rbsp_ue(r);
+
+	return (k & 1) ? (s32)((k + 1) >> 1) : -(s32)(k >> 1);
+}
+
+/* Reader adapters over the software RBSP. */
+static u32 hevc_sw_u(void *ctx, unsigned int n) { return hevc_rbsp_u(ctx, n); }
+static u32 hevc_sw_ue(void *ctx) { return hevc_rbsp_ue(ctx); }
+static s32 hevc_sw_se(void *ctx) { return hevc_rbsp_se(ctx); }
+
+/*
+ * st_ref_pic_set, 7.3.7. The inter-set prediction case rebuilds the list from
+ * a previous set, which is why the previously parsed sets have to be passed in
+ * even when only the current one is wanted.
+ */
+static int hevc_parse_rps(const struct hevc_reader *rd, struct hevc_rps *rps,
+			  const struct hevc_rps *sets, unsigned int idx,
+			  unsigned int num_sets)
+{
+	u8 used[HEVC_MAX_REFS + 1], present[HEVC_MAX_REFS + 1];
+	unsigned int i, j, k = 0, delta_idx = 1, total;
+	const struct hevc_rps *ref;
+	s32 delta_rps, prev = 0;
+
+	memset(rps, 0, sizeof(*rps));
+
+	if (!idx || !hevc_rd_bit(rd)) {
+		rps->num_negative = rd->ue(rd->ctx);
+		rps->num_positive = rd->ue(rd->ctx);
+		if (rps->num_negative + rps->num_positive > HEVC_MAX_REFS)
+			return -EINVAL;
+
+		for (i = 0; i < rps->num_negative; i++) {
+			prev -= (s32)rd->ue(rd->ctx) + 1;
+			rps->delta_poc[i] = prev;
+			rps->used[i] = hevc_rd_bit(rd);
+		}
+		prev = 0;
+		for (i = 0; i < rps->num_positive; i++) {
+			prev += (s32)rd->ue(rd->ctx) + 1;
+			rps->delta_poc[rps->num_negative + i] = prev;
+			rps->used[rps->num_negative + i] = hevc_rd_bit(rd);
+		}
+
+		return 0;
+	}
+
+	if (idx == num_sets)
+		delta_idx = rd->ue(rd->ctx) + 1;
+	if (delta_idx > idx)
+		return -EINVAL;
+
+	ref = &sets[idx - delta_idx];
+	delta_rps = (1 - 2 * (s32)hevc_rd_bit(rd)) * ((s32)rd->ue(rd->ctx) + 1);
+	total = ref->num_negative + ref->num_positive;
+
+	for (j = 0; j <= total; j++) {
+		present[j] = hevc_rd_bit(rd);
+		used[j] = 1;
+		if (!present[j]) {
+			used[j] = hevc_rd_bit(rd);
+			present[j] = used[j];
+		}
+	}
+
+	/* Negatives first, in increasing distance from the current picture. */
+	for (j = ref->num_positive; j > 0; j--) {
+		s32 d = ref->delta_poc[ref->num_negative + j - 1] + delta_rps;
+
+		if (d < 0 && present[ref->num_negative + j - 1]) {
+			rps->delta_poc[k] = d;
+			rps->used[k++] = used[ref->num_negative + j - 1];
+		}
+	}
+	if (delta_rps < 0 && present[total]) {
+		rps->delta_poc[k] = delta_rps;
+		rps->used[k++] = used[total];
+	}
+	for (j = 0; j < ref->num_negative; j++) {
+		s32 d = ref->delta_poc[j] + delta_rps;
+
+		if (d < 0 && present[j]) {
+			rps->delta_poc[k] = d;
+			rps->used[k++] = used[j];
+		}
+	}
+	rps->num_negative = k;
+
+	for (j = ref->num_negative; j > 0; j--) {
+		s32 d = ref->delta_poc[j - 1] + delta_rps;
+
+		if (d > 0 && present[j - 1]) {
+			rps->delta_poc[k] = d;
+			rps->used[k++] = used[j - 1];
+		}
+	}
+	if (delta_rps > 0 && present[total]) {
+		rps->delta_poc[k] = delta_rps;
+		rps->used[k++] = used[total];
+	}
+	for (j = 0; j < ref->num_positive; j++) {
+		s32 d = ref->delta_poc[ref->num_negative + j] + delta_rps;
+
+		if (d > 0 && present[ref->num_negative + j]) {
+			rps->delta_poc[k] = d;
+			rps->used[k++] = used[ref->num_negative + j];
+		}
+	}
+	rps->num_positive = k - rps->num_negative;
+
+	return 0;
+}
+
+/* pred_weight_table, 7.3.6.3. The weights go to the hardware, so only skip. */
+static void hevc_skip_pred_weight_table(const struct hevc_reader *rd,
+					const struct hevc_sps *sps,
+					const struct hevc_slice *sh)
+{
+	u8 luma[HEVC_MAX_REFS], chroma[HEVC_MAX_REFS];
+	unsigned int list, i, n;
+
+	rd->ue(rd->ctx);			/* luma_log2_weight_denom */
+	if (sps->chroma_format_idc)
+		rd->se(rd->ctx);		/* delta_chroma_log2_denom */
+
+	for (list = 0; list < (sh->slice_type == HEVC_SLICE_B ? 2 : 1); list++) {
+		n = list ? sh->num_ref_idx_l1 : sh->num_ref_idx_l0;
+		if (n > HEVC_MAX_REFS)
+			return;
+
+		for (i = 0; i < n; i++)
+			luma[i] = hevc_rd_bit(rd);
+		if (sps->chroma_format_idc)
+			for (i = 0; i < n; i++)
+				chroma[i] = hevc_rd_bit(rd);
+			else
+				memset(chroma, 0, sizeof(chroma));
+
+		for (i = 0; i < n; i++) {
+			if (luma[i]) {
+				rd->se(rd->ctx);
+				rd->se(rd->ctx);
+			}
+			if (chroma[i]) {
+				rd->se(rd->ctx);
+				rd->se(rd->ctx);
+				rd->se(rd->ctx);
+				rd->se(rd->ctx);
+			}
+		}
+	}
+}
+
+/* ref_pic_lists_modification, 7.3.6.2. */
+static void hevc_parse_rpl_modification(const struct hevc_reader *rd,
+					struct hevc_slice *sh,
+					unsigned int bits)
+{
+	unsigned int i;
+
+	sh->rpl_modified_l0 = hevc_rd_bit(rd);
+	if (sh->rpl_modified_l0)
+		for (i = 0; i < sh->num_ref_idx_l0 && i < HEVC_MAX_REFS; i++)
+			sh->list_entry_l0[i] = rd->u(rd->ctx, bits);
+
+	if (sh->slice_type != HEVC_SLICE_B)
+		return;
+
+	sh->rpl_modified_l1 = hevc_rd_bit(rd);
+	if (sh->rpl_modified_l1)
+		for (i = 0; i < sh->num_ref_idx_l1 && i < HEVC_MAX_REFS; i++)
+			sh->list_entry_l1[i] = rd->u(rd->ctx, bits);
+}
+
+/* profile_tier_level; skipped, but it has to be skipped exactly. */
+static void hevc_skip_ptl(struct hevc_rbsp *r, unsigned int max_sub_layers)
+{
+	u8 profile_present[8], level_present[8];
+	unsigned int i;
+
+	hevc_rbsp_u(r, 8);		/* general profile space, tier, idc */
+	for (i = 0; i < 32; i++)
+		hevc_rbsp_bit(r);	/* compatibility flags */
+	hevc_rbsp_u(r, 24);		/* constraint flags, 48 bits total */
+	hevc_rbsp_u(r, 24);
+	hevc_rbsp_u(r, 8);		/* general_level_idc */
+
+	for (i = 0; i < max_sub_layers; i++) {
+		profile_present[i] = hevc_rbsp_bit(r);
+		level_present[i] = hevc_rbsp_bit(r);
+	}
+	if (max_sub_layers)
+		for (i = max_sub_layers; i < 8; i++)
+			hevc_rbsp_u(r, 2);
+
+	for (i = 0; i < max_sub_layers; i++) {
+		if (profile_present[i]) {
+			hevc_rbsp_u(r, 32);
+			hevc_rbsp_u(r, 32);
+			hevc_rbsp_u(r, 24);
+		}
+		if (level_present[i])
+			hevc_rbsp_u(r, 8);
+	}
+}
+
+/* scaling_list_data; the values go to the hardware separately, so only skip. */
+static void hevc_skip_scaling_list(struct hevc_rbsp *r)
+{
+	unsigned int size, id, i;
+
+	for (size = 0; size < 4; size++) {
+		for (id = 0; id < 6; id += (size == 3) ? 3 : 1) {
+			if (!hevc_rbsp_bit(r)) {
+				hevc_rbsp_ue(r);
+				continue;
+			}
+			if (size > 1)
+				hevc_rbsp_se(r);
+			for (i = 0; i < min(64U, 1U << (4 + (size << 1))); i++)
+				hevc_rbsp_se(r);
+		}
+	}
+}
+
+static int hevc_parse_sps(struct vdec_hevc_inst *inst, const u8 *nal,
+			  unsigned int len)
+{
+	struct hevc_rbsp r = { .data = nal + 2, .size = len - 2 };
+	const struct hevc_reader rd = {
+		.u = hevc_sw_u, .ue = hevc_sw_ue, .se = hevc_sw_se, .ctx = &r,
+	};
+	struct hevc_sps *sps = &inst->sps;
+	unsigned int i, sub_layers, log2_ctb;
+
+	hevc_rbsp_u(&r, 4);			/* sps_video_parameter_set_id */
+	sub_layers = hevc_rbsp_u(&r, 3);
+	hevc_rbsp_bit(&r);			/* temporal_id_nesting_flag */
+	hevc_skip_ptl(&r, sub_layers);
+
+	if (hevc_rbsp_ue(&r) >= 16)		/* sps_seq_parameter_set_id */
+		return -EINVAL;
+
+	sps->chroma_format_idc = hevc_rbsp_ue(&r);
+	if (sps->chroma_format_idc == 3)
+		hevc_rbsp_bit(&r);
+	sps->width = hevc_rbsp_ue(&r);
+	sps->height = hevc_rbsp_ue(&r);
+	if (hevc_rbsp_bit(&r)) {		/* conformance_window_flag */
+		hevc_rbsp_ue(&r);
+		hevc_rbsp_ue(&r);
+		hevc_rbsp_ue(&r);
+		hevc_rbsp_ue(&r);
+	}
+	sps->bit_depth_luma_minus8 = hevc_rbsp_ue(&r);
+	sps->bit_depth_chroma_minus8 = hevc_rbsp_ue(&r);
+	sps->log2_max_poc_lsb = hevc_rbsp_ue(&r) + 4;
+
+	if (hevc_rbsp_bit(&r)) {		/* sub_layer_ordering_info */
+		for (i = 0; i <= sub_layers; i++) {
+			sps->max_dec_pic_buffering = hevc_rbsp_ue(&r) + 1;
+			hevc_rbsp_ue(&r);
+			hevc_rbsp_ue(&r);
+		}
+	} else {
+		sps->max_dec_pic_buffering = hevc_rbsp_ue(&r) + 1;
+		hevc_rbsp_ue(&r);
+		hevc_rbsp_ue(&r);
+	}
+
+	sps->log2_min_cb = hevc_rbsp_ue(&r) + 3;
+	log2_ctb = sps->log2_min_cb + hevc_rbsp_ue(&r);
+	sps->log2_ctb = log2_ctb;
+	sps->log2_min_tb = hevc_rbsp_ue(&r) + 2;
+	sps->log2_max_tb = sps->log2_min_tb + hevc_rbsp_ue(&r);
+	sps->max_tr_depth_inter = hevc_rbsp_ue(&r) + 1;
+	sps->max_tr_depth_intra = hevc_rbsp_ue(&r) + 1;
+
+	sps->scaling_list_enabled = hevc_rbsp_bit(&r);
+	if (sps->scaling_list_enabled && hevc_rbsp_bit(&r))
+		hevc_skip_scaling_list(&r);
+
+	sps->amp_enabled = hevc_rbsp_bit(&r);
+	sps->sao_enabled = hevc_rbsp_bit(&r);
+	sps->pcm_enabled = hevc_rbsp_bit(&r);
+	if (sps->pcm_enabled) {
+		sps->pcm_bd_luma_minus1 = hevc_rbsp_u(&r, 4);
+		sps->pcm_bd_chroma_minus1 = hevc_rbsp_u(&r, 4);
+		sps->log2_min_pcm_cb = hevc_rbsp_ue(&r) + 3;
+		sps->log2_max_pcm_cb = sps->log2_min_pcm_cb + hevc_rbsp_ue(&r);
+		sps->pcm_loop_filter_disabled = hevc_rbsp_bit(&r);
+	} else {
+		/*
+		 * The vendor leaves these at their reset values when PCM is
+		 * off, and the traced words carry them. Reproduce that: the
+		 * hardware ignores the fields, but the register must match.
+		 */
+		sps->pcm_bd_luma_minus1 = 7;
+		sps->pcm_bd_chroma_minus1 = 7;
+		sps->log2_min_pcm_cb = 7;
+		sps->log2_max_pcm_cb = sps->log2_min_pcm_cb + 5;
+	}
+
+	sps->num_st_rps = hevc_rbsp_ue(&r);
+	if (sps->num_st_rps > HEVC_MAX_RPS)
+		return -EINVAL;
+	for (i = 0; i < sps->num_st_rps; i++)
+		if (hevc_parse_rps(&rd, &sps->st_rps[i], sps->st_rps, i,
+				   sps->num_st_rps))
+			return -EINVAL;
+
+	sps->long_term_present = hevc_rbsp_bit(&r);
+	if (sps->long_term_present) {
+		sps->num_lt_sps = hevc_rbsp_ue(&r);
+		for (i = 0; i < sps->num_lt_sps; i++) {
+			hevc_rbsp_u(&r, sps->log2_max_poc_lsb);
+			hevc_rbsp_bit(&r);
+		}
+	}
+
+	sps->temporal_mvp_enabled = hevc_rbsp_bit(&r);
+	sps->strong_intra_smoothing = hevc_rbsp_bit(&r);
+
+	sps->valid = true;
+
+	return 0;
+}
+
+static int hevc_parse_pps(struct vdec_hevc_inst *inst, const u8 *nal,
+			  unsigned int len)
+{
+	struct hevc_rbsp r = { .data = nal + 2, .size = len - 2 };
+	struct hevc_pps *pps = &inst->pps;
+	unsigned int i;
+
+	if (hevc_rbsp_ue(&r) >= 64)		/* pps_pic_parameter_set_id */
+		return -EINVAL;
+	hevc_rbsp_ue(&r);			/* pps_seq_parameter_set_id */
+
+	pps->dependent_slice_segments = hevc_rbsp_bit(&r);
+	pps->output_flag_present = hevc_rbsp_bit(&r);
+	pps->num_extra_slice_header_bits = hevc_rbsp_u(&r, 3);
+	pps->sign_data_hiding = hevc_rbsp_bit(&r);
+	pps->cabac_init_present = hevc_rbsp_bit(&r);
+	pps->num_ref_idx_l0_default = hevc_rbsp_ue(&r) + 1;
+	pps->num_ref_idx_l1_default = hevc_rbsp_ue(&r) + 1;
+	pps->init_qp_minus26 = hevc_rbsp_se(&r);
+	pps->constrained_intra_pred = hevc_rbsp_bit(&r);
+	pps->transform_skip_enabled = hevc_rbsp_bit(&r);
+	pps->cu_qp_delta_enabled = hevc_rbsp_bit(&r);
+	if (pps->cu_qp_delta_enabled)
+		pps->diff_cu_qp_delta_depth = hevc_rbsp_ue(&r);
+	pps->cb_qp_offset = hevc_rbsp_se(&r);
+	pps->cr_qp_offset = hevc_rbsp_se(&r);
+	pps->slice_chroma_qp_offsets_present = hevc_rbsp_bit(&r);
+	pps->weighted_pred = hevc_rbsp_bit(&r);
+	pps->weighted_bipred = hevc_rbsp_bit(&r);
+	pps->transquant_bypass_enabled = hevc_rbsp_bit(&r);
+	pps->tiles_enabled = hevc_rbsp_bit(&r);
+	pps->entropy_coding_sync_enabled = hevc_rbsp_bit(&r);
+
+	if (pps->tiles_enabled) {
+		pps->num_tile_cols = hevc_rbsp_ue(&r) + 1;
+		pps->num_tile_rows = hevc_rbsp_ue(&r) + 1;
+		pps->uniform_spacing = hevc_rbsp_bit(&r);
+		if (pps->num_tile_cols > HEVC_MAX_TILE_COLS ||
+		    pps->num_tile_rows > HEVC_MAX_TILE_ROWS)
+			return -EINVAL;
+		if (!pps->uniform_spacing) {
+			for (i = 0; i + 1 < pps->num_tile_cols; i++)
+				pps->column_width[i] = hevc_rbsp_ue(&r) + 1;
+			for (i = 0; i + 1 < pps->num_tile_rows; i++)
+				pps->row_height[i] = hevc_rbsp_ue(&r) + 1;
+		}
+		pps->loop_filter_across_tiles = hevc_rbsp_bit(&r);
+	} else {
+		pps->num_tile_cols = 1;
+		pps->num_tile_rows = 1;
+		pps->uniform_spacing = true;
+		pps->loop_filter_across_tiles = true;
+	}
+
+	pps->loop_filter_across_slices = hevc_rbsp_bit(&r);
+	pps->deblocking_filter_control_present = hevc_rbsp_bit(&r);
+	if (pps->deblocking_filter_control_present) {
+		pps->deblocking_filter_override_enabled = hevc_rbsp_bit(&r);
+		pps->deblocking_filter_disabled = hevc_rbsp_bit(&r);
+		if (!pps->deblocking_filter_disabled) {
+			pps->beta_offset_div2 = hevc_rbsp_se(&r);
+			pps->tc_offset_div2 = hevc_rbsp_se(&r);
+		}
+	}
+	if (hevc_rbsp_bit(&r))			/* scaling list data present */
+		hevc_skip_scaling_list(&r);
+	pps->lists_modification_present = hevc_rbsp_bit(&r);
+	pps->log2_parallel_merge_level = hevc_rbsp_ue(&r) + 2;
+	pps->slice_header_extension_present = hevc_rbsp_bit(&r);
+
+	pps->valid = true;
+
+	return 0;
+}
+
+/* Bits needed to hold n, never fewer than one -- the vendor's own loop. */
+static unsigned int hevc_bits_for(unsigned int n)
+{
+	unsigned int bits = 0;
+
+	do {
+		bits++;
+		n >>= 1;
+	} while (n);
+
+	return bits;
+}
+
+/*
+ * Pack the words the register program writes. Every field position here is
+ * from the vendor's four parameter-set writers; the traced words for a
+ * 1280x720 Main stream are reproduced exactly by these expressions.
+ */
+static void hevc_pack_regs(struct vdec_hevc_inst *inst)
+{
+	const struct hevc_sps *sps = &inst->sps;
+	const struct hevc_pps *pps = &inst->pps;
+	const struct hevc_slice *sh = &inst->slice;
+	struct vdec_hevc_hdr *hdr = &inst->hdr;
+	unsigned int ctb = 1U << sps->log2_ctb;
+	unsigned int cols = DIV_ROUND_UP(sps->width, ctb);
+	unsigned int rows = DIV_ROUND_UP(sps->height, ctb);
+
+	hdr->width = sps->width;
+	hdr->height = sps->height;
+	hdr->log2_ctb_size = sps->log2_ctb;
+	hdr->ctb_cols = cols;
+	hdr->ctb_rows = rows;
+	hdr->tiles_enabled = pps->tiles_enabled;
+
+	/* VLDTOP: the CTB grid in two forms, then the geometry. */
+	hdr->vldtop[0] = (((rows - 1) << 16) & 0xfff0000) | ((cols - 1) & 0xfff);
+	hdr->vldtop[1] = (sps->height & 0xffff) | (sps->width << 16);
+	hdr->vldtop[2] = (cols & 0xfff) | ((rows & 0xfff) << 16);
+	hdr->vldtop[3] = (pps->num_tile_cols - 1 > 0 ? 0 : 0);
+
+	hdr->sps[0] = (sps->chroma_format_idc & 3) |
+		      ((u32)sps->pcm_enabled << 2) |
+		      ((u32)pps->lists_modification_present << 3) |
+		      ((u32)sps->amp_enabled << 4) |
+		      ((u32)sps->sao_enabled << 5) |
+		      ((u32)sps->pcm_loop_filter_disabled << 6) |
+		      ((u32)sps->temporal_mvp_enabled << 7) |
+		      ((sps->pcm_bd_luma_minus1 & 0xf) << 8) |
+		      ((sps->pcm_bd_chroma_minus1 & 0xf) << 12) |
+		      ((sps->num_lt_sps & 0x3f) << 16) |
+		      ((u32)sps->long_term_present << 22) |
+		      ((sps->num_st_rps & 0x7f) << 24);
+
+	hdr->sps[1] = ((sps->log2_max_poc_lsb) & 0x1f) |
+		      ((hevc_bits_for(sps->num_st_rps) << 8) & 0x700) |
+		      ((hevc_bits_for(sps->num_lt_sps) << 12) & 0x7000) |
+		      ((u32)sps->strong_intra_smoothing << 16);
+
+	hdr->sps[2] = (sps->log2_min_cb & 7) |
+		      ((sps->log2_ctb << 4) & 0x70) |
+		      ((sps->log2_min_tb << 8) & 0x700) |
+		      ((sps->log2_max_tb << 12) & 0x7000) |
+		      ((sps->log2_min_pcm_cb << 16) & 0x70000) |
+		      ((sps->log2_max_pcm_cb & 7) << 20) |
+		      ((sps->max_tr_depth_inter << 24) & 0x7000000) |
+		      ((sps->max_tr_depth_intra << 28) & 0x70000000);
+
+	hdr->pps[0] = ((u32)pps->sign_data_hiding) |
+		      ((u32)pps->cabac_init_present << 1) |
+		      ((u32)pps->constrained_intra_pred << 2) |
+		      ((u32)pps->transform_skip_enabled << 3) |
+		      ((u32)pps->weighted_pred << 4) |
+		      ((u32)pps->weighted_bipred << 5) |
+		      ((u32)pps->output_flag_present << 6) |
+		      ((u32)pps->transquant_bypass_enabled << 7) |
+		      ((u32)pps->dependent_slice_segments << 8) |
+		      ((u32)pps->entropy_coding_sync_enabled << 9) |
+		      ((u32)pps->slice_header_extension_present << 11) |
+		      (((pps->num_ref_idx_l0_default - 1) & 0xf) << 16) |
+		      (((pps->num_ref_idx_l1_default - 1) & 0xf) << 20) |
+		      (((pps->log2_parallel_merge_level) << 24) & 0x7000000) |
+		      ((pps->num_extra_slice_header_bits & 7) << 28);
+
+	hdr->pps[1] = ((u32)pps->cu_qp_delta_enabled) |
+		      ((u32)pps->tiles_enabled << 1) |
+		      (((sps->log2_ctb - pps->diff_cu_qp_delta_depth) & 7) << 4) |
+		      (((pps->init_qp_minus26 + 26) << 8) & 0x7f00) |
+		      ((pps->cb_qp_offset & 0x1f) << 16) |
+		      ((pps->cr_qp_offset & 0x1f) << 24);
+
+	hdr->pps[2] = ((u32)pps->slice_chroma_qp_offsets_present) |
+		      ((pps->beta_offset_div2 & 0x1f) << 8) |
+		      ((pps->tc_offset_div2 & 0x1f) << 16) |
+		      ((u32)pps->loop_filter_across_tiles << 24);
+
+	hdr->pps[3] = ((u32)pps->loop_filter_across_slices) |
+		      ((u32)pps->deblocking_filter_control_present << 1) |
+		      ((u32)pps->deblocking_filter_override_enabled << 2) |
+		      ((u32)pps->deblocking_filter_disabled << 3);
+
+	hdr->shdr[0] = ((u32)(sh->sao_luma && sps->sao_enabled) << 5) |
+		       ((u32)(sh->sao_chroma && sps->sao_enabled) << 6) |
+		       ((u32)sh->cabac_init << 7) |
+		       ((sh->qp & 0x7f) << 8) |
+		       (((sh->cb_qp_offset + pps->cb_qp_offset) << 16) & 0x1f0000) |
+		       (((sh->cr_qp_offset + pps->cr_qp_offset) << 24) & 0x1f000000);
+
+	hdr->shdr[1] = ((sh->num_ref_idx_l0 + 0xf) & 0xf) |
+		       (((sh->num_ref_idx_l1 << 4) + 0xf0) & 0xff) |
+		       ((sh->collocated_ref_idx & 0xf) << 8) |
+		       (((5 - sh->five_minus_max_num_merge_cand) << 12) & 0x7000) |
+		       ((sh->beta_offset_div2 & 0x1f) << 16) |
+		       ((sh->tc_offset_div2 & 0x1f) << 21) |
+		       ((u32)sh->temporal_mvp << 26) |
+		       ((u32)sh->collocated_from_l0 << 27) |
+		       ((u32)sh->mvd_l1_zero << 28) |
+		       ((u32)sh->loop_filter_across_slices << 29) |
+		       ((u32)sh->deblocking_disabled << 30);
+
+	/* The four context fields this word carries are per-picture zeros. */
+	hdr->shdr[2] = (hevc_bits_for(sh->num_ref_idx_l0) & 0x3f) << 8;
+
+	hdr->shdr[3] = ((hevc_bits_for(sh->num_ref_idx_l0) << 4) & 0x70) |
+		       (sh->num_ref_idx_l0 & 0xf);
+
+	hdr->shdr[4] = 0xffff0015 | (sh->nal_type << 8);
+
+	hdr->nal_len = inst->nal_len;
+}
+
+/*
+ * Tile column and row bitmaps: one bit per CTB boundary, 32 buckets of 32,
+ * plus the overflow word for boundaries at or past 512.
+ */
+static void hevc_pack_tiles(struct vdec_hevc_inst *inst)
+{
+	const struct hevc_pps *pps = &inst->pps;
+	struct vdec_hevc_hdr *hdr = &inst->hdr;
+	unsigned int i, pos = 0;
+
+	memset(hdr->tile_cols, 0, sizeof(hdr->tile_cols));
+	memset(hdr->tile_rows, 0, sizeof(hdr->tile_rows));
+
+	for (i = 0; i + 1 < pps->num_tile_cols; i++) {
+		pos += pps->uniform_spacing ?
+		       ((i + 1) * hdr->ctb_cols) / pps->num_tile_cols - pos :
+		       pps->column_width[i];
+		if (pos >= 512)
+			hdr->tile_cols[16] |= 1U << ((pos - 512) & 31);
+		else
+			hdr->tile_cols[pos >> 5] |= 1U << (pos & 31);
+	}
+
+	pos = 0;
+	for (i = 0; i + 1 < pps->num_tile_rows; i++) {
+		pos += pps->uniform_spacing ?
+		       ((i + 1) * hdr->ctb_rows) / pps->num_tile_rows - pos :
+		       pps->row_height[i];
+		if (pos >= 512)
+			hdr->tile_rows[16] |= 1U << ((pos - 512) & 31);
+		else
+			hdr->tile_rows[pos >> 5] |= 1U << (pos & 31);
+	}
+}
+
+/*
+ * The reference lists the register program hands to the hardware. Short-term
+ * entries are matched to DPB slots by POC; a reference the stream asks for and
+ * the DPB does not hold falls back to the error-concealment slot, which is
+ * what the vendor's own missing-reference path ends up doing.
+ */
+static void hevc_build_ref_lists(struct vdec_hevc_inst *inst)
+{
+	struct vdec_hevc_hdr *hdr = &inst->hdr;
+	const struct hevc_rps *rps = &inst->slice.rps;
+	unsigned int i, n = 0;
+	u8 slot[HEVC_MAX_REFS];
+	u8 poc_lsb[HEVC_MAX_REFS];
+
+	for (i = 0; i < rps->num_negative + rps->num_positive &&
+		    n < HEVC_MAX_REFS; i++) {
+		int poc = inst->poc + rps->delta_poc[i];
+		unsigned int j;
+
+		if (!rps->used[i])
+			continue;
+
+		for (j = 0; j < HEVC_DPB_CNT; j++)
+			if (inst->dpb[j].used && inst->dpb[j].poc == poc)
+				break;
+		if (j == HEVC_DPB_CNT)
+			continue;
+
+		slot[n] = j;
+		poc_lsb[n] = poc & 0xff;
+		n++;
+	}
+
+	hdr->ec_ref_idx = n ? slot[0] : inst->cur_slot;
+
+	for (i = 0; i < HEVC_MAX_REFS; i++) {
+		unsigned int k = n ? i % n : 0;
+
+		hdr->ref_idx0[i] = n ? slot[k] : hdr->ec_ref_idx;
+		hdr->ref_poc0[i] = n ? poc_lsb[k] : 0;
+		hdr->ref_idx1[i] = hdr->ref_idx0[i];
+		hdr->ref_poc1[i] = hdr->ref_poc0[i];
+	}
+
+	if (inst->slice.rpl_modified_l0)
+		for (i = 0; i < inst->slice.num_ref_idx_l0 &&
+			    i < HEVC_MAX_REFS; i++) {
+			unsigned int e = inst->slice.list_entry_l0[i];
+
+			if (n && e < n) {
+				hdr->ref_idx0[i] = slot[e];
+				hdr->ref_poc0[i] = poc_lsb[e];
+			}
+		}
+}
+
+static u32 hevc_hw_u(void *ctx, unsigned int n) { return hevc_bs_u(ctx, n); }
+static u32 hevc_hw_ue(void *ctx) { return hevc_bs_ue(ctx); }
+static s32 hevc_hw_se(void *ctx) { return hevc_bs_se(ctx); }
+
+/*
+ * POC, 8.3.1. The msb carries across pictures, and an IRAP with no leading
+ * pictures resets it.
+ */
+static void hevc_compute_poc(struct vdec_hevc_inst *inst)
+{
+	const struct hevc_slice *sh = &inst->slice;
+	unsigned int max_lsb = 1U << inst->sps.log2_max_poc_lsb;
+	int prev_lsb = inst->prev_poc & (max_lsb - 1);
+	int prev_msb = inst->prev_poc - prev_lsb;
+	int msb = prev_msb;
+
+	if (sh->nal_type >= 16 && sh->nal_type <= 23) {
+		inst->poc = 0;
+		inst->prev_poc = 0;
+		return;
+	}
+
+	if ((int)sh->poc_lsb < prev_lsb &&
+	    prev_lsb - (int)sh->poc_lsb >= (int)max_lsb / 2)
+		msb = prev_msb + max_lsb;
+	else if ((int)sh->poc_lsb > prev_lsb &&
+		 (int)sh->poc_lsb - prev_lsb > (int)max_lsb / 2)
+		msb = prev_msb - max_lsb;
+
+	inst->poc = msb + sh->poc_lsb;
+	inst->prev_poc = inst->poc;
+}
+
+/*
+ * Walk the access unit. Parameter sets are parsed in software as they are
+ * met; the first VCL NAL is the one the hardware then decodes, so the
+ * bitstream window is armed on it and its slice header is read back out of
+ * the hardware.
  */
 static int hevc_parse_headers(struct vdec_hevc_inst *inst,
 			      struct mtk_vcodec_mem *bs)
 {
-	return -EOPNOTSUPP;
+	const u8 *buf = inst->bs_buf.va;
+	unsigned int size = bs->size;
+	unsigned int i, nal_start = 0;
+	int ret;
+
+	inst->vcl_offset = 0;
+	inst->nal_len = 0;
+
+	for (i = 0; i + 3 < size; i++) {
+		unsigned int end, len;
+		u8 type;
+
+		if (buf[i] || buf[i + 1] || buf[i + 2] != 1)
+			continue;
+
+		nal_start = i + 3;
+		for (end = nal_start; end + 3 < size; end++)
+			if (!buf[end] && !buf[end + 1] && buf[end + 2] == 1)
+				break;
+		if (end + 3 >= size)
+			end = size;
+		len = end - nal_start;
+		if (len < 3)
+			continue;
+
+		type = (buf[nal_start] >> 1) & 0x3f;
+
+		if (type == 33) {
+			ret = hevc_parse_sps(inst, buf + nal_start, len);
+			if (ret)
+				return ret;
+		} else if (type == 34) {
+			ret = hevc_parse_pps(inst, buf + nal_start, len);
+			if (ret)
+				return ret;
+		} else if (type <= 21) {
+			inst->vcl_offset = nal_start + 2;
+			inst->nal_len = len;
+			inst->vcl_type = type;
+			break;
+		}
+
+		i = end - 1;
+	}
+
+	if (!inst->nal_len)
+		return -EAGAIN;
+	if (!inst->sps.valid || !inst->pps.valid) {
+		mtk_vdec_err(inst->ctx, "HEVC slice before its parameter sets");
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+/*
+ * The slice header, through the hardware reader. Called after the barrel
+ * shifter has been armed at the VCL NAL's first payload bit, because the
+ * decode continues from where this leaves the reader.
+ */
+static int hevc_parse_slice(struct vdec_hevc_inst *inst)
+{
+	const struct hevc_reader rd = {
+		.u = hevc_hw_u, .ue = hevc_hw_ue, .se = hevc_hw_se,
+		.ctx = inst,
+	};
+	struct hevc_slice *sh = &inst->slice;
+	const struct hevc_sps *sps = &inst->sps;
+	const struct hevc_pps *pps = &inst->pps;
+	u8 type = inst->vcl_type;
+	bool irap = type >= 16 && type <= 23;
+	bool idr = type == 19 || type == 20;
+	unsigned int i;
+	int ret;
+
+	memset(sh, 0, sizeof(*sh));
+	sh->nal_type = type;
+
+	sh->first_slice_in_pic = hevc_rd_bit(&rd);
+	if (irap)
+		hevc_rd_bit(&rd);		/* no_output_of_prior_pics */
+	rd.ue(rd.ctx);				/* slice_pic_parameter_set_id */
+
+	if (!sh->first_slice_in_pic) {
+		unsigned int cols = DIV_ROUND_UP(sps->width, 1U << sps->log2_ctb);
+		unsigned int rows = DIV_ROUND_UP(sps->height, 1U << sps->log2_ctb);
+
+		if (pps->dependent_slice_segments)
+			sh->dependent = hevc_rd_bit(&rd);
+		sh->segment_address = rd.u(rd.ctx, hevc_bits_for(cols * rows - 1));
+	}
+
+	if (sh->dependent)
+		return 0;
+
+	for (i = 0; i < pps->num_extra_slice_header_bits; i++)
+		hevc_rd_bit(&rd);
+
+	sh->slice_type = rd.ue(rd.ctx);
+	if (pps->output_flag_present)
+		hevc_rd_bit(&rd);
+	if (sps->chroma_format_idc == 0)
+		rd.u(rd.ctx, 2);
+
+	/* The vendor arms the parse control here, once, on the first segment. */
+	if (sh->first_slice_in_pic)
+		hevc_w(inst->reg_base.hev, HEVC_HEV_PARSE_CON,
+		       ((sh->slice_type & 3) << 28) | ((u32)idr << 31));
+
+	if (!idr) {
+		sh->poc_lsb = rd.u(rd.ctx, sps->log2_max_poc_lsb);
+
+		if (hevc_rd_bit(&rd)) {
+			unsigned int idx = 0;
+
+			if (sps->num_st_rps > 1)
+				idx = rd.u(rd.ctx,
+					   hevc_bits_for(sps->num_st_rps - 1));
+			if (idx >= sps->num_st_rps)
+				return -EINVAL;
+			sh->rps = sps->st_rps[idx];
+		} else {
+			ret = hevc_parse_rps(&rd, &sh->rps, sps->st_rps,
+					     sps->num_st_rps, sps->num_st_rps);
+			if (ret)
+				return ret;
+		}
+
+		if (sps->long_term_present) {
+			unsigned int nr_sps = 0, nr_pics;
+
+			if (sps->num_lt_sps)
+				nr_sps = rd.ue(rd.ctx);
+			nr_pics = rd.ue(rd.ctx);
+			for (i = 0; i < nr_sps + nr_pics; i++) {
+				if (i < nr_sps) {
+					if (sps->num_lt_sps > 1)
+						rd.u(rd.ctx,
+						     hevc_bits_for(sps->num_lt_sps - 1));
+				} else {
+					rd.u(rd.ctx, sps->log2_max_poc_lsb);
+					hevc_rd_bit(&rd);
+				}
+				if (hevc_rd_bit(&rd))
+					rd.ue(rd.ctx);
+			}
+		}
+
+		if (sps->temporal_mvp_enabled)
+			sh->temporal_mvp = hevc_rd_bit(&rd);
+	}
+
+	if (sps->sao_enabled) {
+		sh->sao_luma = hevc_rd_bit(&rd);
+		if (sps->chroma_format_idc)
+			sh->sao_chroma = hevc_rd_bit(&rd);
+	}
+
+	sh->num_ref_idx_l0 = pps->num_ref_idx_l0_default;
+	sh->num_ref_idx_l1 = pps->num_ref_idx_l1_default;
+
+	if (sh->slice_type != HEVC_SLICE_I) {
+		if (hevc_rd_bit(&rd)) {
+			sh->num_ref_idx_l0 = rd.ue(rd.ctx) + 1;
+			if (sh->slice_type == HEVC_SLICE_B)
+				sh->num_ref_idx_l1 = rd.ue(rd.ctx) + 1;
+		}
+		if (sh->num_ref_idx_l0 > HEVC_MAX_REFS ||
+		    sh->num_ref_idx_l1 > HEVC_MAX_REFS)
+			return -EINVAL;
+
+		if (pps->lists_modification_present && sh->num_ref_idx_l0 > 1) {
+			unsigned int bits = hevc_bits_for(sh->num_ref_idx_l0 - 1);
+
+			/*
+			 * The list length goes to the hardware before the
+			 * entries are read: the vendor writes it here.
+			 */
+			hevc_w(inst->reg_base.hev, HEVC_HEV_SHDR3,
+			       ((bits << 4) & 0x70) | (sh->num_ref_idx_l0 & 0xf));
+			hevc_parse_rpl_modification(&rd, sh, bits);
+		}
+
+		if (sh->slice_type == HEVC_SLICE_B)
+			sh->mvd_l1_zero = hevc_rd_bit(&rd);
+		if (pps->cabac_init_present)
+			sh->cabac_init = hevc_rd_bit(&rd);
+		if (sh->temporal_mvp) {
+			sh->collocated_from_l0 = true;
+			if (sh->slice_type == HEVC_SLICE_B)
+				sh->collocated_from_l0 = hevc_rd_bit(&rd);
+			if ((sh->collocated_from_l0 && sh->num_ref_idx_l0 > 1) ||
+			    (!sh->collocated_from_l0 && sh->num_ref_idx_l1 > 1))
+				sh->collocated_ref_idx = rd.ue(rd.ctx);
+		}
+		if ((pps->weighted_pred && sh->slice_type == HEVC_SLICE_P) ||
+		    (pps->weighted_bipred && sh->slice_type == HEVC_SLICE_B))
+			hevc_skip_pred_weight_table(&rd, sps, sh);
+		sh->five_minus_max_num_merge_cand = rd.ue(rd.ctx);
+	}
+
+	sh->qp = pps->init_qp_minus26 + rd.se(rd.ctx) + 26;
+
+	if (pps->slice_chroma_qp_offsets_present) {
+		sh->cb_qp_offset = rd.se(rd.ctx);
+		sh->cr_qp_offset = rd.se(rd.ctx);
+	}
+
+	sh->deblocking_disabled = pps->deblocking_filter_disabled;
+	sh->beta_offset_div2 = pps->beta_offset_div2;
+	sh->tc_offset_div2 = pps->tc_offset_div2;
+	if (pps->deblocking_filter_override_enabled && hevc_rd_bit(&rd)) {
+		sh->deblocking_disabled = hevc_rd_bit(&rd);
+		if (!sh->deblocking_disabled) {
+			sh->beta_offset_div2 = rd.se(rd.ctx);
+			sh->tc_offset_div2 = rd.se(rd.ctx);
+		}
+	}
+
+	sh->loop_filter_across_slices = pps->loop_filter_across_slices;
+	if (pps->loop_filter_across_slices &&
+	    (sh->sao_luma || sh->sao_chroma || !sh->deblocking_disabled))
+		sh->loop_filter_across_slices = hevc_rd_bit(&rd);
+
+	if (pps->tiles_enabled || pps->entropy_coding_sync_enabled) {
+		unsigned int n = rd.ue(rd.ctx);
+
+		if (n) {
+			unsigned int len = rd.ue(rd.ctx) + 1;
+
+			for (i = 0; i < n; i++)
+				rd.u(rd.ctx, len);
+		}
+	}
+
+	if (pps->slice_header_extension_present) {
+		unsigned int n = rd.ue(rd.ctx);
+
+		for (i = 0; i < n; i++)
+			rd.u(rd.ctx, 8);
+	}
+
+	hevc_bs_byte_align(inst);
+
+	if (inst->frm_cnt < 2)
+		mtk_v4l2_vdec_err(inst->ctx,
+				  "hevc sh frm=%u nal=%u first=%u type=%u poc_lsb=%u qp=%d nref=%u/%u rps=%u+%u",
+				  inst->frm_cnt, sh->nal_type, sh->first_slice_in_pic,
+				  sh->slice_type, sh->poc_lsb, sh->qp,
+				  sh->num_ref_idx_l0, sh->num_ref_idx_l1,
+				  sh->rps.num_negative, sh->rps.num_positive);
+
+	hevc_compute_poc(inst);
+	hevc_pack_regs(inst);
+	hevc_pack_tiles(inst);
+	hevc_build_ref_lists(inst);
+
+	return 0;
 }
 
 static int vdec_hevc_init(struct mtk_vcodec_dec_ctx *ctx)
@@ -735,8 +1856,13 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		return ret;
 
 	ret = hevc_parse_headers(inst, bs);
+	if (ret == -EAGAIN)
+		return 0;
 	if (ret)
 		return ret;
+
+	hdr->width = inst->sps.width;
+	hdr->height = inst->sps.height;
 
 	if (hdr->width != inst->pic_info.pic_w ||
 	    hdr->height != inst->pic_info.pic_h || !inst->bufs_valid) {
@@ -758,9 +1884,20 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	 * and the slice handler arms it again with the same values.
 	 */
 	hevc_reset_hw(inst);
-	hevc_init_bs(inst, 0);
+	hevc_init_bs(inst, inst->vcl_offset);
 	hevc_reset_hw(inst);
-	hevc_init_bs(inst, 0);
+	hevc_init_bs(inst, inst->vcl_offset);
+	hevc_bs_reset_count(inst);
+
+	/* The slice header is read out of the window the decode continues in. */
+	ret = hevc_parse_slice(inst);
+	if (ret) {
+		mtk_vdec_err(inst->ctx, "HEVC slice header parse failed (%d)", ret);
+		return ret;
+	}
+
+	inst->dpb[inst->cur_slot].poc = inst->poc;
+	inst->dpb[inst->cur_slot].used = true;
 
 	hevc_set_ref_pic_list_reg(inst);
 	hevc_set_pic_info_reg(inst, fb);
