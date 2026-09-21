@@ -125,6 +125,8 @@ struct vdec_mpeg4_inst {
 	 * past the end, which the barrel shifter reads into.
 	 */
 	struct mtk_vcodec_mem bs_buf;
+	u32 snap_vld[34];
+	u32 snap_mc[26];
 	unsigned int ref_slot;
 	unsigned int frm_cnt;
 	unsigned int mb_w;
@@ -220,6 +222,23 @@ static void mp4_sys_w(struct vdec_mpeg4_inst *inst, unsigned int reg, u32 val)
 		pr_info("XDMP4 SYS +0x%05x 0x%08x\n", reg, val);
 }
 
+/*
+ * XDPLUS-DEBUG: only offsets the program itself writes. ⚠ Reading a reserved
+ * offset in these windows hangs the block and resets the device.
+ */
+static const u16 mp4_snap_vld[] = {
+	0x084, 0x088, 0x08c, 0x090, 0x094, 0x0b0, 0x0b4, 0x0b8, 0x0dc, 0x108,
+	0x110, 0x1c4, 0x1c8, 0x1cc, 0x1d0, 0x1d4, 0x1d8, 0x1e4, 0x1e8, 0x1fc,
+	0x2d4, 0x2d8, 0x2dc, 0x2e8, 0x2ec, 0x2f0, 0x2f8, 0x304, 0x308, 0x30c,
+	0x828, 0x844, 0x868, 0x870,
+};
+
+static const u16 mp4_snap_mc[] = {
+	0x000, 0x004, 0x008, 0x00c, 0x018, 0x024, 0x09c, 0x0a0, 0x1fc, 0x200,
+	0x204, 0x208, 0x20c, 0x21c, 0x220, 0x224, 0x228, 0x22c, 0x238, 0x250,
+	0x260, 0x264, 0x658, 0x700, 0x920, 0x980,
+};
+
 static void mp4_w(void __iomem *base, unsigned int reg, u32 val)
 {
 	writel(val, base + reg);
@@ -291,6 +310,15 @@ static int vdec_mpeg4_alloc_bufs(struct vdec_mpeg4_inst *inst,
 {
 	unsigned int sram_sz, work2_sz, frm_sz;
 	int i, ret;
+
+	/*
+	 * A VOP whose VOL never arrived parses to nonsense, and allocating on
+	 * it oopses the DMA layer rather than failing the frame.
+	 */
+	if (!w || !h || w > MTK_VDEC_MAX_W || h > MTK_VDEC_MAX_H) {
+		mtk_vdec_err(inst->ctx, "MPEG-4 refusing %ux%u", w, h);
+		return -EINVAL;
+	}
 
 	vdec_mpeg4_free_bufs(inst);
 
@@ -923,6 +951,19 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	/* The last write of the VLD program is the decode trigger. */
 	mp4_write_vld_window(inst, bs);
 
+	/* XDPLUS-DEBUG: what moves in the block across the trigger. */
+	if (inst->frm_cnt < 2) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(mp4_snap_vld); i++)
+			inst->snap_vld[i] = readl(inst->reg_base.vld +
+						  mp4_snap_vld[i]);
+		for (i = 0; i < ARRAY_SIZE(mp4_snap_mc); i++)
+			inst->snap_mc[i] = readl(inst->reg_base.mc +
+						 mp4_snap_mc[i]);
+	}
+
+
 	if (mp4_dbg)
 		mp4_log_state(inst, "trigger");
 
@@ -947,6 +988,44 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	if (hdr->pic_type == MP4_PIC_P)
 		mp4_mc_sram_walk(inst);
+
+	/* XDPLUS-DEBUG: which registers moved across the decode. */
+	if (inst->frm_cnt < 2) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(mp4_snap_vld); i++) {
+			u32 v = readl(inst->reg_base.vld + mp4_snap_vld[i]);
+
+			if (v != inst->snap_vld[i])
+				pr_info("XDMP4 moved VLD+0x%03x 0x%08x -> 0x%08x\n",
+					mp4_snap_vld[i], inst->snap_vld[i], v);
+		}
+		for (i = 0; i < ARRAY_SIZE(mp4_snap_mc); i++) {
+			u32 m = readl(inst->reg_base.mc + mp4_snap_mc[i]);
+
+			if (m != inst->snap_mc[i])
+				pr_info("XDMP4 moved MC +0x%03x 0x%08x -> 0x%08x\n",
+					mp4_snap_mc[i], inst->snap_mc[i], m);
+		}
+	}
+
+	/* XDPLUS-DEBUG: did the block write anything, and where? */
+	if (inst->frm_cnt < 3) {
+		unsigned int i, j, n;
+		const u8 *p;
+
+		for (i = 0; i < MP4_MAX_FB; i++) {
+			p = inst->frm_buf[i].va;
+			for (j = 0, n = 0; p && j < inst->frm_buf[i].size; j++)
+				n += !!p[j];
+			pr_info("XDMP4 frm%u nonzero=%u/%zu\n", i, n,
+				inst->frm_buf[i].size);
+		}
+		p = fb->base_y.va;
+		for (j = 0, n = 0; p && j < 987008; j++)
+			n += !!p[j];
+		pr_info("XDMP4 out nonzero=%u\n", n);
+	}
 
 	mp4_break_hw(inst);
 	mp4_dbg = 0;
