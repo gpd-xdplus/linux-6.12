@@ -45,6 +45,7 @@
 #define HEVC_MISC_FUNC_CON		0x0cc
 #define HEVC_MISC_DCM_CON		0x0ec
 #define HEVC_MISC_SRST			0x0f4
+#define HEVC_MISC_IRQ_CFG		0x0a4
 #define HEVC_MISC_BREAK			0x100
 #define HEVC_MISC_BREAK_STAT		0x104
 #define HEVC_MISC_BREAK_DONE		0x00000011
@@ -709,6 +710,20 @@ static bool hevc_is_complete(struct vdec_hevc_inst *inst)
 
 	return (xy & 0xffff) >= inst->hdr.ctb_cols - 1 &&
 	       (xy >> 16) >= inst->hdr.ctb_rows - 1;
+}
+
+/* Poll the CTB counter until the picture is finished, or give up. */
+static bool hevc_wait_complete(struct vdec_hevc_inst *inst)
+{
+	unsigned int i;
+
+	for (i = 0; i < 200; i++) {
+		if (hevc_is_complete(inst))
+			return true;
+		udelay(500);
+	}
+
+	return false;
 }
 
 /*
@@ -1906,9 +1921,37 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	readl(hev + HEVC_HEV_BS_WIN);
 	hevc_w(hev, HEVC_HEV_START, 0x00000001);
 
-	if (mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
-					 WAIT_INTR_TIMEOUT_MS, 0))
-		mtk_vdec_err(inst->ctx, "HEVC decode timed out");
+	/* XDPLUS-DEBUG: where does the block stop, and does it ever say done? */
+	if (inst->frm_cnt < 3) {
+		unsigned int cg = 0, i;
+		u32 a4 = 0, xy = 0;
+
+		for (i = 0; i < 60; i++) {
+			a4 = readl(inst->reg_base.misc + HEVC_MISC_IRQ_CFG);
+			xy = readl(hev + HEVC_HEV_LCU_XY);
+			if (a4 & 0x10000)
+				break;
+			udelay(1000);
+		}
+		regmap_read(inst->ctx->dev->vdecsys_regmap, HEVC_SYS_CG, &cg);
+		mtk_v4l2_vdec_err(inst->ctx,
+				  "hevc hw frm=%u %ums a4=0x%08x lcu=0x%08x e0=0x%08x e4=0x%08x e8=0x%08x cg=0x%08x ctb=%ux%u",
+				  inst->frm_cnt, i, a4, xy,
+				  readl(hev + HEVC_HEV_ERR_MASK),
+				  readl(hev + HEVC_HEV_ERR_STAT0),
+				  readl(hev + HEVC_HEV_ERR_STAT1), cg,
+				  inst->hdr.ctb_cols, inst->hdr.ctb_rows);
+	}
+
+	/*
+	 * Completion is the last decoded CTB reaching the bottom-right one,
+	 * which is the vendor's own predicate. The shared interrupt never
+	 * arrives on this path: MISC+0xa4 bit 16, the H.264 done bit the
+	 * handler tests, is not the bit this block sets.
+	 */
+	if (!hevc_wait_complete(inst))
+		mtk_vdec_err(inst->ctx, "HEVC decode did not finish, lcu=0x%08x",
+			     readl(hev + HEVC_HEV_LCU_XY));
 
 	/* Post-decode, in the vendor's order. None of it may precede the wait. */
 	hevc_w(inst->reg_base.misc, HEVC_MISC_SPEC_CON, HEVC_PDN_SPEC_CON);
@@ -1916,8 +1959,9 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	mtk_vcodec_write_vdecsys(inst->ctx, HEVC_SYS_CG, HEVC_SYS_CG_POST);
 
 	err = hevc_err_msg(inst);
-	if (err || !hevc_is_complete(inst))
-		mtk_vdec_err(inst->ctx, "HEVC picture incomplete, err=0x%08x", err);
+	if (err && inst->frm_cnt < 3)
+		mtk_v4l2_vdec_err(inst->ctx, "HEVC err=0x%08x lcu=0x%08x",
+				  err, readl(hev + HEVC_HEV_LCU_XY));
 
 	readl(inst->reg_base.vld + HEVC_VLD_SLICE_CNT);
 
