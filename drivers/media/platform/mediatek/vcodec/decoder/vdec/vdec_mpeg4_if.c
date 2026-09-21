@@ -333,14 +333,6 @@ static int vdec_mpeg4_alloc_bufs(struct vdec_mpeg4_inst *inst,
 	work2_sz = inst->mb_cnt * 0x20;
 	frm_sz = inst->coded_w * inst->frm_h * 3 / 2;
 
-	/*
-	 * XDPLUS-DEBUG: the vendor's buffers all sat below 512 MB while the
-	 * IOMMU hands us addresses just under 4 GB. Force them low BEFORE the
-	 * allocations and see whether the block starts.
-	 */
-	dma_set_mask_and_coherent(&inst->ctx->dev->plat_dev->dev,
-				  DMA_BIT_MASK(28));
-
 	inst->dcac_buf.size = MP4_DCAC_BUF_SZ;
 	ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->dcac_buf);
 	if (ret)
@@ -791,6 +783,14 @@ static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
 	struct vdec_mpeg4_inst *inst;
 	int ret;
 
+	/*
+	 * XDPLUS-DEBUG: low addresses were suspected and are ruled out -- the
+	 * block refuses identically with every buffer under 256 MB. ⚠ This
+	 * mask is on the shared platform device, so it would constrain HEVC
+	 * too; it stays only while this path is under investigation.
+	 */
+	dma_set_mask_and_coherent(&ctx->dev->plat_dev->dev, DMA_BIT_MASK(28));
+
 	inst = kzalloc(sizeof(*inst), GFP_KERNEL);
 	if (!inst)
 		return -ENOMEM;
@@ -1021,6 +1021,12 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			pr_info("XDMP4 frm%u nonzero=%u/%zu\n", i, n,
 				inst->frm_buf[i].size);
 		}
+		/* The vendor's own progress probe: the macroblock the VLD reached. */
+		pr_info("XDMP4 mbxy VLDTOP+0x28=0x%08x +0x2c=0x%08x, want %ux%u\n",
+			readl(inst->reg_base.top + 0x28),
+			readl(inst->reg_base.top + 0x2c),
+			inst->mb_w - 1, inst->mb_h - 1);
+
 		p = fb->base_y.va;
 		for (j = 0, n = 0; p && j < 987008; j++)
 			n += !!p[j];
