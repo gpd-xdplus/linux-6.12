@@ -74,8 +74,29 @@
 #define HEVC_VLD_SLICE_CNT		0x120
 
 /* HEVCVLD, window 0x16028000 -- the one the devicetree never claimed. */
+/*
+ * HEVCVLD is also the bitstream reader the vendor parses slice headers with,
+ * and the offset IS the operation:
+ *
+ *   +0x00        peek the next 32 bits, MSB-aligned; consumes nothing
+ *   +(n << 2)    consume n bits, n = 1..31
+ *   +0x80        consume 32 bits
+ *   +0x98        consume one ue(v) and return its code number
+ *   +0x9c        consume one se(v) and return its value
+ *
+ * A fixed-width u(n) is therefore the peek shifted down by 32 - n followed by
+ * the consuming read, which is exactly what the vendor's own helper does.
+ */
 #define HEVC_HEV_BS_WIN			0x000
+#define HEVC_HEV_BS_SKIP32		0x080
+#define HEVC_HEV_BS_CNT			0x088
+#define HEVC_HEV_BS_CNT_RST		0x00000100
+#define HEVC_HEV_BS_UE			0x098
+#define HEVC_HEV_BS_SE			0x09c
 #define HEVC_HEV_BS_CTRL		0x084
+#define HEVC_HEV_BS_CTRL_SCAN		0x00000010
+#define HEVC_HEV_BS_BITPOS		0x00000700
+#define HEVC_HEV_PARSE_CON		0x0bc
 #define HEVC_HEV_START			0x090
 #define HEVC_HEV_SCAN			0x094
 #define HEVC_HEV_SCAN_BUSY		0x00000100
@@ -208,6 +229,92 @@ struct vdec_hevc_inst {
 static void hevc_w(void __iomem *base, unsigned int reg, u32 val)
 {
 	writel(val, base + reg);
+}
+
+/*
+ * The bitstream reader. These land ahead of the slice-header parser that will
+ * use them; the interface they wrap is settled from the vendor disassembly.
+ */
+static u32 __maybe_unused hevc_bs_peek(struct vdec_hevc_inst *inst)
+{
+	return readl(inst->reg_base.hev + HEVC_HEV_BS_WIN);
+}
+
+static void __maybe_unused hevc_bs_skip(struct vdec_hevc_inst *inst,
+					unsigned int n)
+{
+	void __iomem *hev = inst->reg_base.hev;
+	unsigned int i;
+
+	for (i = 0; i < n >> 5; i++)
+		readl(hev + HEVC_HEV_BS_SKIP32);
+
+	readl(hev + ((n & 0x1f) << 2));
+}
+
+/* u(n): the top n bits of the window, then consume them. */
+static u32 __maybe_unused hevc_bs_u(struct vdec_hevc_inst *inst, unsigned int n)
+{
+	u32 val = hevc_bs_peek(inst) >> (32 - n);
+
+	hevc_bs_skip(inst, n);
+
+	return val;
+}
+
+static bool __maybe_unused hevc_bs_flag(struct vdec_hevc_inst *inst)
+{
+	return hevc_bs_u(inst, 1);
+}
+
+static u32 __maybe_unused hevc_bs_ue(struct vdec_hevc_inst *inst)
+{
+	return readl(inst->reg_base.hev + HEVC_HEV_BS_UE);
+}
+
+static s32 __maybe_unused hevc_bs_se(struct vdec_hevc_inst *inst)
+{
+	return readl(inst->reg_base.hev + HEVC_HEV_BS_SE);
+}
+
+/* rbsp_trailing_bits: consume up to the next byte boundary. */
+static void __maybe_unused hevc_bs_byte_align(struct vdec_hevc_inst *inst)
+{
+	void __iomem *hev = inst->reg_base.hev;
+	u32 pos = (readl(hev + HEVC_HEV_BS_CTRL) & HEVC_HEV_BS_BITPOS) >> 8;
+
+	if (pos)
+		hevc_bs_skip(inst, 8 - pos);
+	else
+		readl(hev + 0x020);
+}
+
+static void __maybe_unused hevc_bs_reset_count(struct vdec_hevc_inst *inst)
+{
+	void __iomem *hev = inst->reg_base.hev;
+	u32 v = readl(hev + HEVC_HEV_BS_CNT);
+
+	hevc_w(hev, HEVC_HEV_BS_CNT, v | HEVC_HEV_BS_CNT_RST);
+	hevc_w(hev, HEVC_HEV_BS_CNT, v & ~HEVC_HEV_BS_CNT_RST);
+}
+
+/* Advance the reader to the next start code; the scan bit clears when done. */
+static bool __maybe_unused hevc_bs_next_start_code(struct vdec_hevc_inst *inst)
+{
+	void __iomem *hev = inst->reg_base.hev;
+	unsigned int i;
+
+	hevc_w(hev, HEVC_HEV_BS_CTRL,
+	       readl(hev + HEVC_HEV_BS_CTRL) | HEVC_HEV_BS_CTRL_SCAN);
+	hevc_w(hev, HEVC_HEV_SCAN, HEVC_HEV_SCAN_BUSY);
+
+	for (i = 0; i < 100000; i++) {
+		if (!(readl(hev + HEVC_HEV_SCAN) & HEVC_HEV_SCAN_BUSY))
+			return true;
+		cpu_relax();
+	}
+
+	return false;
 }
 
 /*
@@ -573,14 +680,11 @@ static int hevc_stage_bitstream(struct vdec_hevc_inst *inst,
 }
 
 /*
- * The one piece the captures do not supply. The vendor parses the slice header
- * through the hardware bit reader -- HEVCVLD+0x00/0x04 are a non-advancing
- * window, +0x80 advances by 32 bits, +0x98 and +0x34 return extracted fields
- * and +0xbc and +0x88 arm them -- and packs the result into the sps/pps/shdr
- * words this program writes. That interface is recorded but not decoded, and a
- * software HEVC header parser is the alternative. Until one of the two exists
- * this decoder programs nothing and says so, rather than presenting a frame it
- * never decoded.
+ * The one piece the captures do not supply. The reader above is the vendor's
+ * and is settled; what is missing is the walk over the parameter sets and the
+ * slice header that fills the packed words this program writes. Until that
+ * exists the decoder programs nothing and says so, rather than presenting a
+ * frame it never decoded.
  */
 static int hevc_parse_headers(struct vdec_hevc_inst *inst,
 			      struct mtk_vcodec_mem *bs)
