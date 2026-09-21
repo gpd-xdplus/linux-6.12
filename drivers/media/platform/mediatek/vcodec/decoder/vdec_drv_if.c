@@ -49,6 +49,11 @@ int vdec_if_init(struct mtk_vcodec_dec_ctx *ctx, unsigned int fourcc)
 		ctx->dec_if = &vdec_vp9_slice_lat_if;
 		ctx->hw_id = IS_VDEC_LAT_ARCH(hw_arch) ? MTK_VDEC_LAT0 : MTK_VDEC_CORE;
 		break;
+	case V4L2_PIX_FMT_MPEG4:
+	case V4L2_PIX_FMT_H263:
+		ctx->dec_if = &vdec_mpeg4_if;
+		ctx->hw_id = MTK_VDEC_CORE;
+		break;
 	case V4L2_PIX_FMT_HEVC_SLICE:
 		ctx->dec_if = &vdec_hevc_slice_multi_if;
 		ctx->hw_id = MTK_VDEC_LAT0;
