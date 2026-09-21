@@ -25,6 +25,8 @@
  */
 
 #include <linux/delay.h>
+#include <linux/dma-map-ops.h>
+#include <linux/iommu.h>
 #include <linux/regmap.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -110,6 +112,8 @@ struct vdec_mpeg4_inst {
 	struct vdec_mpeg4_hdr hdr;
 	bool h263;
 	bool bufs_valid;
+	/* The frame this decoder just finished, handed back on the next ask. */
+	struct vdec_fb *disp_fb;
 	unsigned int ref_slot;
 	unsigned int frm_cnt;
 	unsigned int mb_w;
@@ -192,6 +196,14 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 
 /* XDPLUS-DEBUG: log frame 0's whole write sequence for a diff against the trace. */
 static int mp4_dbg;
+
+/* XDPLUS-DEBUG: the syscon writes are invisible to the accessor log. */
+static void mp4_sys_w(struct vdec_mpeg4_inst *inst, unsigned int reg, u32 val)
+{
+	mtk_vcodec_write_vdecsys(inst->ctx, reg, val);
+	if (mp4_dbg)
+		pr_info("XDMP4 SYS +0x%05x 0x%08x\n", reg, val);
+}
 
 static void mp4_w(void __iomem *base, unsigned int reg, u32 val)
 {
@@ -297,6 +309,31 @@ static int vdec_mpeg4_alloc_bufs(struct vdec_mpeg4_inst *inst,
 		ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->frm_buf[i]);
 		if (ret)
 			goto err;
+	}
+
+	/* XDPLUS-DEBUG: where did the allocator put them, and through what. */
+	{
+		struct device *d = &inst->ctx->dev->plat_dev->dev;
+		int k;
+
+		mtk_v4l2_vdec_err(inst->ctx,
+				  "bufs: dma_mask=0x%llx iommu=%s coherent=%d",
+				  d->dma_mask ? *d->dma_mask : 0,
+				  iommu_get_domain_for_dev(d) ? "yes" : "no",
+				  dev_is_dma_coherent(d));
+		mtk_v4l2_vdec_err(inst->ctx, "  dcac dma=0x%llx sz=0x%zx",
+				  (u64)inst->dcac_buf.dma_addr,
+				  (size_t)inst->dcac_buf.size);
+		mtk_v4l2_vdec_err(inst->ctx, "  work dma=0x%llx sz=0x%zx",
+				  (u64)inst->work_buf.dma_addr,
+				  (size_t)inst->work_buf.size);
+		mtk_v4l2_vdec_err(inst->ctx, "  mv   dma=0x%llx sz=0x%zx",
+				  (u64)inst->mv_buf.dma_addr,
+				  (size_t)inst->mv_buf.size);
+		for (k = 0; k < MP4_MAX_FB; k++)
+			mtk_v4l2_vdec_err(inst->ctx, "  frm%d dma=0x%llx sz=0x%zx",
+					  k, (u64)inst->frm_buf[k].dma_addr,
+					  (size_t)inst->frm_buf[k].size);
 	}
 
 	inst->bufs_valid = true;
@@ -677,7 +714,7 @@ static void mp4_write_init_regs(struct vdec_mpeg4_inst *inst)
 	mp4_w(misc, MP4_MISC_SRST, 0x00000000);
 	mp4_w(misc, MP4_MISC_SYS_SEL, 0x00000001);
 	mp4_w(inst->reg_base.vld, MP4_VLD_SRST, 0x00000000);
-	mtk_vcodec_write_vdecsys(inst->ctx, MP4_SYS_CKEN, 0x00000001);
+	mp4_sys_w(inst, MP4_SYS_CKEN, 0x00000001);
 	mp4_w(misc, MP4_MISC_DCM_CON, 0x00000001);
 }
 
@@ -734,6 +771,12 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	*res_chg = false;
 	mp4_dbg = (inst->frm_cnt == 0);
+	if (mp4_dbg)
+		mtk_v4l2_vdec_err(inst->ctx,
+				  "bs dma=0x%llx sz=0x%zx  fb y=0x%llx c=0x%llx",
+				  (u64)bs->dma_addr, (size_t)bs->size,
+				  fb ? (u64)fb->base_y.dma_addr : 0,
+				  fb ? (u64)fb->base_c.dma_addr : 0);
 
 	/* bs NULL means flush; nothing is queued behind this decoder. */
 	if (!bs)
@@ -776,7 +819,7 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	mp4_w(inst->reg_base.misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
 	mp4_w(inst->reg_base.misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
 	mp4_w(inst->reg_base.misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
-	mtk_vcodec_write_vdecsys(inst->ctx, MP4_SYS_TRIGGER, 0x00000001);
+	mp4_sys_w(inst, MP4_SYS_TRIGGER, 0x00000001);
 
 	if (hdr->pic_type == MP4_PIC_P)
 		mp4_mc_sram_walk(inst);
@@ -815,6 +858,7 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 				     WAIT_INTR_TIMEOUT_MS, 0);
 
 	inst->frm_cnt++;
+	inst->disp_fb = fb;
 
 	return 0;
 }
@@ -825,6 +869,21 @@ static int vdec_mpeg4_get_param(void *h_vdec, enum vdec_get_param_type type,
 	struct vdec_mpeg4_inst *inst = h_vdec;
 
 	switch (type) {
+	/*
+	 * No VPU keeps the ring here, so the decoder hands back the frame it
+	 * just finished. A NULL with a zero return means "none ready"; an
+	 * error return stalls the queue instead.
+	 */
+	case GET_PARAM_DISP_FRAME_BUFFER:
+		*(struct vdec_fb **)out = inst->disp_fb;
+		inst->disp_fb = NULL;
+		break;
+
+	/* References live in this decoder's own buffers, never the client's. */
+	case GET_PARAM_FREE_FRAME_BUFFER:
+		*(struct vdec_fb **)out = NULL;
+		break;
+
 	case GET_PARAM_PIC_INFO:
 		*(struct vdec_pic_info *)out = inst->pic_info;
 		break;
