@@ -192,6 +192,8 @@ struct hevc_sps {
 	unsigned int height;
 	unsigned int bit_depth_luma_minus8;
 	unsigned int bit_depth_chroma_minus8;
+	unsigned int crop_w;
+	unsigned int crop_h;
 	unsigned int log2_max_poc_lsb;
 	unsigned int max_dec_pic_buffering;
 	unsigned int log2_min_cb;
@@ -766,8 +768,9 @@ static void vdec_hevc_plane_sizes(struct vdec_hevc_inst *inst,
 {
 	struct vdec_pic_info *pi = &inst->pic_info;
 
-	pi->pic_w = w;
-	pi->pic_h = h;
+	/* The picture presented is the conformance window, not the coded size. */
+	pi->pic_w = inst->sps.crop_w ? inst->sps.crop_w : w;
+	pi->pic_h = inst->sps.crop_h ? inst->sps.crop_h : h;
 	pi->buf_w = ALIGN(w, 64);
 	pi->buf_h = ALIGN(h, 64);
 	pi->cap_fourcc = V4L2_PIX_FMT_MM21;
@@ -1150,11 +1153,19 @@ static int hevc_parse_sps(struct vdec_hevc_inst *inst, const u8 *nal,
 		hevc_rbsp_bit(&r);
 	sps->width = hevc_rbsp_ue(&r);
 	sps->height = hevc_rbsp_ue(&r);
+	sps->crop_w = sps->width;
+	sps->crop_h = sps->height;
 	if (hevc_rbsp_bit(&r)) {		/* conformance_window_flag */
-		hevc_rbsp_ue(&r);
-		hevc_rbsp_ue(&r);
-		hevc_rbsp_ue(&r);
-		hevc_rbsp_ue(&r);
+		unsigned int l = hevc_rbsp_ue(&r), rt = hevc_rbsp_ue(&r);
+		unsigned int t = hevc_rbsp_ue(&r), b = hevc_rbsp_ue(&r);
+		/* Offsets are in chroma samples; 4:2:0 is the only format here. */
+		unsigned int sx = sps->chroma_format_idc == 3 ? 1 : 2;
+		unsigned int sy = sps->chroma_format_idc == 1 ? 2 : 1;
+
+		if ((l + rt) * sx < sps->width && (t + b) * sy < sps->height) {
+			sps->crop_w = sps->width - (l + rt) * sx;
+			sps->crop_h = sps->height - (t + b) * sy;
+		}
 	}
 	sps->bit_depth_luma_minus8 = hevc_rbsp_ue(&r);
 	sps->bit_depth_chroma_minus8 = hevc_rbsp_ue(&r);
@@ -2017,8 +2028,8 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	hdr->width = inst->sps.width;
 	hdr->height = inst->sps.height;
 
-	if (hdr->width != inst->pic_info.pic_w ||
-	    hdr->height != inst->pic_info.pic_h || !inst->bufs_valid) {
+	if (ALIGN(hdr->width, 64) != inst->pic_info.buf_w ||
+	    ALIGN(hdr->height, 64) != inst->pic_info.buf_h || !inst->bufs_valid) {
 		ret = vdec_hevc_alloc_bufs(inst, hdr->width, hdr->height);
 		if (ret)
 			return ret;
