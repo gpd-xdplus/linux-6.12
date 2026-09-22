@@ -743,6 +743,10 @@ static bool mp4_bitresume;
 module_param_named(mp4_bitresume, mp4_bitresume, bool, 0644);
 MODULE_PARM_DESC(mp4_bitresume, "resume the barrel shifter at the parser's bit position");
 
+static bool mp4_srst5;
+module_param_named(mp4_srst5, mp4_srst5, bool, 0644);
+MODULE_PARM_DESC(mp4_srst5, "hold the VLD reset for five writes, as VP9's reset does");
+
 static bool mp4_irqack;
 module_param_named(mp4_irqack, mp4_irqack, bool, 0644);
 MODULE_PARM_DESC(mp4_irqack, "acknowledge MISC+0x0a4 after the decode, as the vendor kernel does");
@@ -810,7 +814,7 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	u32 base = (u32)inst->bs_buf.dma_addr;
 	u32 len = bs->size;
 	unsigned int resume = 0;
-	unsigned int try;
+	unsigned int try, i;
 	u32 val;
 
 	/* Constant over every picture of the capture, I, P and B alike. */
@@ -892,7 +896,8 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 		mp4_w(inst, vld, 0x0b0, base);
 		mp4_w(inst, vld, 0x0b0, base);
 		mp4_w(inst, vld, 0x110, base + len + 0x240);
-		mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
+		for (i = 0; i < (mp4_srst5 ? 5 : 1); i++)
+			mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
 		mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
 		mp4_w(inst, vld, 0x0cc, 0x00000000);
 		mp4_w(inst, vld, 0x1d0, 0x00000100);
@@ -936,14 +941,26 @@ armed:
 	 * consumes n bits. That side effect is the whole point here. Read it
 	 * exactly this many times and never from a register dump.
 	 */
-	while (resume > 23) {
-		readl(vld + 0x60);
-		resume -= 24;
-	}
-	if (resume)
-		readl(vld + (resume << 2));
-	if (mp4_bitresume)
+	/*
+	 * Each consume waits for the bits processor at NOP and is preceded by
+	 * the vendor's non-destructive peek; an unguarded read hangs the SoC.
+	 */
+	while (resume) {
+		unsigned int n = min(resume, 24U);
+
+		if (!mp4_wait_bit0(vld, MP4_VLD_PROC_STAT, 200)) {
+			mtk_vdec_err(inst->ctx, "MPEG-4 resume: not at NOP, %u bits left proc=0x%08x",
+				     resume, readl(vld + MP4_VLD_PROC_STAT));
+			break;
+		}
 		readl(vld + 0x0f0);
+		readl(vld + (n << 2));
+		resume -= n;
+	}
+	if (mp4_bitresume)
+		pr_info("XDMP4 resumed to bit %u, rptr=0x%08x proc=0x%08x\n",
+			inst->hdr_bits, readl(vld + 0x0fc),
+			readl(vld + MP4_VLD_PROC_STAT));
 	vld_dump(vld, "MP4-shft");
 	mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
 	mp4_w(inst, vld, 0x1cc, 0x00000001);
