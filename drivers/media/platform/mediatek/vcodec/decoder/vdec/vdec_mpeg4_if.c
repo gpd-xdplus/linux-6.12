@@ -228,6 +228,7 @@ static u32 mp4_phys(struct vdec_mpeg4_inst *inst, void __iomem *base)
 	if (base == inst->reg_base.mc)   return 0x16022000;
 	if (base == inst->reg_base.av)   return 0x16024000;
 	if (base == inst->reg_base.pp)   return 0x16025000;
+	if (base == inst->reg_base.ad)   return 0x16023000;
 	return 0;
 }
 
