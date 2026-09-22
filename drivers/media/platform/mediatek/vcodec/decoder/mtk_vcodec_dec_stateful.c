@@ -537,6 +537,15 @@ static void vb2ops_vdec_stateful_buf_queue(struct vb2_buffer *vb)
 	}
 
 	ctx->last_decoded_picinfo = ctx->picinfo;
+
+	/*
+	 * The decoder picks the frame format, and the plane sizes below are
+	 * read off it, so the queue has to carry it before they are taken.
+	 */
+	if (ctx->picinfo.cap_fourcc &&
+	    ctx->picinfo.cap_fourcc != ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc)
+		mtk_vdec_update_fmt(ctx, ctx->picinfo.cap_fourcc);
+
 	dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
 	for (i = 0; i < dst_q_data->fmt->num_planes; i++) {
 		dst_q_data->sizeimage[i] = ctx->picinfo.fb_sz[i];
