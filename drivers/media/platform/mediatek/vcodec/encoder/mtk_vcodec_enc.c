@@ -304,7 +304,7 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 {
 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
 	int tmp_w, tmp_h;
-	unsigned int max_width, max_height;
+	unsigned int max_width, max_height, walign;
 
 	pix_fmt_mp->field = V4L2_FIELD_NONE;
 
@@ -324,15 +324,17 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 	 */
 	tmp_w = pix_fmt_mp->width;
 	tmp_h = pix_fmt_mp->height;
+	/* HEVC takes its source pitch in whole 32-pixel CTBs. */
+	walign = ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_HEVC ? 5 : 4;
 	v4l_bound_align_image(&pix_fmt_mp->width,
 			      MTK_VENC_MIN_W,
-			      max_width, 4,
+			      max_width, walign,
 			      &pix_fmt_mp->height,
 			      MTK_VENC_MIN_H,
 			      max_height, 5, 6);
 
-	if (pix_fmt_mp->width < tmp_w && (pix_fmt_mp->width + 16) <= max_width)
-		pix_fmt_mp->width += 16;
+	if (pix_fmt_mp->width < tmp_w && (pix_fmt_mp->width + (1 << walign)) <= max_width)
+		pix_fmt_mp->width += 1 << walign;
 	if (pix_fmt_mp->height < tmp_h && (pix_fmt_mp->height + 32) <= max_height)
 		pix_fmt_mp->height += 32;
 
@@ -427,6 +429,7 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 	param->bitrate = enc_params->bitrate;
 	param->hevc_qp = enc_params->hevc_qp;
 	param->hevc_level = mtk_venc_hevc_level(enc_params->hevc_level);
+	param->rc_frame = enc_params->rc_frame;
 
 	mtk_v4l2_venc_dbg(0, ctx,
 			  "fmt 0x%x, P/L %d/%d w/h %d/%d buf %d/%d fps/bps %d/%d gop %d i_per %d",
