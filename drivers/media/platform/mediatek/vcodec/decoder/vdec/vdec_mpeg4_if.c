@@ -132,6 +132,8 @@ struct vdec_mpeg4_inst {
 	u32 snap_mc[26];
 	unsigned int ref_slot;
 	unsigned int frm_cnt;
+	/* Bits the header parse consumed, counted from byte 0 of bs_buf. */
+	unsigned int hdr_bits;
 	unsigned int mb_w;
 	unsigned int mb_h;
 	unsigned int mb_cnt;
@@ -586,7 +588,9 @@ static int mp4_parse_header(struct vdec_mpeg4_inst *inst,
 	if (inst->h263) {
 		inst->hdr.time_delta = 0;
 		inst->hdr.time_delta_b = 0;
-		return mp4_parse_short_header(inst, &b);
+		ret = mp4_parse_short_header(inst, &b);
+		inst->hdr_bits = b.pos;
+		return ret;
 	}
 
 	for (i = 0; i + 3 < bs->size; i++) {
@@ -599,7 +603,9 @@ static int mp4_parse_header(struct vdec_mpeg4_inst *inst,
 			if (ret)
 				return ret;
 		} else if (p[i + 3] == 0xb6) {
-			return mp4_parse_vop(inst, &b);
+			ret = mp4_parse_vop(inst, &b);
+			inst->hdr_bits = b.pos;
+			return ret;
 		}
 	}
 
@@ -730,6 +736,14 @@ static bool mp4_skipfetch;
 module_param_named(mp4_skipfetch, mp4_skipfetch, bool, 0644);
 MODULE_PARM_DESC(mp4_skipfetch, "skip FETCH_INIT when the reader already reads ready");
 
+static bool mp4_bitresume;
+module_param_named(mp4_bitresume, mp4_bitresume, bool, 0644);
+MODULE_PARM_DESC(mp4_bitresume, "resume the barrel shifter at the parser's bit position");
+
+static bool mp4_irqack;
+module_param_named(mp4_irqack, mp4_irqack, bool, 0644);
+MODULE_PARM_DESC(mp4_irqack, "acknowledge MISC+0x0a4 after the decode, as the vendor kernel does");
+
 static bool mp4_vlddump;
 module_param_named(mp4_vlddump, mp4_vlddump, bool, 0644);
 MODULE_PARM_DESC(mp4_vlddump, "dump the shared VLD window either side of the fetch");
@@ -774,6 +788,7 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	dma_addr_t work = inst->work_buf.dma_addr;
 	u32 base = (u32)inst->bs_buf.dma_addr;
 	u32 len = bs->size;
+	unsigned int resume = 0;
 	u32 val;
 
 	/* Constant over every picture of the capture, I, P and B alike. */
@@ -820,6 +835,20 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	if (mp4_r(inst, vld, MP4_VLD_PROC_STAT) & 0x8000)
 		mp4_poll_bit0(inst, vld, MP4_VLD_PROC_STAT, 50000);
 
+	/*
+	 * The vendor parses the VOP header THROUGH this barrel shifter, so by
+	 * the time the core starts it sits on the first macroblock bit. Ours
+	 * parses in software, so the window has to be fast-forwarded by hand:
+	 * whole 64-byte units move the base, the remainder is drained below.
+	 */
+	if (mp4_bitresume) {
+		unsigned int units = inst->hdr_bits >> 9;
+
+		resume = inst->hdr_bits & 0x1ff;
+		base += units * 64;
+		len -= units * 64;
+	}
+
 	/* Barrel-shifter window, in both unit scales; +0x240 is the margin. */
 	mp4_w(inst, vld, 0x110, mp4_r(inst, vld, 0x110) | 1);
 	mp4_w(inst, vld, 0x0b4, base >> 6);
@@ -850,6 +879,19 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	}
 armed:
 	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_SHIFT);
+	/*
+	 * VLD+0x04..0x80 is the destructive GetBits port: a read at +4*n
+	 * consumes n bits. That side effect is the whole point here. Read it
+	 * exactly this many times and never from a register dump.
+	 */
+	while (resume > 23) {
+		readl(vld + 0x60);
+		resume -= 24;
+	}
+	if (resume)
+		readl(vld + (resume << 2));
+	if (mp4_bitresume)
+		readl(vld + 0x0f0);
 	vld_dump(vld, "MP4-shft");
 	mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
 	mp4_w(inst, vld, 0x1cc, 0x00000001);
@@ -1006,8 +1048,20 @@ static bool mp4_wait_done(struct vdec_mpeg4_inst *inst)
 
 	for (i = 0; i < 60; i++) {
 		if (readl(inst->reg_base.misc + MP4_MISC_IRQ_CFG) &
-		    MP4_MISC_IRQ_DONE)
+		    MP4_MISC_IRQ_DONE) {
+			/*
+			 * Nothing clears this latch otherwise, so the next
+			 * picture's wait returns on this one's result.
+			 */
+			if (mp4_irqack) {
+				void __iomem *m = inst->reg_base.misc;
+				u32 v = readl(m + MP4_MISC_IRQ_CFG);
+
+				writel(v | 0x11, m + MP4_MISC_IRQ_CFG);
+				writel((v | 0x11) & ~0x10U, m + MP4_MISC_IRQ_CFG);
+			}
 			return true;
+		}
 		udelay(1000);
 	}
 
