@@ -88,6 +88,7 @@ struct vdec_mpeg4_hw_reg_base {
 	void __iomem *mc;	/* picture info, motion compensation */
 	void __iomem *av;	/* MV window */
 	void __iomem *pp;	/* post-processing */
+	void __iomem *ad;	/* AVCVLD: the barrel shifter's own gate */
 };
 
 /*
@@ -199,6 +200,7 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	inst->reg_base.mc = mtk_vcodec_get_reg_addr(reg_base, VDEC_CM);
 	inst->reg_base.av = mtk_vcodec_get_reg_addr(reg_base, VDEC_AV);
 	inst->reg_base.pp = mtk_vcodec_get_reg_addr(reg_base, VDEC_PP);
+	inst->reg_base.ad = mtk_vcodec_get_reg_addr(reg_base, VDEC_AD);
 	/* XDPLUS-DEBUG: names for the pointers the write trace prints. */
 	pr_info("XDMP4 BASE MISC=%px VLD=%px VLDTOP=%px MC=%px MV=%px PP=%px\n",
 		inst->reg_base.misc, inst->reg_base.vld, inst->reg_base.top,
@@ -700,7 +702,34 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, mc, 0x264, inst->mb_h - 1);
 }
 
-static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
+/*
+ * The bitstream fetch, modelled on H264_HAL_InitH264BarrelShifter: this VLD
+ * window is shared, and VDEC_INI_FETCH_RDY is the only readable gate on it.
+ */
+#define MP4_VLD_FETCH		0x08c
+#define MP4_VLD_FETCH_INIT	0x00100000
+#define MP4_VLD_FETCH_SHIFT	0x00800000
+#define MP4_VLD_FETCH_STAT	0x0e8
+#define MP4_VLD_PROC_STAT	0x0f4
+#define MP4_VLD_BS_CON		0x0ec
+#define MP4_VLD_BS_CON_VAL	0x10000000
+#define MP4_AD_BS_GATE		0x28c
+
+static bool mp4_poll_bit0(struct vdec_mpeg4_inst *inst, void __iomem *base,
+			  unsigned int reg, unsigned int limit)
+{
+	unsigned int i;
+
+	for (i = 0; i < limit; i++) {
+		if (mp4_r(inst, base, reg) & 1)
+			return true;
+		cpu_relax();
+	}
+
+	return false;
+}
+
+static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 				 struct mtk_vcodec_mem *bs)
 {
 	struct vdec_mpeg4_hdr *hdr = &inst->hdr;
@@ -743,17 +772,42 @@ static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x2e8, 0x00000000);
 	mp4_w(inst, vld, 0x1d0, 0x00000100);
 
+	/* The bitstream controller is configured before the window moves. */
+	mp4_w(inst, vld, MP4_VLD_BS_CON, MP4_VLD_BS_CON_VAL);
+
+	/*
+	 * A fetch still in flight from the last picture has to drain before the
+	 * window moves; bit 15 of PROC_STAT says one is.
+	 */
+	if (mp4_r(inst, vld, MP4_VLD_PROC_STAT) & 0x8000)
+		mp4_poll_bit0(inst, vld, MP4_VLD_PROC_STAT, 50000);
+
 	/* Barrel-shifter window, in both unit scales; +0x240 is the margin. */
+	mp4_w(inst, vld, 0x110, mp4_r(inst, vld, 0x110) | 1);
 	mp4_w(inst, vld, 0x0b4, base >> 6);
 	mp4_w(inst, vld, 0x0b8, ((base + len) >> 6) + 9);
+	/* Written twice, as the vendor's own barrel-shifter init does. */
+	mp4_w(inst, vld, 0x0b0, base);
 	mp4_w(inst, vld, 0x0b0, base);
 	mp4_w(inst, vld, 0x110, base + len + 0x240);
 
+	mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000001);
 	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
 	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
+	mp4_w(inst, vld, 0x0cc, 0x00000000);
 	mp4_w(inst, vld, 0x1d0, 0x00000100);
-	mp4_w(inst, vld, 0x08c, 0x00100000);
-	mp4_w(inst, vld, 0x08c, 0x00800000);
+	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_INIT);
+	/*
+	 * Nothing may read the barrel shifter until the fetch lands: an early
+	 * read never returns and the watchdog then resets the SoC.
+	 */
+	if (!mp4_poll_bit0(inst, vld, MP4_VLD_FETCH_STAT, 0x1000)) {
+		mtk_vdec_err(inst->ctx, "MPEG-4 VDEC_INI_FETCH_RDY never set");
+		mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
+		return -EIO;
+	}
+	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_SHIFT);
+	mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
 	mp4_w(inst, vld, 0x1cc, 0x00000001);
 	mp4_w(inst, vld, 0x1cc, 0x00000000);
 	mp4_w(inst, vld, 0x1d0, 0x00000001);
@@ -782,6 +836,8 @@ static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 
 	mp4_w(inst, vld, 0x1e4, 0x00000001);
 	mp4_w(inst, vld, 0x1e4, 0x00000000);
+
+	return 0;
 }
 
 /* set_hw_init_reg. Re-emitted every frame; it is not a session-init burst. */
@@ -990,7 +1046,9 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	mp4_write_mc_window(inst, fb);
 
 	/* The last write of the VLD program is the decode trigger. */
-	mp4_write_vld_window(inst, bs);
+	ret = mp4_write_vld_window(inst, bs);
+	if (ret)
+		return ret;
 
 	/* XDPLUS-DEBUG: what moves in the block across the trigger. */
 	if (inst->frm_cnt < 2) {
