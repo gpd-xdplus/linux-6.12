@@ -723,7 +723,8 @@ static void hevc_set_pic_info_reg(struct vdec_hevc_inst *inst,
 	hevc_w(mc, HEVC_MC_OUT_STRIDE, ALIGN(hdr->width, ctb) >> 4);
 	hevc_w(mc, HEVC_MC_FMT, 0x00000003);
 	hevc_w(mc, HEVC_MC_OUT_CON, 0x00000001);
-	hevc_w(mc, HEVC_MC_OUT_W, stride - 1);
+	/* Whole CTBs, not the 64-aligned pitch: they differ at an odd count of 32-pixel CTBs. */
+	hevc_w(mc, HEVC_MC_OUT_W, (ALIGN(hdr->width, ctb) >> 4) - 1);
 	hevc_w(mc, HEVC_MC_OUT_H, (ALIGN(hdr->height, ctb) >> 4) - 1);
 }
 
