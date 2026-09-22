@@ -771,7 +771,8 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x308, inst->mb_cnt << 16);
 	mp4_w(inst, vld, 0x30c, inst->mb_cnt | (inst->mb_cnt << 16));
 	mp4_w(inst, vld, 0x2e8, 0x00000000);
-	mp4_w(inst, vld, 0x1d0, 0x00000100);
+	/* eBufInit sets this bit for codec 2 without clearing the rest. */
+	mp4_rmw(inst, vld, 0x1d0, 0x00000100, 0xffffffff);
 
 	/* The bitstream controller is configured before the window moves. */
 	mp4_w(inst, vld, MP4_VLD_BS_CON, MP4_VLD_BS_CON_VAL);
