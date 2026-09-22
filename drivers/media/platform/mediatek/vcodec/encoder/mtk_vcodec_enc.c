@@ -440,6 +440,30 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 			  param->gop_size, param->intra_period);
 }
 
+/* The source pitch depends on the codec: redo the raw format when it changes. */
+static void mtk_venc_update_src_fmt(struct mtk_vcodec_enc_ctx *ctx)
+{
+	struct mtk_q_data *src = &ctx->q_data[MTK_Q_DATA_SRC];
+	struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
+	struct vb2_queue *vq = v4l2_m2m_get_vq(ctx->m2m_ctx, f.type);
+	int i;
+
+	if (!vq || vb2_is_busy(vq))
+		return;
+	f.fmt.pix_mp.pixelformat = src->fmt->fourcc;
+	f.fmt.pix_mp.width = src->visible_width;
+	f.fmt.pix_mp.height = src->visible_height;
+	vidioc_try_fmt_out(ctx, &f, src->fmt);
+	src->coded_width = f.fmt.pix_mp.width;
+	src->coded_height = f.fmt.pix_mp.height;
+	src->visible_width = min(src->visible_width, src->coded_width);
+	src->visible_height = min(src->visible_height, src->coded_height);
+	for (i = 0; i < f.fmt.pix_mp.num_planes; i++) {
+		src->bytesperline[i] = f.fmt.pix_mp.plane_fmt[i].bytesperline;
+		src->sizeimage[i] = f.fmt.pix_mp.plane_fmt[i].sizeimage;
+	}
+}
+
 static int vidioc_venc_s_fmt_cap(struct file *file, void *priv,
 			     struct v4l2_format *f)
 {
@@ -469,6 +493,7 @@ static int vidioc_venc_s_fmt_cap(struct file *file, void *priv,
 
 	q_data->fmt = fmt;
 	vidioc_try_fmt_cap(f);
+	mtk_venc_update_src_fmt(ctx);
 
 	q_data->coded_width = f->fmt.pix_mp.width;
 	q_data->coded_height = f->fmt.pix_mp.height;
