@@ -721,6 +721,9 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 #define MP4_VLD_BS_CON		0x0ec
 #define MP4_VLD_BS_CON_VAL	0x10000000
 #define MP4_AD_BS_GATE		0x28c
+/* The vendor's own re-arm count for this engine, and a time-bounded wait. */
+#define MP4_FETCH_TRIES		5
+#define MP4_FETCH_WAIT_US	1000
 
 /*
  * XDPLUS-DEBUG: the whole VLD window either side of the fetch, for comparing
@@ -765,6 +768,24 @@ static void vld_dump(void __iomem *vld, const char *tag)
 	}
 }
 
+/*
+ * Quiet and bounded in microseconds. The logging accessor would put one line
+ * in the kernel log per poll, which floods the ring and hides the result.
+ */
+static bool mp4_wait_bit0(void __iomem *base, unsigned int reg,
+			  unsigned int usec)
+{
+	unsigned int i;
+
+	for (i = 0; i < usec; i++) {
+		if (readl(base + reg) & 1)
+			return true;
+		udelay(1);
+	}
+
+	return false;
+}
+
 static bool mp4_poll_bit0(struct vdec_mpeg4_inst *inst, void __iomem *base,
 			  unsigned int reg, unsigned int limit)
 {
@@ -789,6 +810,7 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	u32 base = (u32)inst->bs_buf.dma_addr;
 	u32 len = bs->size;
 	unsigned int resume = 0;
+	unsigned int try;
 	u32 val;
 
 	/* Constant over every picture of the capture, I, P and B alike. */
@@ -853,32 +875,62 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x110, mp4_r(inst, vld, 0x110) | 1);
 	mp4_w(inst, vld, 0x0b4, base >> 6);
 	mp4_w(inst, vld, 0x0b8, ((base + len) >> 6) + 9);
-	/* Written twice, as the vendor's own barrel-shifter init does. */
-	mp4_w(inst, vld, 0x0b0, base);
-	mp4_w(inst, vld, 0x0b0, base);
-	mp4_w(inst, vld, 0x110, base + len + 0x240);
 
 	mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000001);
-	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
-	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
-	mp4_w(inst, vld, 0x0cc, 0x00000000);
-	mp4_w(inst, vld, 0x1d0, 0x00000100);
-	vld_dump(vld, "MP4-pre ");
+
 	if (mp4_skipfetch && (mp4_r(inst, vld, MP4_VLD_FETCH_STAT) & 1))
 		goto armed;
-	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_INIT);
-	vld_dump(vld, "MP4-post");
+
 	/*
-	 * Nothing may read the barrel shifter until the fetch lands: an early
-	 * read never returns and the watchdog then resets the SoC.
+	 * The vendor re-arms this engine up to five times before abandoning
+	 * the picture, and its success test is both halves: the fetch ready
+	 * bit and the bits processor back at NOP. Only the window base, the
+	 * reset and the fetch are retried; the 64-byte-unit pair is not.
 	 */
-	if (!mp4_poll_bit0(inst, vld, MP4_VLD_FETCH_STAT, 0x1000)) {
-		mtk_vdec_err(inst->ctx, "MPEG-4 VDEC_INI_FETCH_RDY never set");
+	for (try = 0; try < MP4_FETCH_TRIES; try++) {
+		/* Written twice, as the vendor's own barrel-shifter init does. */
+		mp4_w(inst, vld, 0x0b0, base);
+		mp4_w(inst, vld, 0x0b0, base);
+		mp4_w(inst, vld, 0x110, base + len + 0x240);
+		mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
+		mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
+		mp4_w(inst, vld, 0x0cc, 0x00000000);
+		mp4_w(inst, vld, 0x1d0, 0x00000100);
+		vld_dump(vld, "MP4-pre ");
+		mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_INIT);
+		vld_dump(vld, "MP4-post");
+
+		/*
+		 * Bounded in time, not in iterations: this runs up to five
+		 * times a picture, and a spin measured in iterations outlasts
+		 * the hardware watchdog over a clip.
+		 */
+		/*
+		 * The fetch ready bit is the vendor's success test and the
+		 * only one that holds here. The bits processor is reported
+		 * beside it but not waited on: issuing the shift inside this
+		 * loop to chase NOP de-arms the engine again.
+		 */
+		if (mp4_wait_bit0(vld, MP4_VLD_FETCH_STAT, MP4_FETCH_WAIT_US))
+			break;
+	}
+
+	if (try == MP4_FETCH_TRIES) {
+		mtk_vdec_err(inst->ctx,
+			     "MPEG-4 fetch never completed: stat=0x%08x proc=0x%08x",
+			     readl(vld + MP4_VLD_FETCH_STAT),
+			     readl(vld + MP4_VLD_PROC_STAT));
 		mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
 		return -EIO;
 	}
 armed:
+	pr_info("XDMP4 fetch armed after %u attempt(s), stat=0x%08x proc=0x%08x\n",
+		try + 1, readl(vld + MP4_VLD_FETCH_STAT),
+		readl(vld + MP4_VLD_PROC_STAT));
 	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_SHIFT);
+	pr_info("XDMP4 after shift, stat=0x%08x proc=0x%08x\n",
+		readl(vld + MP4_VLD_FETCH_STAT),
+		readl(vld + MP4_VLD_PROC_STAT));
 	/*
 	 * VLD+0x04..0x80 is the destructive GetBits port: a read at +4*n
 	 * consumes n bits. That side effect is the whole point here. Read it
