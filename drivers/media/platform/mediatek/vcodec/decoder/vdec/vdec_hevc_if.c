@@ -531,6 +531,10 @@ static void hevc_reset_hw(struct vdec_hevc_inst *inst)
  * unit scales: the 64-byte form and the byte form, which the traces show are
  * always the same address.
  */
+static bool hevc_diag;
+module_param_named(hevc_diag, hevc_diag, bool, 0644);
+MODULE_PARM_DESC(hevc_diag, "log HEVC per-picture DPB and reference state");
+
 static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 {
 	void __iomem *vld = inst->reg_base.vld;
@@ -551,8 +555,19 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000000);
 	hevc_w(vld, HEVC_VLD_FETCH, HEVC_VLD_FETCH_INIT);
 
+	if (hevc_diag)
+		pr_info("XDHEVCBS pre  stat=0x%08x proc=0x%08x con=0x%08x\n",
+			readl(vld + HEVC_VLD_FETCH_STAT),
+			readl(vld + HEVC_VLD_PROC_STAT),
+			readl(vld + HEVC_VLD_BS_CON));
+
 	if (!hevc_poll_bit0(vld, HEVC_VLD_FETCH_STAT, 50000))
 		mtk_vdec_err(inst->ctx, "HEVC INI_FETCH timeout");
+
+	if (hevc_diag)
+		pr_info("XDHEVCBS post stat=0x%08x base=0x%08x end=0x%08x\n",
+			readl(vld + HEVC_VLD_FETCH_STAT), base + consumed,
+			end & ~0x3fU);
 
 	hevc_w(vld, HEVC_VLD_FETCH, HEVC_VLD_FETCH_SHIFT);
 
@@ -788,10 +803,6 @@ static void vdec_hevc_plane_sizes(struct vdec_hevc_inst *inst,
  * The per-slot colocated motion-vector buffer, at the vendor's size and
  * alignment. One per DPB slot, allocated once the geometry is known.
  */
-static bool hevc_diag;
-module_param_named(hevc_diag, hevc_diag, bool, 0644);
-MODULE_PARM_DESC(hevc_diag, "log HEVC per-picture DPB and reference state");
-
 static int vdec_hevc_alloc_bufs(struct vdec_hevc_inst *inst,
 				unsigned int w, unsigned int h)
 {
