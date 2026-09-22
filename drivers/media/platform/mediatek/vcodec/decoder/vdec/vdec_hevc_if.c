@@ -788,6 +788,10 @@ static void vdec_hevc_plane_sizes(struct vdec_hevc_inst *inst,
  * The per-slot colocated motion-vector buffer, at the vendor's size and
  * alignment. One per DPB slot, allocated once the geometry is known.
  */
+static bool hevc_diag;
+module_param_named(hevc_diag, hevc_diag, bool, 0644);
+MODULE_PARM_DESC(hevc_diag, "log HEVC per-picture DPB and reference state");
+
 static int vdec_hevc_alloc_bufs(struct vdec_hevc_inst *inst,
 				unsigned int w, unsigned int h)
 {
@@ -2108,6 +2112,21 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	inst->dpb[inst->cur_slot].poc = inst->poc;
 	inst->dpb[inst->cur_slot].used = true;
 	hevc_dpb_prune(inst);
+
+	if (hevc_diag) {
+		char r[96];
+		int k, o = 0;
+
+		for (k = 0; k < 4 && k < (int)inst->hdr.num_refs; k++)
+			o += scnprintf(r + o, sizeof(r) - o, " %u/p%d",
+				       inst->hdr.ref_idx0[k],
+				       (int)inst->hdr.ref_poc0[k]);
+		pr_info("XDHEVC d%u nal%u poc%d slot%u tmvp%u cidx%u nref%u ld%u l0:%s\n",
+			inst->frm_cnt, inst->slice.nal_type, inst->poc,
+			inst->cur_slot, inst->slice.temporal_mvp,
+			inst->slice.collocated_ref_idx, inst->hdr.num_refs,
+			inst->hdr.low_delay, o ? r : " -");
+	}
 
 	hevc_set_ref_pic_list_reg(inst);
 	hevc_set_pic_info_reg(inst, fb);
