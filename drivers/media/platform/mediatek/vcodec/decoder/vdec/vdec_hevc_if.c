@@ -166,6 +166,8 @@
 #define HEVC_REF_CNT			16
 #define HEVC_DPB_CNT			17
 #define HEVC_BS_MIN_SIZE		(1024 * 1024)
+/* Microseconds to let the bits processor return to NOP before the reader. */
+#define HEVC_BS_IDLE_US			200
 #define HEVC_BS_SLACK			0x200
 
 #define HEVC_SLICE_B			0
@@ -383,6 +385,8 @@ struct vdec_hevc_inst {
 	bool bufs_valid;
 	unsigned int cur_slot;
 	unsigned int frm_cnt;
+	unsigned int bs_idle_waits;
+	unsigned int bs_idle_timeouts;
 };
 
 static void hevc_w(void __iomem *base, unsigned int reg, u32 val)
@@ -511,7 +515,8 @@ static void hevc_reset_hw(struct vdec_hevc_inst *inst)
 
 	/* if (VDEC_PROCESS_FLAG) wait (VDEC_BITS_PROC_NOP) -- the vendor's own note. */
 	if (stat & 0x100)
-		hevc_poll_bit0(vld, HEVC_VLD_PROC_STAT, 50000);
+		if (!hevc_poll_bit0(vld, HEVC_VLD_PROC_STAT, 50000))
+		mtk_vdec_err(inst->ctx, "HEVC bits processor busy before the window moved");
 
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000101);
 	hevc_w(misc, HEVC_MISC_SRST, 0x00000000);
@@ -558,6 +563,7 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 {
 	void __iomem *vld = inst->reg_base.vld;
 	void __iomem *hev = inst->reg_base.hev;
+	unsigned int i;
 	u32 base = (u32)inst->bs_buf.dma_addr;
 	u32 end = base + inst->bs_buf.size;
 
@@ -593,6 +599,26 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 			end & ~0x3fU);
 
 	hevc_w(vld, HEVC_VLD_FETCH, HEVC_VLD_FETCH_SHIFT);
+
+	/*
+	 * The reader may not be touched until the bits processor is back at
+	 * NOP. Reading it while the fetch is still landing returns bits that
+	 * are not the slice header, and the picture is dropped on a parse
+	 * error -- which costs every later picture that referenced it.
+	 *
+	 * The bound is in microseconds, not iterations: this runs twice per
+	 * picture, so a spin long enough to matter would outlast the hardware
+	 * watchdog over a whole clip.
+	 */
+	for (i = 0; i < HEVC_BS_IDLE_US; i++) {
+		if (readl(vld + HEVC_VLD_PROC_STAT) & 1)
+			break;
+		udelay(1);
+	}
+	if (i)
+		inst->bs_idle_waits++;
+	if (i == HEVC_BS_IDLE_US)
+		inst->bs_idle_timeouts++;
 
 	/*
 	 * The fetch lands on the 16-byte block containing the start address,
@@ -797,8 +823,9 @@ static bool hevc_wait_complete(struct vdec_hevc_inst *inst)
 	}
 
 	if (hevc_diag)
-		pr_info("XDHEVC d%u ctb_polls=%u settle=%u\n",
-			inst->frm_cnt, i, settle);
+		pr_info("XDHEVC d%u ctb_polls=%u settle=%u bsw=%u bst=%u\n",
+			inst->frm_cnt, i, settle, inst->bs_idle_waits,
+			inst->bs_idle_timeouts);
 
 	return true;
 }
