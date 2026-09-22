@@ -18,9 +18,11 @@
  * - The break at MISC+0x100 is a break, not a start, and the vendor issues it
  *   only when the block is still marked active.
  *
- * Output is a plain two-plane 4:2:0 surface: align(w,64) * align(h,64) luma
- * followed by half that of chroma. The compressed mode exists in the hardware
- * but the vendor never turned it on for HEVC.
+ * Output is two-plane 4:2:0 in 16x32 blocks over align(w,64) * align(h,64).
+ * By default it is the compressed (UFO) form, the MT21C the H.264 firmware
+ * writes and the MDP converts: each plane's data is followed by its table of
+ * per-block lengths. The vendor built this path but never enabled it for
+ * HEVC; hevc_ufo=0 gives the plain MM21 layout instead.
  */
 
 #include <linux/delay.h>
@@ -60,6 +62,9 @@
 #define HEVC_PDN_SPEC_CON		0x000000ff
 #define HEVC_PDN_FUNC_CON		0x77e30182
 #define HEVC_PDN_IRQ_CON		0xfffffa60
+/* The same branch with UFO on: its units are no longer powered down. */
+#define HEVC_PDN_FUNC_CON_UFO		0x35e30182
+#define HEVC_PDN_IRQ_CON_UFO		0xfffffa20
 
 #define HEVC_VLD_BS_BASE		0x0b0
 #define HEVC_VLD_BS_BASE64		0x0b4
@@ -143,6 +148,11 @@
 #define HEVC_MC_C_OFFSET		0x934
 #define HEVC_MC_STRIDE			0x980
 #define HEVC_MC_UFO_CON			0xa60
+#define HEVC_MC_UFO_Y_TAB		0xae8
+#define HEVC_MC_UFO_C_TAB		0xaec
+#define HEVC_MC_UFO_Y_OFF		0xce4
+#define HEVC_MC_UFO_C_OFF		0xce8
+#define HEVC_MC_UFO_ON			0x00000011
 #define HEVC_MC_PIC_CON			0xaf8
 #define HEVC_MC_REF_EN			0xb5c
 
@@ -156,6 +166,7 @@
 
 #define HEVC_PP_REF_CON			0x040
 #define HEVC_PP_PIC_CON			0x630
+#define HEVC_PP_UFO_EN			0xc8c
 
 /* Session constants the vendor writes verbatim on every frame. */
 #define HEVC_VLD_BS_CON_VAL		0x10000000
@@ -393,6 +404,10 @@ struct vdec_hevc_inst {
 	struct mtk_vcodec_mem bs_buf;
 	struct mtk_vcodec_mem mv_buf[HEVC_DPB_CNT];
 	bool bufs_valid;
+	/* Latched with the geometry, so a stream never changes layout midway. */
+	bool ufo;
+	u32 ufo_y_len;
+	u32 ufo_c_len;
 	unsigned int cur_slot;
 	unsigned int frm_cnt;
 	unsigned int bs_idle_waits;
@@ -532,8 +547,10 @@ static void hevc_reset_hw(struct vdec_hevc_inst *inst)
 	hevc_w(misc, HEVC_MISC_SRST, 0x00000000);
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000101);
 	hevc_w(misc, HEVC_MISC_SPEC_CON, HEVC_PDN_SPEC_CON);
-	hevc_w(misc, HEVC_MISC_FUNC_CON, HEVC_PDN_FUNC_CON);
-	hevc_w(misc, HEVC_MISC_IRQ_CON, HEVC_PDN_IRQ_CON);
+	hevc_w(misc, HEVC_MISC_FUNC_CON,
+	       inst->ufo ? HEVC_PDN_FUNC_CON_UFO : HEVC_PDN_FUNC_CON);
+	hevc_w(misc, HEVC_MISC_IRQ_CON,
+	       inst->ufo ? HEVC_PDN_IRQ_CON_UFO : HEVC_PDN_IRQ_CON);
 	hevc_w(misc, HEVC_MISC_SYS_SEL, HEVC_PDN_SYS_SEL);
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000000);
 	mtk_vcodec_write_vdecsys(inst->ctx, HEVC_SYS_SRST, 0x00000001);
@@ -653,7 +670,18 @@ static void hevc_set_ref_pic_list_reg(struct vdec_hevc_inst *inst)
 	struct vdec_hevc_fb *ec = &inst->dpb[hdr->ec_ref_idx];
 	unsigned int i;
 
-	hevc_w(mc, HEVC_MC_UFO_CON, 0x00000000);
+	if (inst->ufo) {
+		struct vdec_hevc_fb *cur = &inst->dpb[inst->cur_slot];
+
+		/* The offsets locate every reference's tables, not just this one's. */
+		hevc_w(mc, HEVC_MC_UFO_Y_TAB, (u32)cur->y + inst->ufo_y_len);
+		hevc_w(mc, HEVC_MC_UFO_C_TAB,
+		       (u32)cur->y + cur->c_offset + inst->ufo_c_len);
+		hevc_w(mc, HEVC_MC_UFO_Y_OFF, inst->ufo_y_len);
+		hevc_w(mc, HEVC_MC_UFO_C_OFF, inst->ufo_c_len);
+		hevc_w(inst->reg_base.pp, HEVC_PP_UFO_EN, 0x00000001);
+	}
+	hevc_w(mc, HEVC_MC_UFO_CON, inst->ufo ? HEVC_MC_UFO_ON : 0x00000000);
 
 	/* Error-concealment reference: one slot, written into every slot's first word. */
 	hevc_w(mc, HEVC_MC_REF1_Y, (u32)ec->y);
@@ -864,6 +892,10 @@ static void hevc_break_hw(struct vdec_hevc_inst *inst)
 	mtk_vdec_err(inst->ctx, "HEVC HW break did not complete");
 }
 
+static bool hevc_ufo = true;
+module_param_named(hevc_ufo, hevc_ufo, bool, 0644);
+MODULE_PARM_DESC(hevc_ufo, "HEVC decode writes compressed MT21C (1) or plain MM21 (0)");
+
 static void vdec_hevc_plane_sizes(struct vdec_hevc_inst *inst,
 				  unsigned int w, unsigned int h)
 {
@@ -874,13 +906,27 @@ static void vdec_hevc_plane_sizes(struct vdec_hevc_inst *inst,
 	pi->pic_h = inst->sps.crop_h ? inst->sps.crop_h : h;
 	pi->buf_w = ALIGN(w, 64);
 	pi->buf_h = ALIGN(h, 64);
-	pi->cap_fourcc = V4L2_PIX_FMT_MM21;
+	inst->ufo = hevc_ufo;
+
+	if (inst->ufo) {
+		u32 y = pi->buf_w * pi->buf_h, ytab, ctab;
+
+		/* H265_AllocateFBuf's table sizes, split per plane as MT21C is. */
+		ytab = (((y + 0xff) >> 8) + 0xbf) & ~0x3fU;
+		ctab = (((ytab >> 1) | 0xf) + 0x80) & ~0x1fU;
+		inst->ufo_y_len = y;
+		inst->ufo_c_len = y / 2;
+		pi->cap_fourcc = V4L2_PIX_FMT_MT21C;
+		pi->fb_sz[0] = y + ytab;
+		pi->fb_sz[1] = y / 2 + ctab;
+		return;
+	}
 
 	/*
-	 * Plain two-plane 4:2:0, the compressed mode is never enabled here.
-	 * Each plane carries one spare block row: the MDP fetches past the
-	 * last block it needs, and an exactly sized plane faults the M4U.
+	 * Plain MM21. Each plane carries one spare block row: a consumer that
+	 * fetches past the last block faults the M4U on an exact-size plane.
 	 */
+	pi->cap_fourcc = V4L2_PIX_FMT_MM21;
 	pi->fb_sz[0] = pi->buf_w * (pi->buf_h + 32);
 	pi->fb_sz[1] = pi->buf_w * (pi->buf_h / 2 + 32);
 }
@@ -2308,7 +2354,8 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	/* Post-decode, in the vendor's order. None of it may precede the wait. */
 	hevc_w(inst->reg_base.misc, HEVC_MISC_SPEC_CON, HEVC_PDN_SPEC_CON);
-	hevc_w(inst->reg_base.misc, HEVC_MISC_FUNC_CON, HEVC_PDN_FUNC_CON);
+	hevc_w(inst->reg_base.misc, HEVC_MISC_FUNC_CON,
+	       inst->ufo ? HEVC_PDN_FUNC_CON_UFO : HEVC_PDN_FUNC_CON);
 	mtk_vcodec_write_vdecsys(inst->ctx, HEVC_SYS_CG, HEVC_SYS_CG_POST);
 
 	err = hevc_err_msg(inst);
