@@ -1509,8 +1509,17 @@ static void hevc_build_ref_lists(struct vdec_hevc_inst *inst)
 		for (j = 0; j < HEVC_DPB_CNT; j++)
 			if (inst->dpb[j].used && inst->dpb[j].poc == poc)
 				break;
-		if (j == HEVC_DPB_CNT)
+		if (j == HEVC_DPB_CNT) {
+			/*
+			 * Dropping a reference silently decodes the picture
+			 * against the wrong list, or none, and only shows up
+			 * as a corrupt frame much later.
+			 */
+			mtk_vdec_err(inst->ctx,
+				     "HEVC poc %d wants absent ref poc %d",
+				     inst->poc, poc);
 			continue;
+		}
 
 		slot[n] = j;
 		diff[n] = inst->poc - poc;
@@ -1580,9 +1589,22 @@ static void hevc_compute_poc(struct vdec_hevc_inst *inst)
 	int prev_msb = inst->prev_poc - prev_lsb;
 	int msb = prev_msb;
 
-	if (sh->nal_type >= 16 && sh->nal_type <= 23) {
+	/* An IDR carries no poc_lsb at all: its POC is zero by definition. */
+	if (sh->nal_type == 19 || sh->nal_type == 20) {
 		inst->poc = 0;
 		inst->prev_poc = 0;
+		return;
+	}
+
+	/*
+	 * A BLA, and a CRA that opens the stream, discard their leading
+	 * pictures: the msb is zero but the poc_lsb still counts. A CRA
+	 * mid-stream must fall through — its RASL pictures reference across it.
+	 */
+	if ((sh->nal_type >= 16 && sh->nal_type <= 18) ||
+	    (sh->nal_type >= 21 && sh->nal_type <= 23 && !inst->frm_cnt)) {
+		inst->poc = sh->poc_lsb;
+		inst->prev_poc = inst->poc;
 		return;
 	}
 
@@ -2070,7 +2092,8 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	}
 
 	/* An IDR restarts the POC space, so nothing older may match by POC. */
-	if (inst->slice.nal_type == 19 || inst->slice.nal_type == 20) {
+	if (inst->slice.nal_type == 19 || inst->slice.nal_type == 20 ||
+	    (inst->slice.nal_type >= 16 && inst->slice.nal_type <= 18)) {
 		unsigned int j;
 
 		for (j = 0; j < HEVC_DPB_CNT; j++) {
@@ -2081,6 +2104,7 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			inst->dpb[j].fb = NULL;
 		}
 	}
+
 	inst->dpb[inst->cur_slot].poc = inst->poc;
 	inst->dpb[inst->cur_slot].used = true;
 	hevc_dpb_prune(inst);
