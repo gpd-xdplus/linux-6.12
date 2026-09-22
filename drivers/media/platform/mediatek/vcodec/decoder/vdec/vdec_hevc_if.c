@@ -198,6 +198,7 @@ struct hevc_sps {
 	unsigned int crop_h;
 	unsigned int log2_max_poc_lsb;
 	unsigned int max_dec_pic_buffering;
+	unsigned int max_num_reorder;
 	unsigned int log2_min_cb;
 	unsigned int log2_ctb;
 	unsigned int log2_min_tb;
@@ -375,7 +376,16 @@ struct vdec_hevc_inst {
 	unsigned int vcl_offset;
 	unsigned int nal_len;
 	u8 vcl_type;
-	struct vdec_fb *disp_fb;
+	/* Decoded pictures not yet output, and the output order already decided. */
+	struct {
+		struct vdec_fb *fb;
+		int poc;
+		bool free_after;
+	} pend[HEVC_DPB_CNT + 1];
+	unsigned int npend;
+	struct vdec_fb *disp_q[2 * HEVC_DPB_CNT];
+	unsigned int disp_head;
+	unsigned int disp_tail;
 	/* Buffers the DPB has finished with, waiting to be handed back. */
 	struct vdec_fb *free_q[2 * HEVC_DPB_CNT];
 	unsigned int free_head;
@@ -1264,12 +1274,12 @@ static int hevc_parse_sps(struct vdec_hevc_inst *inst, const u8 *nal,
 	if (hevc_rbsp_bit(&r)) {		/* sub_layer_ordering_info */
 		for (i = 0; i <= sub_layers; i++) {
 			sps->max_dec_pic_buffering = hevc_rbsp_ue(&r) + 1;
-			hevc_rbsp_ue(&r);
+			sps->max_num_reorder = hevc_rbsp_ue(&r);
 			hevc_rbsp_ue(&r);
 		}
 	} else {
 		sps->max_dec_pic_buffering = hevc_rbsp_ue(&r) + 1;
-		hevc_rbsp_ue(&r);
+		sps->max_num_reorder = hevc_rbsp_ue(&r);
 		hevc_rbsp_ue(&r);
 	}
 
@@ -2032,7 +2042,7 @@ static void hevc_push_free(struct vdec_hevc_inst *inst, struct vdec_fb *fb)
 		if (inst->free_q[i] == fb)
 			return;
 
-	fb->status = FB_ST_FREE;
+	fb->status |= FB_ST_FREE;
 	inst->free_q[inst->free_tail] = fb;
 	inst->free_tail = next;
 }
@@ -2048,6 +2058,65 @@ static struct vdec_fb *hevc_pop_free(struct vdec_hevc_inst *inst)
 	inst->free_head = (inst->free_head + 1) % ARRAY_SIZE(inst->free_q);
 
 	return fb;
+}
+
+/*
+ * A picture leaves the DPB when nothing references it, but its buffer goes
+ * back only once it has also been output; FB_ST_DISPLAY tells the layer the
+ * app owns it.
+ */
+static void hevc_release_slot(struct vdec_hevc_inst *inst, unsigned int j)
+{
+	struct vdec_fb *fb = inst->dpb[j].fb;
+	bool used = inst->dpb[j].used;
+	unsigned int i;
+
+	inst->dpb[j].used = false;
+	inst->dpb[j].fb = NULL;
+	/* An unused slot's pointer is stale: that buffer went back already. */
+	if (!fb || !used)
+		return;
+	for (i = 0; i < inst->npend; i++)
+		if (inst->pend[i].fb == fb) {
+			inst->pend[i].free_after = true;
+			return;
+		}
+	hevc_push_free(inst, fb);
+}
+
+/* Output the pending picture with the lowest POC (C.5.2 "bumping"). */
+static void hevc_bump(struct vdec_hevc_inst *inst)
+{
+	unsigned int i, min = 0, next;
+	struct vdec_fb *fb;
+	bool free_after;
+
+	if (!inst->npend)
+		return;
+	for (i = 1; i < inst->npend; i++)
+		if (inst->pend[i].poc < inst->pend[min].poc)
+			min = i;
+	fb = inst->pend[min].fb;
+	free_after = inst->pend[min].free_after;
+	inst->pend[min] = inst->pend[--inst->npend];
+
+	next = (inst->disp_tail + 1) % ARRAY_SIZE(inst->disp_q);
+	if (next == inst->disp_head) {
+		mtk_vdec_err(inst->ctx, "HEVC output queue full, dropping a picture");
+		hevc_push_free(inst, fb);
+		return;
+	}
+	fb->status |= FB_ST_DISPLAY;
+	inst->disp_q[inst->disp_tail] = fb;
+	inst->disp_tail = next;
+	if (free_after)
+		hevc_push_free(inst, fb);
+}
+
+static void hevc_bump_all(struct vdec_hevc_inst *inst)
+{
+	while (inst->npend)
+		hevc_bump(inst);
 }
 
 /*
@@ -2075,9 +2144,7 @@ static void hevc_dpb_prune(struct vdec_hevc_inst *inst)
 		if (keep)
 			continue;
 
-		inst->dpb[i].used = false;
-		hevc_push_free(inst, inst->dpb[i].fb);
-		inst->dpb[i].fb = NULL;
+		hevc_release_slot(inst, i);
 	}
 }
 
@@ -2123,9 +2190,15 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	*res_chg = false;
 
-	/* bs NULL means flush; nothing is queued behind this decoder. */
-	if (!bs)
+	/* bs NULL means flush: output everything held, then give every buffer back. */
+	if (!bs) {
+		unsigned int j;
+
+		hevc_bump_all(inst);
+		for (j = 0; j < HEVC_DPB_CNT; j++)
+			hevc_release_slot(inst, j);
 		return 0;
+	}
 
 	ret = hevc_stage_bitstream(inst, bs);
 	if (ret)
@@ -2157,6 +2230,7 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	 * it: handing the same one back twice corrupts the layer's list.
 	 */
 	inst->cur_slot = hevc_pick_slot(inst);
+	hevc_release_slot(inst, inst->cur_slot);
 	inst->dpb[inst->cur_slot].fb = fb;
 
 	/* The chroma plane is its own allocation, not the tail of the luma one. */
@@ -2186,12 +2260,12 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	    (inst->slice.nal_type >= 16 && inst->slice.nal_type <= 18)) {
 		unsigned int j;
 
+		/* Everything before an IRAP that starts afresh is output first. */
+		hevc_bump_all(inst);
 		for (j = 0; j < HEVC_DPB_CNT; j++) {
 			if (j == inst->cur_slot)
 				continue;
-			inst->dpb[j].used = false;
-			hevc_push_free(inst, inst->dpb[j].fb);
-			inst->dpb[j].fb = NULL;
+			hevc_release_slot(inst, j);
 		}
 	}
 
@@ -2246,7 +2320,13 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	hevc_break_hw(inst);
 
 	inst->frm_cnt++;
-	inst->disp_fb = fb;
+	inst->pend[inst->npend].fb = fb;
+	inst->pend[inst->npend].poc = inst->poc;
+	inst->pend[inst->npend].free_after = false;
+	inst->npend++;
+	while (inst->npend > inst->sps.max_num_reorder ||
+	       inst->npend > HEVC_DPB_CNT)
+		hevc_bump(inst);
 
 	return 0;
 }
@@ -2258,8 +2338,12 @@ static int vdec_hevc_get_param(void *h_vdec, enum vdec_get_param_type type,
 
 	switch (type) {
 	case GET_PARAM_DISP_FRAME_BUFFER:
-		*(struct vdec_fb **)out = inst->disp_fb;
-		inst->disp_fb = NULL;
+		if (inst->disp_head == inst->disp_tail) {
+			*(struct vdec_fb **)out = NULL;
+			break;
+		}
+		*(struct vdec_fb **)out = inst->disp_q[inst->disp_head];
+		inst->disp_head = (inst->disp_head + 1) % ARRAY_SIZE(inst->disp_q);
 		break;
 	case GET_PARAM_FREE_FRAME_BUFFER:
 		*(struct vdec_fb **)out = hevc_pop_free(inst);
