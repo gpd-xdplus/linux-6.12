@@ -105,6 +105,14 @@ static int vidioc_venc_s_ctrl(struct v4l2_ctrl *ctrl)
 		 */
 		mtk_v4l2_venc_dbg(2, ctx, "V4L2_CID_MPEG_VIDEO_VP8_PROFILE val = %d", ctrl->val);
 		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP:
+		p->hevc_qp = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_PROFILE:
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
+		p->hevc_level = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME:
 		mtk_v4l2_venc_dbg(2, ctx, "V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME");
 		p->force_intra = 1;
@@ -364,6 +372,22 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
 	return 0;
 }
 
+/* V4L2 HEVC level menu index to level * 10. */
+static unsigned int mtk_venc_hevc_level(unsigned int v4l2_level)
+{
+	static const u8 level[] = { 10, 20, 21, 30, 31, 40, 41, 50, 51, 52, 60, 61, 62 };
+
+	return v4l2_level < ARRAY_SIZE(level) ? level[v4l2_level] : 50;
+}
+
+/* Codecs whose parameter sets come from an encode job before the frames. */
+static bool mtk_venc_has_header(struct mtk_vcodec_enc_ctx *ctx)
+{
+	u32 fourcc = ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc;
+
+	return fourcc == V4L2_PIX_FMT_H264 || fourcc == V4L2_PIX_FMT_HEVC;
+}
+
 static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 			       struct venc_enc_param *param)
 {
@@ -401,6 +425,8 @@ static void mtk_venc_set_param(struct mtk_vcodec_enc_ctx *ctx,
 	param->intra_period = enc_params->intra_period;
 	param->gop_size = enc_params->gop_size;
 	param->bitrate = enc_params->bitrate;
+	param->hevc_qp = enc_params->hevc_qp;
+	param->hevc_level = mtk_venc_hevc_level(enc_params->hevc_level);
 
 	mtk_v4l2_venc_dbg(0, ctx,
 			  "fmt 0x%x, P/L %d/%d w/h %d/%d buf %d/%d fps/bps %d/%d gop %d i_per %d",
@@ -895,7 +921,7 @@ static int vb2ops_venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	}
 	ctx->param_change = MTK_ENCODE_PARAM_NONE;
 
-	if ((ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264) &&
+	if (mtk_venc_has_header(ctx) &&
 	    (ctx->enc_params.seq_hdr_mode !=
 				V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE)) {
 		ret = venc_if_set_param(ctx,
@@ -1222,9 +1248,8 @@ static void m2mops_venc_device_run(void *priv)
 {
 	struct mtk_vcodec_enc_ctx *ctx = priv;
 
-	if ((ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc == V4L2_PIX_FMT_H264) &&
-	    (ctx->state != MTK_STATE_HEADER)) {
-		/* encode h264 sps/pps header */
+	if (mtk_venc_has_header(ctx) && ctx->state != MTK_STATE_HEADER) {
+		/* encode the parameter sets */
 		mtk_venc_encode_header(ctx);
 		queue_work(ctx->dev->encode_workqueue, &ctx->encode_work);
 		return;
@@ -1367,6 +1392,17 @@ int mtk_vcodec_enc_ctrls_setup(struct mtk_vcodec_enc_ctx *ctx)
 			       0, V4L2_MPEG_VIDEO_H264_LEVEL_4_0);
 	v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_VP8_PROFILE,
 			       V4L2_MPEG_VIDEO_VP8_PROFILE_0, 0, V4L2_MPEG_VIDEO_VP8_PROFILE_0);
+	if (mtk_venc_offers_hevc(ctx->dev)) {
+		v4l2_ctrl_new_std(handler, ops, V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP,
+				  1, 51, 1, 30);
+		v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
+				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
+				       ~(1 << V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN),
+				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+		v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_5);
+	}
 	v4l2_ctrl_new_std_menu(handler, ops, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
 			       V4L2_MPEG_VIDEO_BITRATE_MODE_CBR,
 			       ~(1 << V4L2_MPEG_VIDEO_BITRATE_MODE_CBR),

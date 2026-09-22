@@ -76,6 +76,8 @@ enum venc_set_param_type {
  * @intra_period: intra frame period
  * @bitrate: target bitrate in bps
  * @gop_size: group of picture size
+ * @hevc_qp: HEVC fixed QP
+ * @hevc_level: HEVC level times ten
  */
 struct venc_enc_param {
 	enum venc_yuv_fmt input_yuv_fmt;
@@ -89,6 +91,8 @@ struct venc_enc_param {
 	unsigned int intra_period;
 	unsigned int bitrate;
 	unsigned int gop_size;
+	unsigned int hevc_qp;
+	unsigned int hevc_level;
 };
 
 /**
@@ -124,6 +128,7 @@ struct venc_done_result {
 
 extern const struct venc_common_if venc_h264_if;
 extern const struct venc_common_if venc_vp8_if;
+extern const struct venc_common_if venc_hevc_if;
 
 /*
  * venc_if_init - Create the driver handle

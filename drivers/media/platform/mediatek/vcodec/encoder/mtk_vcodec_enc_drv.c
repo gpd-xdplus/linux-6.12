@@ -51,6 +51,19 @@ static const struct mtk_video_fmt mtk_video_formats_capture_h264[] =  {
 	},
 };
 
+static const struct mtk_video_fmt mtk_video_formats_capture_mt8173_avc[] =  {
+	{
+		.fourcc = V4L2_PIX_FMT_H264,
+		.type = MTK_FMT_ENC,
+		.num_planes = 1,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_HEVC,
+		.type = MTK_FMT_ENC,
+		.num_planes = 1,
+	},
+};
+
 static const struct mtk_video_fmt mtk_video_formats_capture_vp8[] =  {
 	{
 		.fourcc = V4L2_PIX_FMT_VP8,
@@ -78,6 +91,9 @@ static void clean_irq_status(unsigned int irq_status, void __iomem *addr)
 
 	if (irq_status & MTK_VENC_IRQ_STATUS_FRM)
 		writel(MTK_VENC_IRQ_STATUS_FRM, addr);
+
+	if (irq_status & MTK_VENC_IRQ_STATUS_VPS)
+		writel(MTK_VENC_IRQ_STATUS_VPS, addr);
 
 }
 static irqreturn_t mtk_vcodec_enc_irq_handler(int irq, void *priv)
@@ -161,7 +177,12 @@ static int fops_vcodec_open(struct file *file)
 		 * does nothing in that case
 		 */
 		ret = mtk_vcodec_fw_load_firmware(dev->fw_handler);
-		if (ret < 0) {
+		dev->fw_failed = ret < 0;
+		if (ret < 0 && mtk_venc_offers_hevc(dev)) {
+			/* HEVC needs no firmware; H.264 is refused at init. */
+			mtk_v4l2_venc_err(ctx, "vpu_load_firmware failed, HEVC only");
+			ret = 0;
+		} else if (ret < 0) {
 			/*
 			 * Return 0 if downloading firmware successfully,
 			 * otherwise it is failed
@@ -170,8 +191,9 @@ static int fops_vcodec_open(struct file *file)
 			goto err_load_fw;
 		}
 
-		dev->enc_capability =
-			mtk_vcodec_fw_get_venc_capa(dev->fw_handler);
+		if (!dev->fw_failed)
+			dev->enc_capability =
+				mtk_vcodec_fw_get_venc_capa(dev->fw_handler);
 		mtk_v4l2_venc_dbg(0, ctx, "encoder capability %x", dev->enc_capability);
 	}
 
@@ -388,8 +410,8 @@ err_enc_pm:
 }
 
 static const struct mtk_vcodec_enc_pdata mt8173_avc_pdata = {
-	.capture_formats = mtk_video_formats_capture_h264,
-	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_h264),
+	.capture_formats = mtk_video_formats_capture_mt8173_avc,
+	.num_capture_formats = ARRAY_SIZE(mtk_video_formats_capture_mt8173_avc),
 	.output_formats = mtk_video_formats_output,
 	.num_output_formats = ARRAY_SIZE(mtk_video_formats_output),
 	.min_bitrate = 64,
