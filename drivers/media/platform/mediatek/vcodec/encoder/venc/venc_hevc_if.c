@@ -14,11 +14,12 @@
  * Rate control runs in the engine's RC processing unit, which needs the
  * vendor's microcode (firmware venc_hevc_rc.bin, carved from libvcodecdrv.so)
  * at +0x08c and a state buffer at +0x090; the AP only moves the max-QP bound
- * as the vendor's governor does. Without the firmware, or with frame RC off,
+ * against the target bitrate. Without the firmware, or with frame RC off,
  * the frame is coded at the fixed QP in +0x004.
  *
  * The source pitch is whole 32-pixel CTBs; other sizes are cropped by the
- * SPS conformance window. Compressed reference (UFO) and the NBM mode are off. Input is the three
+ * SPS conformance window. The reference is kept compressed (UFO) as the
+ * vendor does, unless hevce_ufo=0; NBM mode is off. Input is the three
  * plane 4:2:0 layout the vendor used (YUV420M, YVU420M with the chroma
  * addresses swapped); two-plane NV12M is accepted as the vendor's scan
  * type 0, which no capture has exercised.
@@ -81,6 +82,7 @@
 #define HEVCE_R128		0x128
 #define HEVCE_PREULTRA		0x12c
 #define HEVCE_UFO_NBM		0x1c0
+#define HEVCE_UFO_PITCH		0x1c4
 #define HEVCE_UFO_NBM_OFF	0x1f0
 
 #define HEVCE_START_SPS		0x01
@@ -98,7 +100,7 @@
 #define HEVCE_TRACE_PHYS	0x18002000
 
 #define HEVCE_TIMEOUT_MS	1000
-#define HEVCE_HDR_JOB_SIZE	SZ_4K
+#define HEVCE_HDR_JOB_SIZE	SZ_1M
 #define HEVCE_HDR_MAX		512
 #define HEVCE_MAX_INTRA_PERIOD	0xfff
 #define HEVCE_DEFAULT_FPS	30
@@ -111,9 +113,8 @@
 
 /* HEVC_BitRateAdjustment defaults (mtk.venc.hevc.* properties). */
 #define HEVCE_GOV_START		15
-#define HEVCE_GOV_TOLERANCE	55000000ULL
 #define HEVCE_GOV_QP_UPPER	51
-#define HEVCE_GOV_QP_LOWER	35
+#define HEVCE_GOV_QP_LOWER	22
 
 /* HEVC_GetSourceScanType index: 0 two-plane, 3/4 three-plane. */
 static const u32 hevce_scan_tbl[] = { 0, 2, 4, 6, 6, 8 };
@@ -121,6 +122,10 @@ static const u32 hevce_scan_tbl[] = { 0, 2, 4, 6, 6, 8 };
 static int hevce_trace;
 module_param_named(hevce_trace, hevce_trace, int, 0644);
 MODULE_PARM_DESC(hevce_trace, "HEVC encode register trace: 1 writes, 2 writes and reads");
+
+static bool hevce_ufo = true;
+module_param_named(hevce_ufo, hevce_ufo, bool, 0644);
+MODULE_PARM_DESC(hevce_ufo, "HEVC encode: keep the reference frame compressed (UFO), as the vendor");
 
 static bool hevce_poll;
 module_param_named(hevce_poll, hevce_poll, bool, 0644);
@@ -166,6 +171,8 @@ struct venc_hevc_inst {
 	bool preultra;
 	u32 alt_ref;
 	bool rc_hw;
+	bool ufo;
+	u32 ufo_luma, ufo_total;
 
 	/* session state */
 	bool first;
@@ -419,7 +426,7 @@ static u32 hevce_qp_bounds(struct venc_hevc_inst *inst)
 	return (inst->max_qp << 8) + inst->min_qp;
 }
 
-/* HEVC_SeqLvlMMRSetting, UFO and NBM off. */
+/* HEVC_SeqLvlMMRSetting, NBM off. */
 static void hevce_seq(struct venc_hevc_inst *inst)
 {
 	hevce_w(inst, HEVCE_QP_PERIOD, hevce_qp_period(inst));
@@ -437,10 +444,12 @@ static void hevce_seq(struct venc_hevc_inst *inst)
 	hevce_w(inst, HEVCE_FPS_QLIMIT, hevce_fps_qlimit(inst));
 	hevce_w(inst, HEVCE_QP_BOUNDS, hevce_qp_bounds(inst));
 	hevce_w(inst, HEVCE_R054, 0);
-	hevce_w(inst, HEVCE_UFO_NBM, 0x10);
+	hevce_w(inst, HEVCE_UFO_NBM, 0x10 | inst->ufo);
+	if (inst->ufo)
+		hevce_w(inst, HEVCE_UFO_PITCH, inst->ufo_luma | (inst->ufo_total << 16));
 	if (inst->preultra)
 		hevce_w(inst, HEVCE_PREULTRA, 0x600);
-	hevce_w(inst, HEVCE_UFO_NBM_OFF, 2);
+	hevce_w(inst, HEVCE_UFO_NBM_OFF, inst->ufo ? 0 : 2);
 }
 
 /* HEVC_SetFrmInfo, with intra and IDR period equal as the vendor sets them. */
@@ -583,28 +592,28 @@ static u32 hevce_gov_steps(u64 num, u64 den)
 }
 
 /*
- * HEVC_BitRateAdjustment: EMA of bits per frame against a fixed absolute
- * tolerance, moving only the max-QP bound in +0x050.
+ * HEVC_BitRateAdjustment against the target, not a fixed 55 Mbit/s; starts at 51 so the RC unit
+ * lands from frame 0. Under target it steps one less, so within 2^(1/6) the bound holds.
  */
 static void hevce_governor(struct venc_hevc_inst *inst, u32 bytes)
 {
 	u32 f = inst->rc_frame++;
+	u64 rate, target = (u64)inst->bitrate_kbps * 1000;
 	int qp = inst->max_qp;
-	u64 rate;
 
 	if (!f) {
 		inst->avg_bits = bytes * 8;
 		return;
 	}
 	inst->avg_bits = (bytes * 8 + inst->avg_bits * 7) >> 3;
-	if (f <= HEVCE_GOV_START)
+	if (f <= HEVCE_GOV_START || !target)
 		return;
 	rate = (u64)inst->fps * inst->avg_bits;
-	if (rate > HEVCE_GOV_TOLERANCE)
-		qp += hevce_gov_steps(rate, HEVCE_GOV_TOLERANCE);
-	else if (qp > HEVCE_GOV_QP_LOWER)
-		qp -= rate ? hevce_gov_steps(HEVCE_GOV_TOLERANCE, rate) : 7;
-	inst->max_qp = clamp(qp, HEVCE_GOV_QP_LOWER, HEVCE_GOV_QP_UPPER);
+	if (rate > target)
+		qp += hevce_gov_steps(rate, target);
+	else
+		qp -= (rate ? hevce_gov_steps(target, rate) : 7) - 1;
+	inst->max_qp = clamp(qp, max_t(int, HEVCE_GOV_QP_LOWER, inst->min_qp), HEVCE_GOV_QP_UPPER);
 }
 
 /* HEVC_EncodeVPS / HEVC_EncodePPS: returns the NAL length in bytes. */
@@ -700,9 +709,11 @@ static int hevce_encode_frame(struct venc_hevc_inst *inst,
 	if (inst->three_plane)
 		hevce_w(inst, HEVCE_SRC_V, v >> 4);
 	hevce_w(inst, HEVCE_REC_Y, b[odd ? HEVCE_BUF_REC0_Y : HEVCE_BUF_REC1_Y].dma_addr >> 4);
-	hevce_w(inst, HEVCE_REC_C, b[odd ? HEVCE_BUF_REC0_C : HEVCE_BUF_REC1_C].dma_addr >> 4);
+	hevce_w(inst, HEVCE_REC_C, inst->ufo ? 0 :
+		b[odd ? HEVCE_BUF_REC0_C : HEVCE_BUF_REC1_C].dma_addr >> 4);
 	hevce_w(inst, HEVCE_REF_Y, b[odd ? HEVCE_BUF_REC1_Y : HEVCE_BUF_REC0_Y].dma_addr >> 4);
-	hevce_w(inst, HEVCE_REF_C, b[odd ? HEVCE_BUF_REC1_C : HEVCE_BUF_REC0_C].dma_addr >> 4);
+	hevce_w(inst, HEVCE_REF_C, inst->ufo ? 0 :
+		b[odd ? HEVCE_BUF_REC1_C : HEVCE_BUF_REC0_C].dma_addr >> 4);
 	hevce_w(inst, HEVCE_MV_OUT, b[odd ? HEVCE_BUF_MV1 : HEVCE_BUF_MV0].dma_addr >> 4);
 	hevce_w(inst, HEVCE_MV_IN, b[odd ? HEVCE_BUF_MV0 : HEVCE_BUF_MV1].dma_addr >> 4);
 	if (inst->rc_hw) {
@@ -845,24 +856,29 @@ static void hevce_free_bufs(struct venc_hevc_inst *inst)
 	inst->buf_allocated = false;
 }
 
-/* HEVC_AllocWorkBuf with UFO off: plain recon planes, two MV buffers, RC. */
+/* HEVC_AllocWorkBuf: two recon buffers (luma and chroma share one under UFO), MV, headers, RC. */
 static int hevce_alloc_bufs(struct venc_hevc_inst *inst)
 {
 	u32 rows32 = inst->buf_h / 32;
 	size_t rec_y = (size_t)rows32 * inst->mb_cols * 0x200;
+	size_t rec_c = rec_y / 2;
 	size_t mv = (size_t)rows32 * DIV_ROUND_UP(inst->buf_w, 64) * 32;
-	size_t size[HEVCE_BUF_MAX] = {
-		[HEVCE_BUF_REC0_Y] = rec_y,
-		[HEVCE_BUF_REC0_C] = rec_y / 2,
-		[HEVCE_BUF_REC1_Y] = rec_y,
-		[HEVCE_BUF_REC1_C] = rec_y / 2,
-		[HEVCE_BUF_MV0] = mv,
-		[HEVCE_BUF_MV1] = mv,
-		[HEVCE_BUF_HDR] = 2 * HEVCE_HDR_JOB_SIZE,
-		[HEVCE_BUF_RC_CODE] = inst->rc_hw ? HEVCE_RC_FW_SIZE : 0,
-		[HEVCE_BUF_RC_INFO] = inst->rc_hw ? HEVCE_RC_INFO_SIZE : 0,
-	};
+	size_t size[HEVCE_BUF_MAX];
 	int i, ret;
+
+	if (inst->ufo) {
+		rec_y = (size_t)((8 * inst->buf_h + 0x78) & ~0x7fU) * inst->ufo_total + 0x200;
+		rec_c = 0;
+	}
+	size[HEVCE_BUF_REC0_Y] = rec_y;
+	size[HEVCE_BUF_REC0_C] = rec_c;
+	size[HEVCE_BUF_REC1_Y] = rec_y;
+	size[HEVCE_BUF_REC1_C] = rec_c;
+	size[HEVCE_BUF_MV0] = mv;
+	size[HEVCE_BUF_MV1] = mv;
+	size[HEVCE_BUF_HDR] = 2 * HEVCE_HDR_JOB_SIZE;
+	size[HEVCE_BUF_RC_CODE] = inst->rc_hw ? HEVCE_RC_FW_SIZE : 0;
+	size[HEVCE_BUF_RC_INFO] = inst->rc_hw ? HEVCE_RC_INFO_SIZE : 0;
 
 	for (i = 0; i < HEVCE_BUF_MAX; i++) {
 		if (!size[i])
@@ -952,6 +968,9 @@ static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
 	inst->ctb_count = DIV_ROUND_UP(p->height, 32) * DIV_ROUND_UP(p->width, 32);
 	inst->pad_w = inst->buf_w - p->width;
 	inst->pad_h = inst->buf_h - p->height;
+	inst->ufo = hevce_ufo;
+	inst->ufo_luma = (inst->mb_cols * 2331 + 1023) >> 10;
+	inst->ufo_total = inst->ufo_luma + ((inst->mb_cols * 777 + 1023) >> 10);
 
 	inst->fps = p->frm_rate ? p->frm_rate : HEVCE_DEFAULT_FPS;
 	inst->bitrate_kbps = p->bitrate / 1000;
@@ -963,7 +982,7 @@ static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
 	inst->qp = clamp(p->hevc_qp, 1U, 51U);
 	inst->rc_hw = p->rc_frame && inst->bitrate_kbps && hevce_rc_available(inst);
 	if (inst->rc_hw) {
-		inst->max_qp = HEVCE_DEFAULT_MAX_QP;
+		inst->max_qp = HEVCE_GOV_QP_UPPER;
 		inst->min_qp = HEVCE_DEFAULT_MIN_QP;
 	} else {
 		inst->max_qp = max_t(u32, inst->qp, HEVCE_DEFAULT_MAX_QP);
