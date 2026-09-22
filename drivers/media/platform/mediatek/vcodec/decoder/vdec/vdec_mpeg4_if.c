@@ -107,6 +107,8 @@ struct vdec_mpeg4_hdr {
 	int last_time;
 	int time_delta;			/* this picture's delta from its ref */
 	int time_delta_b;		/* the B-picture delta */
+	unsigned int fcode;		/* vop_fcode, 1 on the H.263 path */
+	unsigned int fcode_b;		/* the B-picture backward fcode */
 	bool coded;
 };
 
@@ -476,6 +478,8 @@ static int mp4_parse_vop(struct vdec_mpeg4_inst *inst,
 	int time;
 
 	hdr->prev_pic_type = hdr->pic_type;
+	hdr->fcode = 0;
+	hdr->fcode_b = 0;
 	hdr->pic_type = mp4_get_bits(b, 2);
 	while (mp4_get_bits(b, 1) && mp4_bits_left(b))
 		modulo++;
@@ -500,6 +504,12 @@ static int mp4_parse_vop(struct vdec_mpeg4_inst *inst,
 		hdr->rounding = mp4_get_bits(b, 1);
 	hdr->intra_dc_vlc_thr = mp4_get_bits(b, 3);
 	hdr->quant = mp4_get_bits(b, 5);
+	/* vop_fcode closes the VOP header; it reaches the hardware in +0x088. */
+	if (hdr->pic_type != MP4_PIC_I) {
+		hdr->fcode = mp4_get_bits(b, 3);
+		if (hdr->pic_type == MP4_PIC_B)
+			hdr->fcode_b = mp4_get_bits(b, 3);
+	}
 
 	return 0;
 }
@@ -549,8 +559,9 @@ static int mp4_parse_short_header(struct vdec_mpeg4_inst *inst,
 	hdr->coded = true;
 	hdr->rounding = 0;
 	hdr->intra_dc_vlc_thr = 0;
+	hdr->fcode = 1;
+	hdr->fcode_b = 0;
 	hdr->last_time = tr;
-
 	return 0;
 }
 
@@ -704,8 +715,8 @@ static void mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x1e8, 0x00000100);
 	mp4_w(inst, vld, 0x1c8, 0x00010001);
 
-	/* Packed picture type and mode flags; only two bits are ever set. */
-	val = hdr->pic_type << 21;
+	/* Packed picture type, fcode pair and mode flags; only fcode varies. */
+	val = (hdr->pic_type << 21) | (hdr->fcode << 12) | (hdr->fcode_b << 4);
 	if (inst->h263)
 		val |= 0x1000;
 	mp4_w(inst, vld, 0x088, val);
