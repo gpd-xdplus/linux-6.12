@@ -72,6 +72,8 @@ enum mtk_encode_param {
  * @h264_profile: V4L2 defined H.264 profile
  * @h264_level: V4L2 defined H.264 level
  * @force_intra: force/insert intra frame
+ * @hevc_qp: HEVC fixed QP
+ * @hevc_level: V4L2 defined HEVC level
  */
 struct mtk_enc_params {
 	unsigned int	bitrate;
@@ -87,6 +89,8 @@ struct mtk_enc_params {
 	unsigned int	h264_profile;
 	unsigned int	h264_level;
 	unsigned int	force_intra;
+	unsigned int	hevc_qp;
+	unsigned int	hevc_level;
 };
 
 /**
@@ -186,6 +190,7 @@ struct mtk_vcodec_enc_ctx {
  *
  * @pm: power management control
  * @enc_capability: used to identify encode capability
+ * @fw_failed: the VPU firmware did not load; only AP-driven codecs work
  * @dbgfs: debug log related information
  */
 struct mtk_vcodec_enc_dev {
@@ -214,6 +219,7 @@ struct mtk_vcodec_enc_dev {
 
 	struct mtk_vcodec_pm pm;
 	unsigned int enc_capability;
+	bool fw_failed;
 	struct mtk_vcodec_dbgfs dbgfs;
 };
 
@@ -225,6 +231,17 @@ static inline struct mtk_vcodec_enc_ctx *fh_to_enc_ctx(struct v4l2_fh *fh)
 static inline struct mtk_vcodec_enc_ctx *ctrl_to_enc_ctx(struct v4l2_ctrl *ctrl)
 {
 	return container_of(ctrl->handler, struct mtk_vcodec_enc_ctx, ctrl_hdl);
+}
+
+static inline bool mtk_venc_offers_hevc(struct mtk_vcodec_enc_dev *dev)
+{
+	const struct mtk_vcodec_enc_pdata *pdata = dev->venc_pdata;
+	size_t i;
+
+	for (i = 0; i < pdata->num_capture_formats; i++)
+		if (pdata->capture_formats[i].fourcc == V4L2_PIX_FMT_HEVC)
+			return true;
+	return false;
 }
 
 /* Wake up context wait_queue */
