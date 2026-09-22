@@ -721,6 +721,15 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
  * a codec whose fetch arms against one whose does not.
  * Reading below +0x84 consumes bitstream through the GetBits port; start above it.
  */
+/* XDPLUS-DEBUG: candidates for the fetch that never moves a bit. */
+static bool mp4_no1fc;
+module_param_named(mp4_no1fc, mp4_no1fc, bool, 0644);
+MODULE_PARM_DESC(mp4_no1fc, "leave VLD+0x1fc at its reset value");
+
+static bool mp4_skipfetch;
+module_param_named(mp4_skipfetch, mp4_skipfetch, bool, 0644);
+MODULE_PARM_DESC(mp4_skipfetch, "skip FETCH_INIT when the reader already reads ready");
+
 static bool mp4_vlddump;
 module_param_named(mp4_vlddump, mp4_vlddump, bool, 0644);
 MODULE_PARM_DESC(mp4_vlddump, "dump the shared VLD window either side of the fetch");
@@ -789,7 +798,8 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x2d4, (u32)work);
 	mp4_w(inst, vld, 0x2d8, (u32)(work + sram_sz));
 	mp4_w(inst, vld, 0x2dc, 0x06000000 | (sram_sz >> 4));
-	mp4_w(inst, vld, 0x1fc, inst->h263 ? 0x21 : 0x31);
+	if (!mp4_no1fc)
+		mp4_w(inst, vld, 0x1fc, inst->h263 ? 0x21 : 0x31);
 	mp4_rmw(inst, vld, 0x2f8, inst->h263 ? 0x840 : 0, 0xfffff7bf);
 	if (inst->h263)
 		mp4_rmw(inst, vld, 0x2f4, 0, 0xffefffff);
@@ -825,6 +835,8 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x0cc, 0x00000000);
 	mp4_w(inst, vld, 0x1d0, 0x00000100);
 	vld_dump(vld, "MP4-pre ");
+	if (mp4_skipfetch && (mp4_r(inst, vld, MP4_VLD_FETCH_STAT) & 1))
+		goto armed;
 	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_INIT);
 	vld_dump(vld, "MP4-post");
 	/*
@@ -836,7 +848,9 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 		mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
 		return -EIO;
 	}
+armed:
 	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_SHIFT);
+	vld_dump(vld, "MP4-shft");
 	mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
 	mp4_w(inst, vld, 0x1cc, 0x00000001);
 	mp4_w(inst, vld, 0x1cc, 0x00000000);
@@ -1105,6 +1119,7 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		mp4_log_state(inst, "timeout");
 	else if (inst->frm_cnt == 0)
 		mp4_log_state(inst, "done");
+	vld_dump(inst->reg_base.vld, "MP4-done");
 
 	/*
 	 * Post-decode: re-arm the block, then read back the motion-vector
