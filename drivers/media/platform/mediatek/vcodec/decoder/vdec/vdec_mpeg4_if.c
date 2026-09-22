@@ -4,31 +4,23 @@
  *
  * Unlike every other backend in this driver, this one does not talk to a VPU
  * firmware: no firmware exists for these codecs on this SoC. It programs the
- * codec registers from the AP, which is how the vendor stack drove them. The
- * VP8 backend is the precedent -- it writes VLD registers directly while also
- * messaging the firmware.
+ * codec registers from the AP, which is how the vendor stack drove them.
  *
  * H.263 is not a separate decoder. It is format 0x80 on the same driver
  * interface and shares this register program, differing only in constants.
  *
- * The output surface is MT21C, the compressed layout: the hardware writes a
- * per-16x16-block coded stream plus two compression tables. The plane sizes
- * below are the vendor's compressed-mode formulas, which reproduce every
- * measured size exactly. Mainline gets those numbers from the VPU firmware
- * (picinfo.fb_sz); with no firmware, this backend computes them.
+ * The picture header is parsed in software; the hardware is handed the
+ * bitstream with its reader advanced to the first macroblock. It reconstructs
+ * into three internal frame stores and writes each picture out, uncompressed,
+ * to the capture buffer in the plain 16x32-block layout (MM21).
  *
- * The per-frame program is a flat ordered list of register writes with no
- * branches and no read-back, plus a read-modify-write on a handful of
- * handshake registers and, on P pictures, a walk of the MC SRAM. It is
- * reproduced here in the vendor's order; the split around the interrupt is
- * load-bearing and is preserved.
+ * The per-frame program is a flat ordered list of register writes, plus a
+ * read-modify-write on a handful of handshake registers and, on P pictures, a
+ * walk of the MC SRAM. It is reproduced here in the vendor's order.
  */
 
 #include <linux/delay.h>
-#include <linux/dma-map-ops.h>
-#include <linux/iommu.h>
 #include <linux/regmap.h>
-#include <linux/module.h>
 #include <linux/slab.h>
 
 #include "../vdec_drv_if.h"
@@ -79,8 +71,7 @@
 
 /*
  * Settled by the vendor traces: MPEG-4 writes six register windows and H.263
- * the same six. SYS is absent because it is a syscon here, not an ioremap'd
- * window -- it is written through mtk_vcodec_write_vdecsys().
+ * the same six. SYS is a syscon here, written through mtk_vcodec_write_vdecsys().
  */
 struct vdec_mpeg4_hw_reg_base {
 	void __iomem *misc;	/* MISC / CRC */
@@ -89,7 +80,6 @@ struct vdec_mpeg4_hw_reg_base {
 	void __iomem *mc;	/* picture info, motion compensation */
 	void __iomem *av;	/* MV window */
 	void __iomem *pp;	/* post-processing */
-	void __iomem *ad;	/* AVCVLD: the barrel shifter's own gate */
 };
 
 /*
@@ -124,18 +114,20 @@ struct vdec_mpeg4_inst {
 	/* The frame this decoder just finished, handed back on the next ask. */
 	struct vdec_fb *disp_fb;
 	/*
+	 * Capture buffers are never references here, so every one goes back
+	 * through the free list once it is displayed or left unused.
+	 */
+	struct vdec_fb *free_q[32];
+	unsigned int free_head;
+	unsigned int free_tail;
+	/*
 	 * The hardware reads the bitstream from this decoder's own allocation,
 	 * never the client's: the vendor copies in and keeps 0x300 of slack
 	 * past the end, which the barrel shifter reads into.
 	 */
 	struct mtk_vcodec_mem bs_buf;
-	/* Where this picture sits in bs_buf; non-zero only under mp4_bsring. */
-	unsigned int bs_off;
-	u32 snap_vld[34];
-	u32 snap_mc[26];
 	unsigned int ref_slot;
-	unsigned int frm_cnt;
-	/* Bits the header parse consumed, counted from byte 0 of bs_buf. */
+	/* Bits the header parse consumed, counted from byte 0 of the picture. */
 	unsigned int hdr_bits;
 	unsigned int mb_w;
 	unsigned int mb_h;
@@ -205,11 +197,6 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	inst->reg_base.mc = mtk_vcodec_get_reg_addr(reg_base, VDEC_CM);
 	inst->reg_base.av = mtk_vcodec_get_reg_addr(reg_base, VDEC_AV);
 	inst->reg_base.pp = mtk_vcodec_get_reg_addr(reg_base, VDEC_PP);
-	inst->reg_base.ad = mtk_vcodec_get_reg_addr(reg_base, VDEC_AD);
-	/* XDPLUS-DEBUG: names for the pointers the write trace prints. */
-	pr_info("XDMP4 BASE MISC=%px VLD=%px VLDTOP=%px MC=%px MV=%px PP=%px\n",
-		inst->reg_base.misc, inst->reg_base.vld, inst->reg_base.top,
-		inst->reg_base.mc, inst->reg_base.av, inst->reg_base.pp);
 
 	if (!inst->reg_base.misc || !inst->reg_base.vld || !inst->reg_base.top ||
 	    !inst->reg_base.mc || !inst->reg_base.av || !inst->reg_base.pp) {
@@ -220,109 +207,41 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	return 0;
 }
 
-/* XDPLUS-DEBUG: log every register access with the physical base, not the
- * ioremap'd pointer, so the XDMP4 lines are byte-comparable to the vendor's
- * `MW base +off val` events. The six windows the driver uses map to fixed
- * physical addresses via the eHalCmdProc table at ghidra_util/eHalCmdProc.c.
- */
-static u32 mp4_phys(struct vdec_mpeg4_inst *inst, void __iomem *base)
-{
-	if (base == inst->reg_base.misc) return 0x16020000;
-	if (base == inst->reg_base.vld)  return 0x16021000;
-	if (base == inst->reg_base.top)  return 0x16021800;
-	if (base == inst->reg_base.mc)   return 0x16022000;
-	if (base == inst->reg_base.av)   return 0x16024000;
-	if (base == inst->reg_base.pp)   return 0x16025000;
-	if (base == inst->reg_base.ad)   return 0x16023000;
-	return 0;
-}
-
-/*
- * XDPLUS-DEBUG: only offsets the program itself writes. ⚠ Reading a reserved
- * offset in these windows hangs the block and resets the device.
- */
-static const u16 mp4_snap_vld[] = {
-	0x084, 0x088, 0x08c, 0x090, 0x094, 0x0b0, 0x0b4, 0x0b8, 0x0dc, 0x108,
-	0x110, 0x1c4, 0x1c8, 0x1cc, 0x1d0, 0x1d4, 0x1d8, 0x1e4, 0x1e8, 0x1fc,
-	0x2d4, 0x2d8, 0x2dc, 0x2e8, 0x2ec, 0x2f0, 0x2f8, 0x304, 0x308, 0x30c,
-	0x828, 0x844, 0x868, 0x870,
-};
-
-/* XDPLUS-DEBUG: the syscon writes are invisible to the accessor log. */
 static void mp4_sys_w(struct vdec_mpeg4_inst *inst, unsigned int reg, u32 val)
 {
 	mtk_vcodec_write_vdecsys(inst->ctx, reg, val);
-	pr_info("XDMP4 W   0x00000000 +0x%05x 0x%08x\n", reg, val);
 }
-
-static const u16 mp4_snap_mc[] = {
-	0x000, 0x004, 0x008, 0x00c, 0x018, 0x024, 0x09c, 0x0a0, 0x1fc, 0x200,
-	0x204, 0x208, 0x20c, 0x21c, 0x220, 0x224, 0x228, 0x22c, 0x238, 0x250,
-	0x260, 0x264, 0x658, 0x700, 0x920, 0x980,
-};
 
 static void mp4_w(struct vdec_mpeg4_inst *inst, void __iomem *base,
 		 unsigned int reg, u32 val)
 {
 	writel(val, base + reg);
-	pr_info("XDMP4 W   0x%08x +0x%05x 0x%08x\n",
-		mp4_phys(inst, base), reg, val);
 }
 
 /* The vendor's op 6: reg = val | (pad & old). The read half is real. */
 static void mp4_rmw(struct vdec_mpeg4_inst *inst, void __iomem *base,
 		    unsigned int reg, u32 val, u32 pad)
 {
-	u32 v = val | (pad & readl(base + reg));
-
-	writel(v, base + reg);
-	pr_info("XDMP4 W   0x%08x +0x%05x 0x%08x\n",
-		mp4_phys(inst, base), reg, v);
+	writel(val | (pad & readl(base + reg)), base + reg);
 }
 
 /*
- * Read accessor. Wraps readl() on the six known-live windows so the trace
- * diff against the vendor capture sees reads too. ⚠ Reading a reserved offset
- * in VLD/MC hangs the block; only known-safe offsets are wrapped at call
- * sites — the cmp tool never sees one.
- */
-static u32 mp4_r(struct vdec_mpeg4_inst *inst, void __iomem *base,
-		 unsigned int reg)
-{
-	u32 v = readl(base + reg);
-
-	pr_info("XDMP4 R   0x%08x +0x%05x 0x%08x\n",
-		mp4_phys(inst, base), reg, v);
-	return v;
-}
-
-/*
- * MT21C plane sizes. buf_h is already 64-aligned by the caller (vdec_pic_info
- * documents buf_w/buf_h as 64-aligned from pic_w/pic_h), which is exactly what
- * the vendor's allocation assumes -- the 720p case is 736 coded rows rounded to
- * 768, and without that rounding the sizes miss.
+ * Plain MM21, pitched like the internal frame stores: 16-pixel columns and
+ * 32-row blocks. Each plane carries one spare block row for consumers that
+ * fetch past the last block.
  */
 static void vdec_mpeg4_plane_sizes(struct vdec_mpeg4_inst *inst,
 				   unsigned int w, unsigned int h)
 {
 	struct vdec_pic_info *pi = &inst->pic_info;
-	unsigned int wh, y_table, c_table, y, c;
 
 	pi->pic_w = w;
 	pi->pic_h = h;
-	pi->buf_w = ALIGN(w, 64);
-	pi->buf_h = ALIGN(h, 64);
-	pi->cap_fourcc = V4L2_PIX_FMT_MT21C;
-
-	wh = pi->buf_w * pi->buf_h;
-
-	y_table = (((wh + 0xff) >> 8) + 0xbf) & ~0x3fU;
-	c_table = (((y_table >> 1) | 0xf) + 0x80) & ~0x1fU;
-	y = (wh + 0xfff) & ~0xfffU;
-	c = ((wh >> 1) + 0x1ff) & ~0x1ffU;
-
-	pi->fb_sz[0] = y + y_table;
-	pi->fb_sz[1] = c + c_table;
+	pi->buf_w = ALIGN(w, 16);
+	pi->buf_h = ALIGN(h, 32);
+	pi->cap_fourcc = V4L2_PIX_FMT_MM21;
+	pi->fb_sz[0] = pi->buf_w * (pi->buf_h + 32);
+	pi->fb_sz[1] = pi->buf_w * (pi->buf_h / 2 + 32);
 }
 
 static void vdec_mpeg4_free_bufs(struct vdec_mpeg4_inst *inst)
@@ -393,31 +312,6 @@ static int vdec_mpeg4_alloc_bufs(struct vdec_mpeg4_inst *inst,
 		ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->frm_buf[i]);
 		if (ret)
 			goto err;
-	}
-
-	/* XDPLUS-DEBUG: where did the allocator put them, and through what. */
-	{
-		struct device *d = &inst->ctx->dev->plat_dev->dev;
-		int k;
-
-		mtk_v4l2_vdec_err(inst->ctx,
-				  "bufs: dma_mask=0x%llx iommu=%s coherent=%d",
-				  d->dma_mask ? *d->dma_mask : 0,
-				  iommu_get_domain_for_dev(d) ? "yes" : "no",
-				  dev_is_dma_coherent(d));
-		mtk_v4l2_vdec_err(inst->ctx, "  dcac dma=0x%llx sz=0x%zx",
-				  (u64)inst->dcac_buf.dma_addr,
-				  (size_t)inst->dcac_buf.size);
-		mtk_v4l2_vdec_err(inst->ctx, "  work dma=0x%llx sz=0x%zx",
-				  (u64)inst->work_buf.dma_addr,
-				  (size_t)inst->work_buf.size);
-		mtk_v4l2_vdec_err(inst->ctx, "  mv   dma=0x%llx sz=0x%zx",
-				  (u64)inst->mv_buf.dma_addr,
-				  (size_t)inst->mv_buf.size);
-		for (k = 0; k < MP4_MAX_FB; k++)
-			mtk_v4l2_vdec_err(inst->ctx, "  frm%d dma=0x%llx sz=0x%zx",
-					  k, (u64)inst->frm_buf[k].dma_addr,
-					  (size_t)inst->frm_buf[k].size);
 	}
 
 	inst->bufs_valid = true;
@@ -612,7 +506,8 @@ static int mp4_parse_header(struct vdec_mpeg4_inst *inst,
 		}
 	}
 
-	return -EINVAL;
+	/* Sequence, VOL, GOV or user data alone: nothing to decode. */
+	return -ENODATA;
 }
 
 /*
@@ -712,102 +607,16 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, mc, 0x264, inst->mb_h - 1);
 }
 
-/*
- * The bitstream fetch, modelled on H264_HAL_InitH264BarrelShifter: this VLD
- * window is shared, and VDEC_INI_FETCH_RDY is the only readable gate on it.
- */
+/* The bitstream reader. The window is shared with every other codec. */
 #define MP4_VLD_FETCH		0x08c
 #define MP4_VLD_FETCH_INIT	0x00100000
 #define MP4_VLD_FETCH_SHIFT	0x00800000
 #define MP4_VLD_FETCH_STAT	0x0e8
+#define MP4_VLD_PEEK		0x0f0
 #define MP4_VLD_PROC_STAT	0x0f4
-#define MP4_VLD_BS_CON		0x0ec
-#define MP4_VLD_BS_CON_VAL	0x10000000
-#define MP4_AD_BS_GATE		0x28c
-/* The vendor's own re-arm count for this engine, and a time-bounded wait. */
-#define MP4_FETCH_TRIES		5
 #define MP4_FETCH_WAIT_US	1000
 
-/*
- * XDPLUS-DEBUG: the whole VLD window either side of the fetch, for comparing
- * a codec whose fetch arms against one whose does not.
- * Reading below +0x84 consumes bitstream through the GetBits port; start above it.
- */
-/* XDPLUS-DEBUG: candidates for the fetch that never moves a bit. */
-static bool mp4_no1fc;
-module_param_named(mp4_no1fc, mp4_no1fc, bool, 0644);
-MODULE_PARM_DESC(mp4_no1fc, "leave VLD+0x1fc at its reset value");
-
-static bool mp4_skipfetch;
-module_param_named(mp4_skipfetch, mp4_skipfetch, bool, 0644);
-MODULE_PARM_DESC(mp4_skipfetch, "skip FETCH_INIT when the reader already reads ready");
-
-static bool mp4_bitresume;
-module_param_named(mp4_bitresume, mp4_bitresume, bool, 0644);
-MODULE_PARM_DESC(mp4_bitresume, "resume the barrel shifter at the parser's bit position");
-
-static bool mp4_srst5;
-module_param_named(mp4_srst5, mp4_srst5, bool, 0644);
-MODULE_PARM_DESC(mp4_srst5, "hold the VLD reset for five writes, as VP9's reset does");
-
-static bool mp4_irqack;
-module_param_named(mp4_irqack, mp4_irqack, bool, 0644);
-MODULE_PARM_DESC(mp4_irqack, "acknowledge MISC+0x0a4 after the decode, as the vendor kernel does");
-
-static bool mp4_vlddump;
-module_param_named(mp4_vlddump, mp4_vlddump, bool, 0644);
-MODULE_PARM_DESC(mp4_vlddump, "dump the shared VLD window either side of the fetch");
-
-/* XDPLUS-DEBUG: session-2 candidates, each independent and off by default. */
-static bool mp4_t4;
-module_param_named(mp4_t4, mp4_t4, bool, 0644);
-MODULE_PARM_DESC(mp4_t4, "init the barrel shifter exactly as the vendor's MPEG-4 eBufInitBS does");
-
-static bool mp4_peek;
-module_param_named(mp4_peek, mp4_peek, bool, 0644);
-MODULE_PARM_DESC(mp4_peek, "read VLD+0x0f0 once after FETCH_SHIFT, as the vendor does");
-
-static bool mp4_bsring;
-module_param_named(mp4_bsring, mp4_bsring, bool, 0644);
-MODULE_PARM_DESC(mp4_bsring, "never fetch from the same bitstream base twice running");
-
-static bool mp4_done16;
-module_param_named(mp4_done16, mp4_done16, bool, 0644);
-MODULE_PARM_DESC(mp4_done16, "also accept MISC+0x0a4 bit 16, or the shared ISR having taken it, as done");
-
-static bool mp4_brk;
-module_param_named(mp4_brk, mp4_brk, bool, 0644);
-MODULE_PARM_DESC(mp4_brk, "issue the MISC+0x100 hardware break after every picture, not only when active");
-
-static bool mp4_brkclr;
-module_param_named(mp4_brkclr, mp4_brkclr, bool, 0644);
-MODULE_PARM_DESC(mp4_brkclr, "write MISC+0x100 = 0 once the break has completed");
-
-static bool mp4_brkopen;
-module_param_named(mp4_brkopen, mp4_brkopen, bool, 0644);
-MODULE_PARM_DESC(mp4_brkopen, "issue the hardware break before a session's first picture");
-
-static void vld_dump(void __iomem *vld, const char *tag)
-{
-	unsigned int r;
-
-	if (!mp4_vlddump)
-		return;
-
-	for (r = 0x84; r < 0x400; r += 32) {
-		pr_info("XDVLD %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			tag, r,
-			readl(vld + r), readl(vld + r + 4),
-			readl(vld + r + 8), readl(vld + r + 12),
-			readl(vld + r + 16), readl(vld + r + 20),
-			readl(vld + r + 24), readl(vld + r + 28));
-	}
-}
-
-/*
- * Quiet and bounded in microseconds. The logging accessor would put one line
- * in the kernel log per poll, which floods the ring and hides the result.
- */
+/* Quiet and bounded in microseconds, never in iterations. */
 static bool mp4_wait_bit0(void __iomem *base, unsigned int reg,
 			  unsigned int usec)
 {
@@ -823,13 +632,12 @@ static bool mp4_wait_bit0(void __iomem *base, unsigned int reg,
 }
 
 /*
- * eBufInitBS as the vendor issues it for MPEG-4: no bitstream gate, no BS_CON,
- * one base write, no retry, then a non-destructive peek after the shift.
+ * eBufInitBS as the vendor issues it for MPEG-4. The H.264 idioms the other
+ * codecs use here (bitstream gate, BS_CON, retry) corrupt the macroblock parse.
  */
-static int mp4_init_bs_vendor(struct vdec_mpeg4_inst *inst, u32 base, u32 len)
+static int mp4_init_bs(struct vdec_mpeg4_inst *inst, u32 base, u32 len)
 {
 	void __iomem *vld = inst->reg_base.vld;
-	u32 peek;
 
 	readl(vld + MP4_VLD_PROC_STAT);
 	mp4_w(inst, vld, 0x0b4, base >> 6);
@@ -839,22 +647,40 @@ static int mp4_init_bs_vendor(struct vdec_mpeg4_inst *inst, u32 base, u32 len)
 	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
 	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
 	mp4_rmw(inst, vld, 0x1d0, 0x00000100, 0xfffffeff);
-	vld_dump(vld, "MP4-pre ");
 	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_INIT);
 	if (!mp4_wait_bit0(vld, MP4_VLD_FETCH_STAT, MP4_FETCH_WAIT_US)) {
 		mtk_vdec_err(inst->ctx,
-			     "MPEG-4 t4 fetch never completed: stat=0x%08x proc=0x%08x",
+			     "MPEG-4 fetch never completed: stat=0x%08x proc=0x%08x",
 			     readl(vld + MP4_VLD_FETCH_STAT),
 			     readl(vld + MP4_VLD_PROC_STAT));
 		return -EIO;
 	}
-	pr_info("XDMP4 t4 fetch armed, stat=0x%08x proc=0x%08x\n",
-		readl(vld + MP4_VLD_FETCH_STAT), readl(vld + MP4_VLD_PROC_STAT));
 	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_SHIFT);
-	peek = readl(vld + 0x0f0);
-	pr_info("XDMP4 t4 after shift, stat=0x%08x proc=0x%08x peek=0x%08x rptr=0x%08x\n",
-		readl(vld + MP4_VLD_FETCH_STAT), readl(vld + MP4_VLD_PROC_STAT),
-		peek, readl(vld + 0x0fc));
+	readl(vld + MP4_VLD_PEEK);
+
+	return 0;
+}
+
+/*
+ * Consume the header bits through the GetBits port: a read of VLD+4*n takes
+ * n bits. Each read waits for the bits processor and follows a peek.
+ */
+static int mp4_skip_bits(struct vdec_mpeg4_inst *inst, unsigned int bits)
+{
+	void __iomem *vld = inst->reg_base.vld;
+
+	while (bits) {
+		unsigned int n = min(bits, 24U);
+
+		if (!mp4_wait_bit0(vld, MP4_VLD_PROC_STAT, 200)) {
+			mtk_vdec_err(inst->ctx, "MPEG-4 reader busy, %u bits left", bits);
+			return -EIO;
+		}
+		readl(vld + MP4_VLD_PEEK);
+		readl(vld + (n << 2));
+		bits -= n;
+	}
+
 	return 0;
 }
 
@@ -865,10 +691,8 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	void __iomem *vld = inst->reg_base.vld;
 	unsigned int sram_sz = ((inst->mb_cnt + 0x7f) >> 1) & 0x7fffffc0;
 	dma_addr_t work = inst->work_buf.dma_addr;
-	u32 base = (u32)inst->bs_buf.dma_addr + inst->bs_off;
+	u32 base = (u32)inst->bs_buf.dma_addr;
 	u32 len = bs->size;
-	unsigned int resume = 0;
-	unsigned int try, i;
 	u32 val;
 	int ret;
 
@@ -894,8 +718,7 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x2d4, (u32)work);
 	mp4_w(inst, vld, 0x2d8, (u32)(work + sram_sz));
 	mp4_w(inst, vld, 0x2dc, 0x06000000 | (sram_sz >> 4));
-	if (!mp4_no1fc)
-		mp4_w(inst, vld, 0x1fc, inst->h263 ? 0x21 : 0x31);
+	mp4_w(inst, vld, 0x1fc, inst->h263 ? 0x21 : 0x31);
 	mp4_rmw(inst, vld, 0x2f8, inst->h263 ? 0x840 : 0, 0xfffff7bf);
 	if (inst->h263)
 		mp4_rmw(inst, vld, 0x2f4, 0, 0xffefffff);
@@ -903,135 +726,20 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x308, inst->mb_cnt << 16);
 	mp4_w(inst, vld, 0x30c, inst->mb_cnt | (inst->mb_cnt << 16));
 	mp4_w(inst, vld, 0x2e8, 0x00000000);
-	/* The vendor's descriptor here is a plain store; ours kept the rest. */
-	if (mp4_t4)
-		mp4_w(inst, vld, 0x1d0, 0x00000100);
-	else
-		mp4_rmw(inst, vld, 0x1d0, 0x00000100, 0xffffffff);
+	mp4_w(inst, vld, 0x1d0, 0x00000100);
 
 	/*
-	 * The header is parsed in software, so the window has to be
-	 * fast-forwarded by hand: whole 64-byte units move the base, the
-	 * remainder is drained below.
+	 * Whole 64-byte units of header move the window base; the remainder
+	 * is consumed through the reader, as the vendor does.
 	 */
-	if (mp4_bitresume) {
-		unsigned int units = inst->hdr_bits >> 9;
+	base += (inst->hdr_bits >> 9) * 64;
+	len -= (inst->hdr_bits >> 9) * 64;
+	ret = mp4_init_bs(inst, base, len);
+	if (!ret)
+		ret = mp4_skip_bits(inst, inst->hdr_bits & 0x1ff);
+	if (ret)
+		return ret;
 
-		resume = inst->hdr_bits & 0x1ff;
-		base += units * 64;
-		len -= units * 64;
-	}
-
-	if (mp4_t4) {
-		ret = mp4_init_bs_vendor(inst, base, len);
-		if (ret)
-			return ret;
-		goto shifted;
-	}
-
-	/* The bitstream controller is configured before the window moves. */
-	mp4_w(inst, vld, MP4_VLD_BS_CON, MP4_VLD_BS_CON_VAL);
-
-	/*
-	 * A fetch still in flight from the last picture has to drain before the
-	 * window moves; bit 15 of PROC_STAT says one is. Quiet and time-bounded.
-	 */
-	if (readl(vld + MP4_VLD_PROC_STAT) & 0x8000)
-		mp4_wait_bit0(vld, MP4_VLD_PROC_STAT, 200);
-
-	/* Barrel-shifter window, in both unit scales; +0x240 is the margin. */
-	mp4_w(inst, vld, 0x110, mp4_r(inst, vld, 0x110) | 1);
-	mp4_w(inst, vld, 0x0b4, base >> 6);
-	mp4_w(inst, vld, 0x0b8, ((base + len) >> 6) + 9);
-
-	mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000001);
-
-	if (mp4_skipfetch && (mp4_r(inst, vld, MP4_VLD_FETCH_STAT) & 1))
-		goto armed;
-
-	/*
-	 * The vendor re-arms this engine up to five times before abandoning
-	 * the picture, and its success test is both halves: the fetch ready
-	 * bit and the bits processor back at NOP. Only the window base, the
-	 * reset and the fetch are retried; the 64-byte-unit pair is not.
-	 */
-	for (try = 0; try < MP4_FETCH_TRIES; try++) {
-		/* Written twice, as the vendor's own barrel-shifter init does. */
-		mp4_w(inst, vld, 0x0b0, base);
-		mp4_w(inst, vld, 0x0b0, base);
-		mp4_w(inst, vld, 0x110, base + len + 0x240);
-		for (i = 0; i < (mp4_srst5 ? 5 : 1); i++)
-			mp4_w(inst, vld, MP4_VLD_SRST, 0x00000100);
-		mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
-		mp4_w(inst, vld, 0x0cc, 0x00000000);
-		mp4_w(inst, vld, 0x1d0, 0x00000100);
-		vld_dump(vld, "MP4-pre ");
-		mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_INIT);
-		vld_dump(vld, "MP4-post");
-
-		/*
-		 * Bounded in time, not in iterations: this runs up to five
-		 * times a picture, and a spin measured in iterations outlasts
-		 * the hardware watchdog over a clip.
-		 */
-		/*
-		 * The fetch ready bit is the vendor's success test and the
-		 * only one that holds here. The bits processor is reported
-		 * beside it but not waited on: issuing the shift inside this
-		 * loop to chase NOP de-arms the engine again.
-		 */
-		if (mp4_wait_bit0(vld, MP4_VLD_FETCH_STAT, MP4_FETCH_WAIT_US))
-			break;
-	}
-
-	if (try == MP4_FETCH_TRIES) {
-		mtk_vdec_err(inst->ctx,
-			     "MPEG-4 fetch never completed: stat=0x%08x proc=0x%08x",
-			     readl(vld + MP4_VLD_FETCH_STAT),
-			     readl(vld + MP4_VLD_PROC_STAT));
-		mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
-		return -EIO;
-	}
-armed:
-	pr_info("XDMP4 fetch armed after %u attempt(s), stat=0x%08x proc=0x%08x\n",
-		try + 1, readl(vld + MP4_VLD_FETCH_STAT),
-		readl(vld + MP4_VLD_PROC_STAT));
-	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_SHIFT);
-	pr_info("XDMP4 after shift, stat=0x%08x proc=0x%08x\n",
-		readl(vld + MP4_VLD_FETCH_STAT),
-		readl(vld + MP4_VLD_PROC_STAT));
-	if (mp4_peek)
-		pr_info("XDMP4 peek=0x%08x rptr=0x%08x\n", readl(vld + 0x0f0),
-			readl(vld + 0x0fc));
-shifted:
-	/*
-	 * VLD+0x04..0x80 is the destructive GetBits port: a read at +4*n
-	 * consumes n bits. That side effect is the whole point here. Read it
-	 * exactly this many times and never from a register dump.
-	 */
-	/*
-	 * Each consume waits for the bits processor at NOP and is preceded by
-	 * the vendor's non-destructive peek; an unguarded read hangs the SoC.
-	 */
-	while (resume) {
-		unsigned int n = min(resume, 24U);
-
-		if (!mp4_wait_bit0(vld, MP4_VLD_PROC_STAT, 200)) {
-			mtk_vdec_err(inst->ctx, "MPEG-4 resume: not at NOP, %u bits left proc=0x%08x",
-				     resume, readl(vld + MP4_VLD_PROC_STAT));
-			break;
-		}
-		readl(vld + 0x0f0);
-		readl(vld + (n << 2));
-		resume -= n;
-	}
-	if (mp4_bitresume)
-		pr_info("XDMP4 resumed to bit %u, rptr=0x%08x proc=0x%08x\n",
-			inst->hdr_bits, readl(vld + 0x0fc),
-			readl(vld + MP4_VLD_PROC_STAT));
-	vld_dump(vld, "MP4-shft");
-	if (!mp4_t4)
-		mp4_w(inst, inst->reg_base.ad, MP4_AD_BS_GATE, 0x00000000);
 	mp4_w(inst, vld, 0x1cc, 0x00000001);
 	mp4_w(inst, vld, 0x1cc, 0x00000000);
 	mp4_w(inst, vld, 0x1d0, 0x00000001);
@@ -1077,6 +785,8 @@ static void mp4_write_init_regs(struct vdec_mpeg4_inst *inst)
 	mp4_w(inst, inst->reg_base.vld, MP4_VLD_SRST, 0x00000000);
 	mp4_sys_w(inst, MP4_SYS_CKEN, 0x00000001);
 	mp4_w(inst, misc, MP4_MISC_DCM_CON, 0x00000001);
+	/* Another codec's session can leave the hardware break asserted. */
+	mp4_w(inst, misc, MP4_MISC_BREAK, 0x00000000);
 }
 
 /*
@@ -1095,7 +805,7 @@ static void mp4_mc_sram_walk(struct vdec_mpeg4_inst *inst)
 
 	for (i = 0; i < sram_sz / 4; i++) {
 		mp4_w(inst, mc, MP4_MC_SRAM_ADDR, MP4_MC_SRAM_BASE + i);
-		dst[i] = mp4_r(inst, mc, MP4_MC_SRAM_DATA);
+		dst[i] = readl(mc + MP4_MC_SRAM_DATA);
 	}
 }
 
@@ -1103,14 +813,6 @@ static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
 {
 	struct vdec_mpeg4_inst *inst;
 	int ret;
-
-	/*
-	 * XDPLUS-DEBUG: low addresses were suspected and are ruled out -- the
-	 * block refuses identically with every buffer under 256 MB. ⚠ This
-	 * mask is on the shared platform device, so it would constrain HEVC
-	 * too; it stays only while this path is under investigation.
-	 */
-	dma_set_mask_and_coherent(&ctx->dev->plat_dev->dev, DMA_BIT_MASK(28));
 
 	inst = kzalloc(sizeof(*inst), GFP_KERNEL);
 	if (!inst)
@@ -1132,26 +834,7 @@ static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
 	return 0;
 }
 
-
 #define MP4_BS_SLACK	0x300
-/*
- * The fetch engine may prefetch a fixed burst before it asserts
- * VDEC_INI_FETCH_RDY, so a window only as long as the picture never lets it
- * finish. HEVC's, which does arm, is a megabyte.
- */
-#define MP4_BS_MIN_SIZE	(1024 * 1024)
-
-/*
- * The vendor feeds each picture from the next buffer of a ring, so no two
- * consecutive fetches share a base. Module-wide, so it spans sessions too.
- */
-#define MP4_BS_RING	8
-#define MP4_BS_STEP	0x1000
-static unsigned int mp4_bs_seq;
-
-static bool mp4_bigbs;
-module_param_named(mp4_bigbs, mp4_bigbs, bool, 0644);
-MODULE_PARM_DESC(mp4_bigbs, "size the bitstream buffer like HEVC's, at least 1 MiB");
 
 /*
  * Copy the bitstream where the hardware expects it. The slack past the end is
@@ -1165,13 +848,6 @@ static int mp4_stage_bitstream(struct vdec_mpeg4_inst *inst,
 	size_t want = bs->size + MP4_BS_SLACK;
 	int ret;
 
-	if (mp4_bigbs)
-		want = max_t(size_t, want, MP4_BS_MIN_SIZE);
-	if (mp4_bsring)
-		want += MP4_BS_RING * MP4_BS_STEP;
-	inst->bs_off = mp4_bsring ?
-		(mp4_bs_seq++ % MP4_BS_RING) * MP4_BS_STEP : 0;
-
 	if (inst->bs_buf.va && inst->bs_buf.size < want) {
 		mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
 		inst->bs_buf.va = NULL;
@@ -1183,86 +859,66 @@ static int mp4_stage_bitstream(struct vdec_mpeg4_inst *inst,
 			return ret;
 	}
 
-	memcpy(inst->bs_buf.va + inst->bs_off, bs->va, bs->size);
-	memset(inst->bs_buf.va + inst->bs_off + bs->size, 0, MP4_BS_SLACK);
+	memcpy(inst->bs_buf.va, bs->va, bs->size);
+	memset(inst->bs_buf.va + bs->size, 0, MP4_BS_SLACK);
 	return 0;
 }
 
-/* Trigger-time and done-time state, for bring-up only. */
-static void mp4_log_state(struct vdec_mpeg4_inst *inst, const char *when)
-{
-	unsigned int cg = 0;
-
-	regmap_read(inst->ctx->dev->vdecsys_regmap, MP4_SYS_CG, &cg);
-	/* isr: the last status the shared handler saw, 0 if it never ran. */
-	mtk_v4l2_vdec_err(inst->ctx,
-			  "mp4 %s frm=%u cg=0x%08x irq=0x%08x brk=0x%08x isr=0x%08x cond=%d",
-			  when, inst->frm_cnt, cg,
-			  mp4_r(inst, inst->reg_base.misc, MP4_MISC_IRQ_CFG),
-			  mp4_r(inst, inst->reg_base.misc, MP4_MISC_BREAK_STAT),
-			  inst->ctx->irq_status, inst->ctx->int_cond[MTK_VDEC_CORE]);
-}
-
 /*
- * Completion, read rather than waited for: this block raises bit 12 of the
- * interrupt status and the shared handler tests bit 16, so no interrupt ever
- * arrives. 60 ms is well past a 1080p picture's decode time.
+ * Done is bit 16 of the interrupt status, which the shared handler takes and
+ * acknowledges; bit 12 is set from the trigger on and means nothing.
  */
 static bool mp4_wait_done(struct vdec_mpeg4_inst *inst)
 {
-	/* Bit 16 is the vendor ISR's test, and the shared handler acks it. */
-	u32 mask = MP4_MISC_IRQ_DONE | (mp4_done16 ? MP4_MISC_IRQ_DEC_OK : 0);
 	unsigned int i;
 
-	for (i = 0; i < 60; i++) {
-		if (mp4_done16 && READ_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE]))
+	for (i = 0; i < 100; i++) {
+		if (READ_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE]) ||
+		    readl(inst->reg_base.misc + MP4_MISC_IRQ_CFG) &
+		    MP4_MISC_IRQ_DEC_OK)
 			return true;
-		if (readl(inst->reg_base.misc + MP4_MISC_IRQ_CFG) & mask) {
-			/*
-			 * Nothing clears this latch otherwise, so the next
-			 * picture's wait returns on this one's result.
-			 */
-			if (mp4_irqack) {
-				void __iomem *m = inst->reg_base.misc;
-				u32 v = readl(m + MP4_MISC_IRQ_CFG);
-
-				writel(v | 0x11, m + MP4_MISC_IRQ_CFG);
-				writel((v | 0x11) & ~0x10U, m + MP4_MISC_IRQ_CFG);
-			}
-			return true;
-		}
-		udelay(1000);
+		usleep_range(1000, 1100);
 	}
 
 	return false;
 }
 
 /*
- * The vendor's hardware break, issued only when the block is still marked
- * running after the wait. The 20 ms cap on the status poll is the vendor's.
+ * The vendor's hardware break after every picture. The break must also be
+ * released, or the next picture's fetch never arms.
  */
-static void mp4_break_hw(struct vdec_mpeg4_inst *inst, bool force)
+static void mp4_break_hw(struct vdec_mpeg4_inst *inst)
 {
-	unsigned int cg = 0, i;
-	u32 st = 0;
-
-	regmap_read(inst->ctx->dev->vdecsys_regmap, MP4_SYS_CG, &cg);
-	if (!force && !(cg & MP4_SYS_CG_ACTIVE))
-		return;
+	unsigned int i;
 
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_BREAK, 0x00000001);
 	for (i = 0; i < 20; i++) {
-		st = readl(inst->reg_base.misc + MP4_MISC_BREAK_STAT);
-		if ((st & MP4_MISC_BREAK_DONE) == MP4_MISC_BREAK_DONE)
+		if ((readl(inst->reg_base.misc + MP4_MISC_BREAK_STAT) &
+		     MP4_MISC_BREAK_DONE) == MP4_MISC_BREAK_DONE)
 			break;
 		udelay(1000);
 	}
-	pr_info("XDMP4 break frm=%u cg=0x%08x force=%d stat=0x%08x after %u ms\n",
-		inst->frm_cnt, cg, force, st, i);
 	if (i == 20)
 		mtk_vdec_err(inst->ctx, "MPEG-4 HW break did not complete");
-	if (mp4_brkclr)
-		mp4_w(inst, inst->reg_base.misc, MP4_MISC_BREAK, 0x00000000);
+	mp4_w(inst, inst->reg_base.misc, MP4_MISC_BREAK, 0x00000000);
+}
+
+/* Handing one buffer back twice corrupts the layer's buffer list. */
+static void mp4_push_free(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
+{
+	unsigned int next = (inst->free_tail + 1) % ARRAY_SIZE(inst->free_q);
+	unsigned int i;
+
+	if (!fb || next == inst->free_head)
+		return;
+	for (i = inst->free_head; i != inst->free_tail;
+	     i = (i + 1) % ARRAY_SIZE(inst->free_q))
+		if (inst->free_q[i] == fb)
+			return;
+
+	fb->status |= FB_ST_FREE;
+	inst->free_q[inst->free_tail] = fb;
+	inst->free_tail = next;
 }
 
 static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
@@ -1278,14 +934,13 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (!bs)
 		return 0;
 
-	mtk_v4l2_vdec_dbg(2, inst->ctx,
-			  "bs dma=0x%llx sz=0x%zx  fb y=0x%llx c=0x%llx",
-			  (u64)bs->dma_addr, (size_t)bs->size,
-			  fb ? (u64)fb->base_y.dma_addr : 0,
-			  fb ? (u64)fb->base_c.dma_addr : 0);
-
 	ret = mp4_parse_header(inst, bs);
+	if (ret == -ENODATA) {
+		mp4_push_free(inst, fb);
+		return 0;
+	}
 	if (ret) {
+		mp4_push_free(inst, fb);
 		mtk_vdec_err(inst->ctx, "MPEG-4 header parse failed (%d)", ret);
 		return ret;
 	}
@@ -1300,10 +955,12 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			return 0;
 	}
 
-	if (!fb || !hdr->coded)
+	if (!fb || !hdr->coded) {
+		mp4_push_free(inst, fb);
 		return 0;
+	}
 
-	/* After the allocation, which frees bs_buf: staging first lost it. */
+	/* After the allocation, which frees bs_buf. */
 	ret = mp4_stage_bitstream(inst, bs);
 	if (ret)
 		return ret;
@@ -1311,23 +968,6 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	/* The reference slot rotates once per decoded picture. */
 	inst->ref_slot ^= 1;
 
-	pr_info("XDMP4 === frame %u start ===\n", inst->frm_cnt);
-	/* XDPLUS-DEBUG: what the last picture or session left behind. Quiet. */
-	if (inst->frm_cnt < 3) {
-		unsigned int cg = 0;
-
-		regmap_read(inst->ctx->dev->vdecsys_regmap, MP4_SYS_CG, &cg);
-		pr_info("XDMP4 pre frm=%u cg=0x%08x a4=0x%08x brk=0x%08x/0x%08x fetch=0x%08x proc=0x%08x bs=0x%08x\n",
-			inst->frm_cnt, cg,
-			readl(inst->reg_base.misc + MP4_MISC_IRQ_CFG),
-			readl(inst->reg_base.misc + MP4_MISC_BREAK),
-			readl(inst->reg_base.misc + MP4_MISC_BREAK_STAT),
-			readl(inst->reg_base.vld + MP4_VLD_FETCH_STAT),
-			readl(inst->reg_base.vld + MP4_VLD_PROC_STAT),
-			(u32)inst->bs_buf.dma_addr + inst->bs_off);
-	}
-	if (mp4_brkopen && inst->frm_cnt == 0)
-		mp4_break_hw(inst, true);
 	inst->ctx->irq_status = 0;
 	WRITE_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE], 0);
 	mp4_w(inst, inst->reg_base.vld, MP4_VLD_SRST, 0x00000101);
@@ -1338,100 +978,31 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	/* The last write of the VLD program is the decode trigger. */
 	ret = mp4_write_vld_window(inst, bs);
-	if (ret)
+	if (ret) {
+		mp4_break_hw(inst);
+		mp4_push_free(inst, fb);
 		return ret;
-
-	/* XDPLUS-DEBUG: what moves in the block across the trigger. */
-	if (inst->frm_cnt < 2) {
-		unsigned int i;
-
-		for (i = 0; i < ARRAY_SIZE(mp4_snap_vld); i++)
-			inst->snap_vld[i] = mp4_r(inst, inst->reg_base.vld,
-						  mp4_snap_vld[i]);
-		for (i = 0; i < ARRAY_SIZE(mp4_snap_mc); i++)
-			inst->snap_mc[i] = mp4_r(inst, inst->reg_base.mc,
-						 mp4_snap_mc[i]);
 	}
 
+	/* A picture that never completes is still handed out, as concealment. */
+	if (!mp4_wait_done(inst)) {
+		mtk_vdec_err(inst->ctx, "MPEG-4 decode timeout");
+		ret = -ETIMEDOUT;
+	}
 
-	if (inst->frm_cnt == 0)
-		mp4_log_state(inst, "trigger");
-
-	/*
-	 * This block signals done on bit 12 of the interrupt status, not the
-	 * bit 16 the shared handler tests, so the interrupt never arrives and
-	 * the status register is the only thing that knows.
-	 */
-	if (!mp4_wait_done(inst))
-		mp4_log_state(inst, "timeout");
-	else if (inst->frm_cnt == 0)
-		mp4_log_state(inst, "done");
-	vld_dump(inst->reg_base.vld, "MP4-done");
-
-	/*
-	 * Post-decode: re-arm the block, then read back the motion-vector
-	 * state the hardware just produced. P pictures only.
-	 */
+	/* Post-decode: re-arm the block, then read back the P-picture MV state. */
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
 	mp4_sys_w(inst, MP4_SYS_CG, 0x00000001);
 
-	if (hdr->pic_type == MP4_PIC_P)
+	if (!ret && hdr->pic_type == MP4_PIC_P)
 		mp4_mc_sram_walk(inst);
 
-	/* XDPLUS-DEBUG: which registers moved across the decode. */
-	if (inst->frm_cnt < 2) {
-		unsigned int i;
-
-		for (i = 0; i < ARRAY_SIZE(mp4_snap_vld); i++) {
-			u32 v = readl(inst->reg_base.vld + mp4_snap_vld[i]);
-
-			if (v != inst->snap_vld[i])
-				pr_info("XDMP4 moved VLD+0x%03x 0x%08x -> 0x%08x\n",
-					mp4_snap_vld[i], inst->snap_vld[i], v);
-		}
-		for (i = 0; i < ARRAY_SIZE(mp4_snap_mc); i++) {
-			u32 m = readl(inst->reg_base.mc + mp4_snap_mc[i]);
-
-			if (m != inst->snap_mc[i])
-				pr_info("XDMP4 moved MC +0x%03x 0x%08x -> 0x%08x\n",
-					mp4_snap_mc[i], inst->snap_mc[i], m);
-		}
-	}
-
-	/* XDPLUS-DEBUG: did the block write anything, and where? */
-	if (inst->frm_cnt < 3) {
-		unsigned int i, j, n;
-		const u8 *p;
-
-		for (i = 0; i < MP4_MAX_FB; i++) {
-			p = inst->frm_buf[i].va;
-			for (j = 0, n = 0; p && j < inst->frm_buf[i].size; j++)
-				n += !!p[j];
-			pr_info("XDMP4 frm%u nonzero=%u/%zu\n", i, n,
-				inst->frm_buf[i].size);
-		}
-		/*
-		 * The vendor ISR's macroblock readout is MC+0x28/0x2c.
-		 * VLDTOP+0x28 is VLD+0x828, the DCAC base this driver writes.
-		 */
-		pr_info("XDMP4 mbxy MC+0x28=0x%08x +0x2c=0x%08x, want %ux%u\n",
-			mp4_r(inst, inst->reg_base.mc, 0x28),
-			mp4_r(inst, inst->reg_base.mc, 0x2c),
-			inst->mb_w - 1, inst->mb_h - 1);
-
-		p = fb->base_y.va;
-		for (j = 0, n = 0; p && j < 987008; j++)
-			n += !!p[j];
-		pr_info("XDMP4 out nonzero=%u\n", n);
-	}
-
-	mp4_break_hw(inst, mp4_brk);
-
-	pr_info("XDMP4 === frame %u end ===\n", inst->frm_cnt);
-	inst->frm_cnt++;
+	mp4_break_hw(inst);
+	fb->status |= FB_ST_DISPLAY;
 	inst->disp_fb = fb;
+	mp4_push_free(inst, fb);
 
 	return 0;
 }
@@ -1455,6 +1026,11 @@ static int vdec_mpeg4_get_param(void *h_vdec, enum vdec_get_param_type type,
 	/* References live in this decoder's own buffers, never the client's. */
 	case GET_PARAM_FREE_FRAME_BUFFER:
 		*(struct vdec_fb **)out = NULL;
+		if (inst->free_head != inst->free_tail) {
+			*(struct vdec_fb **)out = inst->free_q[inst->free_head];
+			inst->free_head = (inst->free_head + 1) %
+					  ARRAY_SIZE(inst->free_q);
+		}
 		break;
 
 	case GET_PARAM_PIC_INFO:
