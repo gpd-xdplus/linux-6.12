@@ -23,6 +23,7 @@
  * type 0, which no capture has exercised.
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
@@ -679,6 +680,7 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 			     struct mtk_vcodec_mem *bs,
 			     struct venc_done_result *result)
 {
+	struct device *dev;
 	bool with_hdr;
 	u32 off, hdr, bytes, sc;
 	u8 *p;
@@ -687,8 +689,11 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 	hevce_plan_frame(inst);
 	with_hdr = inst->prepend_hdr || (inst->idr && inst->frame);
 	hdr = with_hdr ? inst->hdr_len : 0;
-	/* One spare byte to widen a 3-byte start code, as the vendor does. */
-	off = ALIGN(hdr + 1, 16);
+	/*
+	 * The engine drops the low bits of +0x064 and writes from the 128-byte
+	 * boundary below; one spare byte widens a 3-byte start code.
+	 */
+	off = hdr ? ALIGN(hdr + 1, 128) : 0;
 	if (!bs->va || bs->size <= off + SZ_1K)
 		return -EINVAL;
 
@@ -696,7 +701,12 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 	if (ret)
 		return ret;
 
+	/* The capture buffer is non-coherent: see the engine's bytes, then publish ours. */
+	dev = &inst->ctx->dev->plat_dev->dev;
+	dma_sync_single_for_cpu(dev, bs->dma_addr, off + bytes, DMA_FROM_DEVICE);
 	p = bs->va;
+	if (hevce_trace)
+		pr_info("XDHEVCE bs +%u: %*ph\n", off, 16, p + off);
 	sc = hevce_start_code_len(p + off, bytes) == 3;
 	memmove(p + hdr + sc, p + off, bytes);
 	if (sc)
@@ -704,6 +714,7 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 	if (with_hdr)
 		memcpy(p, inst->hdr, hdr);
 	inst->prepend_hdr = false;
+	dma_sync_single_for_device(dev, bs->dma_addr, hdr + sc + bytes, DMA_TO_DEVICE);
 
 	result->bs_size = hdr + sc + bytes;
 	result->is_key_frm = inst->key;
@@ -905,10 +916,14 @@ static int hevc_enc_set_param(void *handle, enum venc_set_param_type type,
 		if (p->gop_size || p->intra_period) {
 			u32 period = p->gop_size ? p->gop_size : p->intra_period;
 
-			inst->intra_period = min_t(u32, period, HEVCE_MAX_INTRA_PERIOD);
-			inst->idr_period = inst->intra_period;
+			period = min_t(u32, period, HEVCE_MAX_INTRA_PERIOD);
+			/* The core re-sends an unchanged period mid-stream. */
+			if (period != inst->intra_period) {
+				inst->intra_period = period;
+				inst->idr_period = period;
+				inst->frame = 0;
+			}
 		}
-		inst->frame = 0;
 		return 0;
 	default:
 		return 0;
