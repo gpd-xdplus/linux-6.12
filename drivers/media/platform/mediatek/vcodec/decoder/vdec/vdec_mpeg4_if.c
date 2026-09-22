@@ -945,15 +945,16 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	int ret;
 
 	*res_chg = false;
-	mtk_v4l2_vdec_err(inst->ctx,
-			  "bs dma=0x%llx sz=0x%zx  fb y=0x%llx c=0x%llx",
-			  (u64)bs->dma_addr, (size_t)bs->size,
-			  fb ? (u64)fb->base_y.dma_addr : 0,
-			  fb ? (u64)fb->base_c.dma_addr : 0);
 
 	/* bs NULL means flush; nothing is queued behind this decoder. */
 	if (!bs)
 		return 0;
+
+	mtk_v4l2_vdec_dbg(2, inst->ctx,
+			  "bs dma=0x%llx sz=0x%zx  fb y=0x%llx c=0x%llx",
+			  (u64)bs->dma_addr, (size_t)bs->size,
+			  fb ? (u64)fb->base_y.dma_addr : 0,
+			  fb ? (u64)fb->base_c.dma_addr : 0);
 
 	ret = mp4_stage_bitstream(inst, bs);
 	if (ret)
