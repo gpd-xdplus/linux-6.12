@@ -535,6 +535,25 @@ static bool hevc_diag;
 module_param_named(hevc_diag, hevc_diag, bool, 0644);
 MODULE_PARM_DESC(hevc_diag, "log HEVC per-picture DPB and reference state");
 
+/*
+ * XDPLUS-DEBUG: the whole VLD window either side of the fetch, for comparing
+ * a codec whose fetch arms against one whose does not.
+ * Reading below +0x84 consumes bitstream through the GetBits port; start above it.
+ */
+static void vld_dump(void __iomem *vld, const char *tag)
+{
+	unsigned int r;
+
+	for (r = 0x84; r < 0x400; r += 32) {
+		pr_info("XDVLD %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			tag, r,
+			readl(vld + r), readl(vld + r + 4),
+			readl(vld + r + 8), readl(vld + r + 12),
+			readl(vld + r + 16), readl(vld + r + 20),
+			readl(vld + r + 24), readl(vld + r + 28));
+	}
+}
+
 static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 {
 	void __iomem *vld = inst->reg_base.vld;
@@ -553,7 +572,11 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 	hevc_w(vld, HEVC_VLD_BS_END, end & ~0x3fU);
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000100);
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000000);
+	if (hevc_diag)
+		vld_dump(vld, "HEV-pre ");
 	hevc_w(vld, HEVC_VLD_FETCH, HEVC_VLD_FETCH_INIT);
+	if (hevc_diag)
+		vld_dump(vld, "HEV-post");
 
 	if (hevc_diag)
 		pr_info("XDHEVCBS pre  stat=0x%08x proc=0x%08x con=0x%08x\n",
@@ -741,18 +764,43 @@ static bool hevc_is_complete(struct vdec_hevc_inst *inst)
 	       (xy >> 16) >= inst->hdr.ctb_rows - 1;
 }
 
-/* Poll the CTB counter until the picture is finished, or give up. */
+/*
+ * Poll the CTB counter until the picture is finished, or give up.
+ *
+ * The counter reaching the bottom-right CTB says that CTB has been started,
+ * not that its reconstruction has reached memory. Waiting for the block to go
+ * idle as well is what keeps the last CTB rows from coming back stale.
+ */
 static bool hevc_wait_complete(struct vdec_hevc_inst *inst)
 {
-	unsigned int i;
+	unsigned int i, settle;
+	bool done = false;
 
 	for (i = 0; i < 200; i++) {
-		if (hevc_is_complete(inst))
-			return true;
+		if (hevc_is_complete(inst)) {
+			done = true;
+			break;
+		}
 		udelay(500);
 	}
 
-	return false;
+	if (!done)
+		return false;
+
+	for (settle = 0; settle < 2000; settle++) {
+		u32 cg = 0;
+
+		regmap_read(inst->ctx->dev->vdecsys_regmap, HEVC_SYS_CG, &cg);
+		if (!(cg & HEVC_SYS_CG_ACTIVE))
+			break;
+		udelay(10);
+	}
+
+	if (hevc_diag)
+		pr_info("XDHEVC d%u ctb_polls=%u settle=%u\n",
+			inst->frm_cnt, i, settle);
+
+	return true;
 }
 
 /*
