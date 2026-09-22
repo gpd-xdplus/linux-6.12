@@ -996,6 +996,16 @@ static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
 
 
 #define MP4_BS_SLACK	0x300
+/*
+ * The fetch engine may prefetch a fixed burst before it asserts
+ * VDEC_INI_FETCH_RDY, so a window only as long as the picture never lets it
+ * finish. HEVC's, which does arm, is a megabyte.
+ */
+#define MP4_BS_MIN_SIZE	(1024 * 1024)
+
+static bool mp4_bigbs;
+module_param_named(mp4_bigbs, mp4_bigbs, bool, 0644);
+MODULE_PARM_DESC(mp4_bigbs, "size the bitstream buffer like HEVC's, at least 1 MiB");
 
 /*
  * Copy the bitstream where the hardware expects it. The slack past the end is
@@ -1006,14 +1016,18 @@ static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
 static int mp4_stage_bitstream(struct vdec_mpeg4_inst *inst,
 			       struct mtk_vcodec_mem *bs)
 {
+	size_t want = bs->size + MP4_BS_SLACK;
 	int ret;
 
-	if (inst->bs_buf.va && inst->bs_buf.size < bs->size + MP4_BS_SLACK) {
+	if (mp4_bigbs)
+		want = max_t(size_t, want, MP4_BS_MIN_SIZE);
+
+	if (inst->bs_buf.va && inst->bs_buf.size < want) {
 		mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
 		inst->bs_buf.va = NULL;
 	}
 	if (!inst->bs_buf.va) {
-		inst->bs_buf.size = bs->size + MP4_BS_SLACK;
+		inst->bs_buf.size = want;
 		ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->bs_buf);
 		if (ret)
 			return ret;
