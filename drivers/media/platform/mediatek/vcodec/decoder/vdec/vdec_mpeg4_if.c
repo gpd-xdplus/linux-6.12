@@ -716,6 +716,32 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 #define MP4_VLD_BS_CON_VAL	0x10000000
 #define MP4_AD_BS_GATE		0x28c
 
+/*
+ * XDPLUS-DEBUG: the whole VLD window either side of the fetch, for comparing
+ * a codec whose fetch arms against one whose does not.
+ * Reading below +0x84 consumes bitstream through the GetBits port; start above it.
+ */
+static bool mp4_vlddump;
+module_param_named(mp4_vlddump, mp4_vlddump, bool, 0644);
+MODULE_PARM_DESC(mp4_vlddump, "dump the shared VLD window either side of the fetch");
+
+static void vld_dump(void __iomem *vld, const char *tag)
+{
+	unsigned int r;
+
+	if (!mp4_vlddump)
+		return;
+
+	for (r = 0x84; r < 0x400; r += 32) {
+		pr_info("XDVLD %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			tag, r,
+			readl(vld + r), readl(vld + r + 4),
+			readl(vld + r + 8), readl(vld + r + 12),
+			readl(vld + r + 16), readl(vld + r + 20),
+			readl(vld + r + 24), readl(vld + r + 28));
+	}
+}
+
 static bool mp4_poll_bit0(struct vdec_mpeg4_inst *inst, void __iomem *base,
 			  unsigned int reg, unsigned int limit)
 {
@@ -798,7 +824,9 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, MP4_VLD_SRST, 0x00000000);
 	mp4_w(inst, vld, 0x0cc, 0x00000000);
 	mp4_w(inst, vld, 0x1d0, 0x00000100);
+	vld_dump(vld, "MP4-pre ");
 	mp4_w(inst, vld, MP4_VLD_FETCH, MP4_VLD_FETCH_INIT);
+	vld_dump(vld, "MP4-post");
 	/*
 	 * Nothing may read the barrel shifter until the fetch lands: an early
 	 * read never returns and the watchdog then resets the SoC.
