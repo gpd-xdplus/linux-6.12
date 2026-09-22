@@ -11,19 +11,21 @@
  *   frame:    reset, sequence block, frame block, buffers, mode select,
  *             job enable, start, wait, read length, clear, job disable
  *
- * Scope is the vendor's fixed-QP mode (rate control off): the RC processing
- * unit is never enabled, so its microcode and state buffers (+0x08c, +0x090)
- * are not needed and the QP in +0x004 is what the frame is coded at. Rate
- * control would slot in as an rc_hw flag in hevce_mode_sel(), the two buffer
- * writes in hevce_encode_frame() and a governor after the length readback.
+ * Rate control runs in the engine's RC processing unit, which needs the
+ * vendor's microcode (firmware venc_hevc_rc.bin, carved from libvcodecdrv.so)
+ * at +0x08c and a state buffer at +0x090; the AP only moves the max-QP bound
+ * as the vendor's governor does. Without the firmware, or with frame RC off,
+ * the frame is coded at the fixed QP in +0x004.
  *
- * Compressed reference (UFO) and the NBM mode are off. Input is the three
+ * The source pitch is whole 32-pixel CTBs; other sizes are cropped by the
+ * SPS conformance window. Compressed reference (UFO) and the NBM mode are off. Input is the three
  * plane 4:2:0 layout the vendor used (YUV420M, YVU420M with the chroma
  * addresses swapped); two-plane NV12M is accepted as the vendor's scan
  * type 0, which no capture has exercised.
  */
 
 #include <linux/dma-mapping.h>
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
@@ -67,6 +69,8 @@
 #define HEVCE_REF_C		0x080
 #define HEVCE_MV_OUT		0x084
 #define HEVCE_MV_IN		0x088
+#define HEVCE_RC_CODE		0x08c
+#define HEVCE_RC_INFO		0x090
 #define HEVCE_SRC_V		0x094
 #define HEVCE_BS_BYTES		0x098
 #define HEVCE_IRQ_EN		0x0a4
@@ -101,6 +105,16 @@
 #define HEVCE_DEFAULT_MAX_QP	38
 #define HEVCE_DEFAULT_MIN_QP	8
 
+#define HEVCE_RC_FW		"mediatek/mt8173/venc_hevc_rc.bin"
+#define HEVCE_RC_FW_SIZE	0x4040
+#define HEVCE_RC_INFO_SIZE	0x400
+
+/* HEVC_BitRateAdjustment defaults (mtk.venc.hevc.* properties). */
+#define HEVCE_GOV_START		15
+#define HEVCE_GOV_TOLERANCE	55000000ULL
+#define HEVCE_GOV_QP_UPPER	51
+#define HEVCE_GOV_QP_LOWER	35
+
 /* HEVC_GetSourceScanType index: 0 two-plane, 3/4 three-plane. */
 static const u32 hevce_scan_tbl[] = { 0, 2, 4, 6, 6, 8 };
 
@@ -120,6 +134,8 @@ enum hevce_buf {
 	HEVCE_BUF_MV0,
 	HEVCE_BUF_MV1,
 	HEVCE_BUF_HDR,
+	HEVCE_BUF_RC_CODE,
+	HEVCE_BUF_RC_INFO,
 	HEVCE_BUF_MAX,
 };
 
@@ -128,6 +144,7 @@ struct venc_hevc_inst {
 	void __iomem *base;
 	struct mtk_vcodec_mem buf[HEVCE_BUF_MAX];
 	bool buf_allocated;
+	const struct firmware *rc_fw;
 
 	/* sequence parameters */
 	u32 width, height;
@@ -148,6 +165,7 @@ struct venc_hevc_inst {
 	u32 config;
 	bool preultra;
 	u32 alt_ref;
+	bool rc_hw;
 
 	/* session state */
 	bool first;
@@ -167,6 +185,10 @@ struct venc_hevc_inst {
 	u32 sao_luma, sao_chroma;
 	u32 sao_slot;
 	u32 sao_stat_l[3], sao_stat_c[3];
+
+	/* max-QP governor */
+	u32 rc_frame;
+	u32 avg_bits;
 };
 
 static void hevce_w(struct venc_hevc_inst *inst, u32 reg, u32 val)
@@ -265,10 +287,10 @@ static u32 hevce_start_code_len(const u8 *p, u32 len)
 	return 0;
 }
 
-/* general_profile_tier_level with Main tier, Main profile. */
+/* general_profile_tier_level: High tier, Main profile, as the vendor patches it. */
 static void hevce_put_ptl(struct hevce_bw *bw, u32 level)
 {
-	hevce_put(bw, 0x01, 8);
+	hevce_put(bw, 0x21, 8);
 	hevce_put(bw, 0x60000000, 32);
 	hevce_put(bw, 0, 16);
 	hevce_put(bw, 0, 32);
@@ -354,7 +376,7 @@ static u32 hevce_fix_vps(struct venc_hevc_inst *inst, u8 *out, u32 size,
 	if (rbsp[ptl] || rbsp[ptl + 1] != 0x80 || rbsp[ptl + 11])
 		mtk_venc_err(inst->ctx, "VPS PTL not the expected blank: %02x %02x %02x",
 			     rbsp[ptl], rbsp[ptl + 1], rbsp[ptl + 11]);
-	rbsp[ptl] = 0x01;
+	rbsp[ptl] = 0x21;
 	rbsp[ptl + 1] = 0x60;
 	rbsp[ptl + 11] = inst->level * 3;
 	memcpy(out, vps, sc);
@@ -503,12 +525,14 @@ static void hevce_frm(struct venc_hevc_inst *inst)
 	hevce_w(inst, HEVCE_R054, 0);
 }
 
-/* HEVC_SetHWModeSel with rate control off: frames use the header base too. */
-static void hevce_mode_sel(struct venc_hevc_inst *inst)
+/* HEVC_SetHWModeSel: without RC, frames use the header base too. */
+static void hevce_mode_sel(struct venc_hevc_inst *inst, bool frame_job)
 {
 	u32 v = 0x2000000 | 4;
 
-	v += (inst->first << 19) + 1;
+	if (frame_job && inst->rc_hw)
+		v = 0xf200004 | (inst->frame ? 0x800000 : 0x400000);
+	v += (inst->first << 19) + (inst->rc_hw << 4) + 1;
 	if (inst->preultra)
 		v += (1 << 15) + (1 << 14) + (0x1ff << 5);
 	inst->first = false;
@@ -546,6 +570,43 @@ static int hevce_wait(struct venc_hevc_inst *inst, u32 bit)
 	return 0;
 }
 
+/* HEVC_BitRateAdjustment ratio steps, 2^(k/6) as the vendor rounds them, x1e6. */
+static u32 hevce_gov_steps(u64 num, u64 den)
+{
+	static const u32 thr[] = { 1121658, 1258988, 1413132, 1586148, 1780347, 1998323 };
+	int k;
+
+	for (k = 0; k < ARRAY_SIZE(thr); k++)
+		if (num * 1000000 < den * thr[k])
+			return k + 1;
+	return 7;
+}
+
+/*
+ * HEVC_BitRateAdjustment: EMA of bits per frame against a fixed absolute
+ * tolerance, moving only the max-QP bound in +0x050.
+ */
+static void hevce_governor(struct venc_hevc_inst *inst, u32 bytes)
+{
+	u32 f = inst->rc_frame++;
+	int qp = inst->max_qp;
+	u64 rate;
+
+	if (!f) {
+		inst->avg_bits = bytes * 8;
+		return;
+	}
+	inst->avg_bits = (bytes * 8 + inst->avg_bits * 7) >> 3;
+	if (f <= HEVCE_GOV_START)
+		return;
+	rate = (u64)inst->fps * inst->avg_bits;
+	if (rate > HEVCE_GOV_TOLERANCE)
+		qp += hevce_gov_steps(rate, HEVCE_GOV_TOLERANCE);
+	else if (qp > HEVCE_GOV_QP_LOWER)
+		qp -= rate ? hevce_gov_steps(HEVCE_GOV_TOLERANCE, rate) : 7;
+	inst->max_qp = clamp(qp, HEVCE_GOV_QP_LOWER, HEVCE_GOV_QP_UPPER);
+}
+
 /* HEVC_EncodeVPS / HEVC_EncodePPS: returns the NAL length in bytes. */
 static int hevce_header_job(struct venc_hevc_inst *inst, u32 start, u32 irq,
 			    dma_addr_t iova, u32 size)
@@ -555,7 +616,7 @@ static int hevce_header_job(struct venc_hevc_inst *inst, u32 start, u32 irq,
 
 	hevce_w(inst, HEVCE_BS_SIZE, size >> 7);
 	hevce_w(inst, HEVCE_BS_ADDR, iova >> 4);
-	hevce_mode_sel(inst);
+	hevce_mode_sel(inst, false);
 	hevce_w(inst, HEVCE_IRQ_EN, HEVCE_IRQ_ALL);
 	hevce_w(inst, HEVCE_JOB_EN, 1);
 	hevce_w(inst, HEVCE_START, start);
@@ -644,8 +705,12 @@ static int hevce_encode_frame(struct venc_hevc_inst *inst,
 	hevce_w(inst, HEVCE_REF_C, b[odd ? HEVCE_BUF_REC1_C : HEVCE_BUF_REC0_C].dma_addr >> 4);
 	hevce_w(inst, HEVCE_MV_OUT, b[odd ? HEVCE_BUF_MV1 : HEVCE_BUF_MV0].dma_addr >> 4);
 	hevce_w(inst, HEVCE_MV_IN, b[odd ? HEVCE_BUF_MV0 : HEVCE_BUF_MV1].dma_addr >> 4);
+	if (inst->rc_hw) {
+		hevce_w(inst, HEVCE_RC_CODE, b[HEVCE_BUF_RC_CODE].dma_addr >> 4);
+		hevce_w(inst, HEVCE_RC_INFO, b[HEVCE_BUF_RC_INFO].dma_addr >> 4);
+	}
 	hevce_w(inst, HEVCE_IRQ_EN, HEVCE_IRQ_ALL);
-	hevce_mode_sel(inst);
+	hevce_mode_sel(inst, true);
 	hevce_w(inst, HEVCE_JOB_EN, 1);
 	hevce_w(inst, HEVCE_START, HEVCE_START_FRAME);
 	ret = hevce_wait(inst, HEVCE_IRQ_FRAME);
@@ -671,6 +736,8 @@ static int hevce_encode_frame(struct venc_hevc_inst *inst,
 			     inst->frame, *bytes, bs_size);
 		return -EIO;
 	}
+	if (inst->rc_hw)
+		hevce_governor(inst, *bytes);
 	inst->frame++;
 	return 0;
 }
@@ -778,12 +845,12 @@ static void hevce_free_bufs(struct venc_hevc_inst *inst)
 	inst->buf_allocated = false;
 }
 
-/* HEVC_AllocWorkBuf with UFO off: plain recon planes, two MV buffers. */
+/* HEVC_AllocWorkBuf with UFO off: plain recon planes, two MV buffers, RC. */
 static int hevce_alloc_bufs(struct venc_hevc_inst *inst)
 {
-	u32 rows32 = DIV_ROUND_UP(inst->height, 32);
+	u32 rows32 = inst->buf_h / 32;
 	size_t rec_y = (size_t)rows32 * inst->mb_cols * 0x200;
-	size_t mv = (size_t)rows32 * DIV_ROUND_UP(inst->width, 64) * 32;
+	size_t mv = (size_t)rows32 * DIV_ROUND_UP(inst->buf_w, 64) * 32;
 	size_t size[HEVCE_BUF_MAX] = {
 		[HEVCE_BUF_REC0_Y] = rec_y,
 		[HEVCE_BUF_REC0_C] = rec_y / 2,
@@ -792,10 +859,14 @@ static int hevce_alloc_bufs(struct venc_hevc_inst *inst)
 		[HEVCE_BUF_MV0] = mv,
 		[HEVCE_BUF_MV1] = mv,
 		[HEVCE_BUF_HDR] = 2 * HEVCE_HDR_JOB_SIZE,
+		[HEVCE_BUF_RC_CODE] = inst->rc_hw ? HEVCE_RC_FW_SIZE : 0,
+		[HEVCE_BUF_RC_INFO] = inst->rc_hw ? HEVCE_RC_INFO_SIZE : 0,
 	};
 	int i, ret;
 
 	for (i = 0; i < HEVCE_BUF_MAX; i++) {
+		if (!size[i])
+			continue;
 		inst->buf[i].size = PAGE_ALIGN(size[i]);
 		ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->buf[i]);
 		if (ret) {
@@ -804,6 +875,8 @@ static int hevce_alloc_bufs(struct venc_hevc_inst *inst)
 		}
 		memset(inst->buf[i].va, 0, inst->buf[i].size);
 	}
+	if (inst->rc_hw)
+		memcpy(inst->buf[HEVCE_BUF_RC_CODE].va, inst->rc_fw->data, HEVCE_RC_FW_SIZE);
 	inst->buf_allocated = true;
 	return 0;
 }
@@ -816,6 +889,24 @@ static u32 hevce_config(u32 w, u32 h, u32 fps)
 	if (w == 1920 && h == 1088 && fps == 60)
 		return 2;
 	return 7;
+}
+
+/* The RC microcode is the vendor's; without it, fall back to fixed QP. */
+static bool hevce_rc_available(struct venc_hevc_inst *inst)
+{
+	struct device *dev = &inst->ctx->dev->plat_dev->dev;
+
+	if (!inst->rc_fw && firmware_request_nowarn(&inst->rc_fw, HEVCE_RC_FW, dev))
+		inst->rc_fw = NULL;
+	if (inst->rc_fw && inst->rc_fw->size != HEVCE_RC_FW_SIZE) {
+		dev_warn_once(dev, "%s is %zu bytes, not %u\n", HEVCE_RC_FW,
+			      inst->rc_fw->size, HEVCE_RC_FW_SIZE);
+		release_firmware(inst->rc_fw);
+		inst->rc_fw = NULL;
+	}
+	if (!inst->rc_fw)
+		dev_warn_once(dev, "no %s: HEVC encodes at fixed QP\n", HEVCE_RC_FW);
+	return inst->rc_fw;
 }
 
 static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
@@ -870,8 +961,16 @@ static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
 	inst->intra_period = min_t(u32, period, HEVCE_MAX_INTRA_PERIOD);
 	inst->idr_period = inst->intra_period;
 	inst->qp = clamp(p->hevc_qp, 1U, 51U);
-	inst->max_qp = max_t(u32, inst->qp, HEVCE_DEFAULT_MAX_QP);
-	inst->min_qp = min_t(u32, inst->qp, HEVCE_DEFAULT_MIN_QP);
+	inst->rc_hw = p->rc_frame && inst->bitrate_kbps && hevce_rc_available(inst);
+	if (inst->rc_hw) {
+		inst->max_qp = HEVCE_DEFAULT_MAX_QP;
+		inst->min_qp = HEVCE_DEFAULT_MIN_QP;
+	} else {
+		inst->max_qp = max_t(u32, inst->qp, HEVCE_DEFAULT_MAX_QP);
+		inst->min_qp = min_t(u32, inst->qp, HEVCE_DEFAULT_MIN_QP);
+	}
+	inst->rc_frame = 0;
+	inst->avg_bits = 0;
 	inst->level = p->hevc_level;
 	inst->config = hevce_config(inst->buf_w, inst->buf_h, inst->fps);
 	inst->preultra = true;
@@ -881,9 +980,10 @@ static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
 	inst->idr_toggle = false;
 	inst->hdr_done = false;
 
-	mtk_venc_debug(ctx, "%ux%u buf %ux%u scan %u qp %u period %u fps %u level %u",
+	mtk_venc_debug(ctx, "%ux%u buf %ux%u scan %u qp %u period %u fps %u level %u rc %u kbps %u",
 		       inst->width, inst->height, inst->buf_w, inst->buf_h,
-		       inst->scan, inst->qp, inst->intra_period, inst->fps, inst->level);
+		       inst->scan, inst->qp, inst->intra_period, inst->fps, inst->level,
+		       inst->rc_hw, inst->bitrate_kbps);
 
 	if (inst->buf_allocated)
 		hevce_free_bufs(inst);
@@ -954,6 +1054,7 @@ static int hevc_enc_deinit(void *handle)
 
 	if (inst->buf_allocated)
 		hevce_free_bufs(inst);
+	release_firmware(inst->rc_fw);
 	kfree(inst);
 	return 0;
 }

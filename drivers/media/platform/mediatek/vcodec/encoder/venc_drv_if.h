@@ -78,6 +78,7 @@ enum venc_set_param_type {
  * @gop_size: group of picture size
  * @hevc_qp: HEVC fixed QP
  * @hevc_level: HEVC level times ten
+ * @rc_frame: frame-level rate control on
  */
 struct venc_enc_param {
 	enum venc_yuv_fmt input_yuv_fmt;
@@ -93,6 +94,7 @@ struct venc_enc_param {
 	unsigned int gop_size;
 	unsigned int hevc_qp;
 	unsigned int hevc_level;
+	unsigned int rc_frame;
 };
 
 /**
