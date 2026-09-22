@@ -1007,18 +1007,13 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		mp4_log_state(inst, "done");
 
 	/*
-	 * Post-decode, in the vendor's order: re-issue the three init regs, then
-	 * clock on the block, then the unconditional "VDEC HW break". The order
-	 * matches ghidra_raw/ eHalCmdProc.c case 1 and the post-WAITISR lines in
-	 * the MPEG-4 trace (119-123). MISC+0x100 = 1 is the handshake that drops
-	 * the block out of busy; without it, the next frame's VLD SRST + trigger
-	 * pair does nothing -- which is exactly what we saw before.
+	 * Post-decode: re-arm the block, then read back the motion-vector
+	 * state the hardware just produced. P pictures only.
 	 */
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_IRQ_CON, MP4_MISC_IRQ_CON_VAL);
 	mp4_sys_w(inst, MP4_SYS_CG, 0x00000001);
-	mp4_w(inst, inst->reg_base.misc, MP4_MISC_BREAK, 0x00000001);
 
 	if (hdr->pic_type == MP4_PIC_P)
 		mp4_mc_sram_walk(inst);
