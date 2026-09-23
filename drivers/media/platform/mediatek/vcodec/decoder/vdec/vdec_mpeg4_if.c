@@ -23,6 +23,8 @@
 #include <linux/regmap.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
+#include <linux/dma-mapping.h>
+#include <media/videobuf2-v4l2.h>
 
 #include "../vdec_drv_if.h"
 #include "../mtk_vcodec_dec.h"
@@ -133,6 +135,9 @@ struct vdec_mpeg4_hdr {
 };
 
 struct vdec_mpeg4_inst {
+	bool ufo;
+	u32 ufo_y_len;
+	u32 ufo_c_len;
 	struct vdec_mpeg4_hw_reg_base reg_base;
 	struct vdec_pic_info pic_info;
 	struct mtk_vcodec_dec_ctx *ctx;
@@ -263,10 +268,13 @@ static void mp4_rmw(struct vdec_mpeg4_inst *inst, void __iomem *base,
 	writel(val | (pad & readl(base + reg)), base + reg);
 }
 
+static bool mpeg4_ufo = true;
+module_param(mpeg4_ufo, bool, 0644);
+MODULE_PARM_DESC(mpeg4_ufo, "MPEG-4 output as MT21C with raw-block tables (1) or plain MM21 (0)");
+
 /*
- * Plain MM21, pitched like the internal frame stores: 16-pixel columns and
- * 32-row blocks. Each plane carries one spare block row for consumers that
- * fetch past the last block.
+ * The block layout MT21C uses, with every length-table entry marking its
+ * block raw, so the MDP reads plain blocks as they are.
  */
 static void vdec_mpeg4_plane_sizes(struct vdec_mpeg4_inst *inst,
 				   unsigned int w, unsigned int h)
@@ -275,6 +283,24 @@ static void vdec_mpeg4_plane_sizes(struct vdec_mpeg4_inst *inst,
 
 	pi->pic_w = w;
 	pi->pic_h = h;
+	inst->ufo = mpeg4_ufo;
+	if (inst->ufo) {
+		u32 y, ytab, ctab;
+
+		pi->buf_w = ALIGN(w, 64);
+		pi->buf_h = ALIGN(h, 64);
+		y = pi->buf_w * pi->buf_h;
+		ytab = (((y + 0xff) >> 8) + 0xbf) & ~0x3fU;
+		ctab = (((ytab >> 1) | 0xf) + 0x80) & ~0x1fU;
+		inst->ufo_y_len = y;
+		inst->ufo_c_len = y / 2;
+		pi->cap_fourcc = V4L2_PIX_FMT_MT21C;
+		pi->fb_sz[0] = y + ytab;
+		pi->fb_sz[1] = y / 2 + ctab;
+		return;
+	}
+
+	/* Plain MM21 with one spare block row per plane for over-fetching consumers. */
 	pi->buf_w = ALIGN(w, 16);
 	pi->buf_h = ALIGN(h, 32);
 	pi->cap_fourcc = V4L2_PIX_FMT_MM21;
@@ -419,7 +445,7 @@ static int mp4_parse_vol(struct vdec_mpeg4_inst *inst,
 
 	if (shape != 0) {
 		mtk_vdec_err(inst->ctx, "only rectangular VOLs are supported");
-		return -EINVAL;
+		return -EOPNOTSUPP;
 	}
 
 	mp4_get_bits(b, 1);
@@ -472,7 +498,7 @@ static int mp4_parse_vol(struct vdec_mpeg4_inst *inst,
 	}
 	if (why) {
 		mtk_vdec_err(inst->ctx, "MPEG-4 %s not supported", why);
-		return -EINVAL;
+		return -EOPNOTSUPP;
 	}
 
 	if (!hdr->width || !hdr->height)
@@ -624,7 +650,7 @@ static int mp4_parse_vop(struct vdec_mpeg4_inst *inst,
 
 		if (hdr->sprite != 2) {
 			mtk_vdec_err(inst->ctx, "MPEG-4 S-VOP without GMC");
-			return -EINVAL;
+			return -EOPNOTSUPP;
 		}
 		ret = mp4_parse_gmc(inst, b);
 		if (ret)
@@ -673,7 +699,7 @@ static int mp4_parse_short_header(struct vdec_mpeg4_inst *inst,
 		/* 7 is H.263+ PLUSPTYPE, which this block cannot decode. */
 		mtk_vdec_err(inst->ctx, "unsupported H.263 source format %u",
 			     hdr->src_fmt);
-		return -EINVAL;
+		return -EOPNOTSUPP;
 	}
 
 	hdr->prev_pic_type = hdr->pic_type;
@@ -681,7 +707,7 @@ static int mp4_parse_short_header(struct vdec_mpeg4_inst *inst,
 	/* Annexes D, E, F and G: the vendor library refuses every one. */
 	if (mp4_get_bits(b, 4)) {
 		mtk_vdec_err(inst->ctx, "H.263 optional modes not supported");
-		return -EINVAL;
+		return -EOPNOTSUPP;
 	}
 	hdr->quant = mp4_get_bits(b, 5);
 	mp4_get_bits(b, 1);			/* zero bit */
@@ -859,7 +885,7 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, mc, 0x220, 0x00000001);
 	mp4_write_plane(inst, 0x224, 0x228, fb->base_y.dma_addr,
 			fb->base_c.dma_addr);
-	mp4_w(inst, mc, 0x22c, inst->mb_w);
+	mp4_w(inst, mc, 0x22c, inst->pic_info.buf_w >> 4);
 	mp4_w(inst, mc, 0x700, 0x00000000);
 	mp4_w(inst, mc, 0x238, 0x00000003);
 	mp4_w(inst, mc, 0x250, 0x00000000);
@@ -1252,6 +1278,30 @@ static void mp4_push_disp(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
 	mp4_push_free(inst, fb);
 }
 
+/* Length tables after each plane's blocks: 0xff marks all four blocks raw. */
+static void mp4_ufo_fill(struct vb2_buffer *vb, unsigned int plane,
+			 struct mtk_vcodec_mem *m, u32 off)
+{
+	struct device *dev = vb->vb2_queue->alloc_devs[plane] ?: vb->vb2_queue->dev;
+
+	if (!m->va || m->size <= off)
+		return;
+	memset(m->va + off, 0xff, m->size - off);
+	dma_sync_single_for_device(dev, m->dma_addr + off, m->size - off,
+				   DMA_TO_DEVICE);
+}
+
+static void mp4_ufo_tables(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
+{
+	struct vb2_buffer *vb = &container_of(fb, struct mtk_video_dec_buf,
+					      frame_buffer)->m2m_buf.vb.vb2_buf;
+
+	if (!inst->ufo)
+		return;
+	mp4_ufo_fill(vb, 0, &fb->base_y, inst->ufo_y_len);
+	mp4_ufo_fill(vb, 1, &fb->base_c, inst->ufo_c_len);
+}
+
 /* Display order: with B pictures an anchor waits for the next anchor. */
 static void mp4_emit(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
 {
@@ -1289,7 +1339,7 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 			mp4_push_free(inst, fb);
 			mtk_vdec_err(inst->ctx, "MPEG-4 %ux%u above 1920x1088",
 				     hdr->width, hdr->height);
-			return -EINVAL;
+			return -EOPNOTSUPP;
 		}
 		ret = vdec_mpeg4_alloc_bufs(inst, hdr->width, hdr->height);
 		if (ret)
@@ -1374,6 +1424,7 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 		mp4_push_free(inst, fb);
 		return 0;
 	}
+	mp4_ufo_tables(inst, fb);
 	mp4_emit(inst, fb);
 
 	return 0;
@@ -1414,8 +1465,8 @@ static int mp4_stash(struct vdec_mpeg4_inst *inst, const u8 *data, size_t len)
  * sample after it is a not-coded VOP standing in for that B picture. The B
  * picture is decoded in its place, which is what the vendor library does.
  */
-static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
-			     struct vdec_fb *fb, bool *res_chg)
+static int mp4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
+		      struct vdec_fb *fb, bool *res_chg)
 {
 	struct vdec_mpeg4_inst *inst = h_vdec;
 	struct mtk_vcodec_mem sm = { 0 };
@@ -1460,6 +1511,15 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (!placeholder && !ret)
 		ret = mp4_stash(inst, bs->va, bs->size);
 	return ret;
+}
+
+/* A refused stream is unrecoverable: -EIO makes the core fail the session. */
+static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
+			     struct vdec_fb *fb, bool *res_chg)
+{
+	int ret = mp4_decode(h_vdec, bs, fb, res_chg);
+
+	return ret == -EOPNOTSUPP ? -EIO : ret;
 }
 
 static int vdec_mpeg4_get_param(void *h_vdec, enum vdec_get_param_type type,
