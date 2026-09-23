@@ -21,6 +21,7 @@
 
 #include <linux/delay.h>
 #include <linux/regmap.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 
 #include "../vdec_drv_if.h"
@@ -60,6 +61,7 @@
 
 /* The MC-SRAM walk starts here; a session constant in both vendor captures. */
 #define MP4_MC_SRAM_BASE		0x1800
+#define MP4_MC_SRAM_WRITE		0x11800
 
 /* set_hw_init_reg's three data words, fixed by the vendor session struct. */
 #define MP4_MISC_SPEC_CON_VAL		0x000001fd
@@ -88,7 +90,7 @@ struct vdec_mpeg4_hw_reg_base {
  */
 struct vdec_mpeg4_hdr {
 	unsigned int pic_type;
-	unsigned int prev_pic_type;
+	unsigned int prev_pic_type;	/* the last non-B picture's type */
 	unsigned int rounding;
 	unsigned int intra_dc_vlc_thr;
 	unsigned int quant;
@@ -96,9 +98,35 @@ struct vdec_mpeg4_hdr {
 	unsigned int src_fmt;		/* H.263 source_format, 0 for MPEG-4 */
 	unsigned int width;
 	unsigned int height;
-	int last_time;
-	int time_delta;			/* this picture's delta from its ref */
-	int time_delta_b;		/* the B-picture delta */
+	/* VOL coding tools, each a bit of VLD+0x1c4 or its neighbours. */
+	unsigned int verid;
+	bool low_delay;
+	bool interlaced;
+	unsigned int sprite;		/* 0 none, 2 GMC; static sprites refused */
+	unsigned int sprite_points;
+	unsigned int sprite_acc;
+	bool quant_type;
+	bool load_mat[2];		/* intra, inter */
+	u8 mat[2][64];			/* in bitstream (zigzag) order */
+	bool qpel;
+	bool resync_disable;
+	bool data_part;
+	bool rvlc;
+	/* Per VOP. */
+	bool tff;
+	bool alt_scan;
+	unsigned int gmc_pts;		/* warping points with a non-zero vector */
+	int gmc_mv[4];			/* luma x/y, chroma x/y */
+	/* Time, kept the vendor's way: seconds counted across pictures. */
+	unsigned int sec_base;
+	unsigned int anchor_base;
+	int prev_time;
+	int cur_time;
+	int time_delta;			/* TRD: between the two anchors */
+	int time_delta_b;		/* TRB: B picture from the forward anchor */
+	int field_trd;
+	int field_trb;
+	int tframe;
 	unsigned int fcode;		/* vop_fcode, 1 on the H.263 path */
 	unsigned int fcode_b;		/* the B-picture backward fcode */
 	bool coded;
@@ -111,8 +139,18 @@ struct vdec_mpeg4_inst {
 	struct vdec_mpeg4_hdr hdr;
 	bool h263;
 	bool bufs_valid;
-	/* The frame this decoder just finished, handed back on the next ask. */
-	struct vdec_fb *disp_fb;
+	unsigned int vo_verid;		/* visual_object_verid, the VOL default */
+	/* Finished pictures in display order, handed back one per ask. */
+	struct vdec_fb *disp_q[4];
+	unsigned int disp_head;
+	unsigned int disp_tail;
+	/* With B pictures an anchor is shown only once the next one decodes. */
+	struct vdec_fb *held_fb;
+	unsigned int anchors;
+	/* The second VOP of a packed (DivX-style) sample, decoded next call. */
+	u8 *stash;
+	size_t stash_len;
+	size_t stash_cap;
 	/*
 	 * Capture buffers are never references here, so every one goes back
 	 * through the free list once it is displayed or left unused.
@@ -246,14 +284,15 @@ static void vdec_mpeg4_plane_sizes(struct vdec_mpeg4_inst *inst,
 
 static void vdec_mpeg4_free_bufs(struct vdec_mpeg4_inst *inst)
 {
-	int i;
+	struct mtk_vcodec_mem *m[] = { &inst->bs_buf, &inst->dcac_buf,
+				       &inst->work_buf, &inst->mv_buf,
+				       &inst->frm_buf[0], &inst->frm_buf[1],
+				       &inst->frm_buf[2] };
+	unsigned int i;
 
-	mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
-	mtk_vcodec_mem_free(inst->ctx, &inst->dcac_buf);
-	mtk_vcodec_mem_free(inst->ctx, &inst->work_buf);
-	mtk_vcodec_mem_free(inst->ctx, &inst->mv_buf);
-	for (i = 0; i < MP4_MAX_FB; i++)
-		mtk_vcodec_mem_free(inst->ctx, &inst->frm_buf[i]);
+	for (i = 0; i < ARRAY_SIZE(m); i++)
+		if (m[i]->va)
+			mtk_vcodec_mem_free(inst->ctx, m[i]);
 
 	inst->bufs_valid = false;
 }
@@ -289,7 +328,8 @@ static int vdec_mpeg4_alloc_bufs(struct vdec_mpeg4_inst *inst,
 	inst->mb_cnt = inst->mb_w * inst->mb_h;
 
 	sram_sz = ((inst->mb_cnt + 0x7f) >> 1) & 0x7fffffc0;
-	work2_sz = inst->mb_cnt * 0x20;
+	/* The vendor pads the second work area by 16 KiB. */
+	work2_sz = inst->mb_cnt * 0x20 + 0x4000;
 	frm_sz = inst->coded_w * inst->frm_h * 3 / 2;
 
 	inst->dcac_buf.size = MP4_DCAC_BUF_SZ;
@@ -324,30 +364,52 @@ err:
 	return ret;
 }
 
+/* Up to 64 matrix entries in zigzag order; a zero ends it, the last repeats. */
+static void mp4_read_matrix(struct vdec_mpeg4_bits *b, u8 *mat)
+{
+	unsigned int i, v, last = 0;
+
+	for (i = 0; i < 64; i++) {
+		v = mp4_get_bits(b, 8);
+		if (!v)
+			break;
+		mat[i] = v;
+		last = v;
+	}
+	for (; i < 64; i++)
+		mat[i] = last;
+}
+
 /*
- * MPEG-4 Part 2 VOL header. Only the fields the register program needs are
- * kept; the rest is skipped in syntax order because the sizes are positional.
+ * MPEG-4 Part 2 VOL header, in syntax order. The tools the vendor library
+ * refuses are refused here too, so such a stream fails cleanly.
  */
 static int mp4_parse_vol(struct vdec_mpeg4_inst *inst,
 			 struct vdec_mpeg4_bits *b)
 {
 	struct vdec_mpeg4_hdr *hdr = &inst->hdr;
-	unsigned int shape, aspect;
+	unsigned int shape, aspect, vol_type, i;
+	const char *why = NULL;
 
 	mp4_get_bits(b, 1);			/* random_accessible_vol */
-	mp4_get_bits(b, 8);			/* video_object_type_indication */
-	if (mp4_get_bits(b, 1))			/* is_object_layer_identifier */
-		mp4_get_bits(b, 7);
+	vol_type = mp4_get_bits(b, 8);		/* video_object_type_indication */
+	hdr->verid = inst->vo_verid ? inst->vo_verid : 1;
+	if (mp4_get_bits(b, 1)) {		/* is_object_layer_identifier */
+		hdr->verid = mp4_get_bits(b, 4);
+		mp4_get_bits(b, 3);
+	}
 	aspect = mp4_get_bits(b, 4);
 	if (aspect == 0xf)
 		mp4_get_bits(b, 16);
+	hdr->low_delay = vol_type == 1;
 	if (mp4_get_bits(b, 1)) {		/* vol_control_parameters */
-		mp4_get_bits(b, 3);
+		mp4_get_bits(b, 2);
+		hdr->low_delay = mp4_get_bits(b, 1);
 		if (mp4_get_bits(b, 1))		/* vbv_parameters */
 			mp4_get_bits(b, 79);
 	}
 	shape = mp4_get_bits(b, 2);
-	if (shape == 3)
+	if (shape == 3 && hdr->verid != 1)
 		mp4_get_bits(b, 4);
 	mp4_get_bits(b, 1);			/* marker */
 	hdr->time_res = mp4_get_bits(b, 16);
@@ -366,9 +428,124 @@ static int mp4_parse_vol(struct vdec_mpeg4_inst *inst,
 	hdr->height = mp4_get_bits(b, 13);
 	mp4_get_bits(b, 1);
 
+	hdr->interlaced = mp4_get_bits(b, 1);
+	mp4_get_bits(b, 1);			/* obmc_disable */
+	hdr->sprite = mp4_get_bits(b, hdr->verid == 1 ? 1 : 2);
+	if (hdr->sprite == 1) {
+		why = "static sprites";
+	} else if (hdr->sprite == 2) {
+		hdr->sprite_points = mp4_get_bits(b, 6);
+		hdr->sprite_acc = mp4_get_bits(b, 2);
+		if (mp4_get_bits(b, 1))
+			why = "sprite brightness change";
+	} else if (hdr->sprite) {
+		why = "reserved sprite mode";
+	}
+	if (!why && mp4_get_bits(b, 1))
+		why = "not_8_bit";
+
+	hdr->quant_type = !why && mp4_get_bits(b, 1);
+	hdr->load_mat[0] = false;
+	hdr->load_mat[1] = false;
+	if (hdr->quant_type) {
+		for (i = 0; i < 2; i++) {
+			hdr->load_mat[i] = mp4_get_bits(b, 1);
+			if (hdr->load_mat[i])
+				mp4_read_matrix(b, hdr->mat[i]);
+		}
+	}
+	hdr->qpel = false;
+	if (!why && hdr->verid != 1)
+		hdr->qpel = mp4_get_bits(b, 1);
+	if (!why && !mp4_get_bits(b, 1))
+		why = "complexity estimation";
+	if (!why) {
+		hdr->resync_disable = mp4_get_bits(b, 1);
+		hdr->data_part = mp4_get_bits(b, 1);
+		hdr->rvlc = hdr->data_part && mp4_get_bits(b, 1);
+		if (hdr->verid != 1 && mp4_get_bits(b, 1))
+			why = "newpred";
+		else if (hdr->verid != 1 && mp4_get_bits(b, 1))
+			why = "reduced resolution VOPs";
+		else if (mp4_get_bits(b, 1))
+			why = "scalability";
+	}
+	if (why) {
+		mtk_vdec_err(inst->ctx, "MPEG-4 %s not supported", why);
+		return -EINVAL;
+	}
+
 	if (!hdr->width || !hdr->height)
 		return -EINVAL;
 
+	hdr->tframe = -1;
+	return 0;
+}
+
+/* sprite_trajectory's dmv_length prefix code; -1 on an invalid code. */
+static int mp4_dmv_length(struct vdec_mpeg4_bits *b)
+{
+	unsigned int n;
+
+	if (!mp4_get_bits(b, 1))
+		return mp4_get_bits(b, 1) ? 1 + mp4_get_bits(b, 1) : 0;
+	n = mp4_get_bits(b, 2);				/* 1xx */
+	if (n < 3)
+		return n + 3;
+	for (n = 6; n <= 14; n++)			/* 111...0 */
+		if (!mp4_get_bits(b, 1))
+			return n;
+	return -1;
+}
+
+static int mp4_dmv_code(struct vdec_mpeg4_bits *b, int len)
+{
+	int v;
+
+	if (len <= 0)
+		return 0;
+	v = mp4_get_bits(b, len);
+	if (!(v >> (len - 1)))
+		v -= (1 << len) - 1;
+	return v;
+}
+
+/*
+ * GMC trajectory. The hardware takes one translational vector, from the first
+ * point; like the vendor, further points are counted but not rendered.
+ */
+static int mp4_parse_gmc(struct vdec_mpeg4_inst *inst, struct vdec_mpeg4_bits *b)
+{
+	struct vdec_mpeg4_hdr *hdr = &inst->hdr;
+	int du = 0, dv = 0, x, y, len, s = 2 << hdr->sprite_acc;
+	unsigned int i, u, v;
+
+	hdr->gmc_pts = 0;
+	for (i = 0; i < hdr->sprite_points; i++) {
+		len = mp4_dmv_length(b);
+		if (len < 0)
+			return -EINVAL;
+		x = mp4_dmv_code(b, len);
+		mp4_get_bits(b, 1);
+		len = mp4_dmv_length(b);
+		if (len < 0)
+			return -EINVAL;
+		y = mp4_dmv_code(b, len);
+		mp4_get_bits(b, 1);
+		if (!i) {
+			du = x;
+			dv = y;
+		}
+		if (x || y)
+			hdr->gmc_pts++;
+	}
+	/* The vendor's arithmetic, unsigned shifts and all. */
+	u = (u32)(s * du) >> 1;
+	v = (u32)(s * dv) >> 1;
+	hdr->gmc_mv[0] = (int)(u << 2) / s;
+	hdr->gmc_mv[1] = (int)(v << 2) / s;
+	hdr->gmc_mv[2] = (int)(((u & 1) | (u >> 1)) << 2) / s;
+	hdr->gmc_mv[3] = (int)(((v & 1) | (v >> 1)) << 2) / s;
 	return 0;
 }
 
@@ -376,35 +553,83 @@ static int mp4_parse_vop(struct vdec_mpeg4_inst *inst,
 			 struct vdec_mpeg4_bits *b)
 {
 	struct vdec_mpeg4_hdr *hdr = &inst->hdr;
-	unsigned int modulo = 0, inc;
+	unsigned int secs, inc;
 	int time;
 
-	hdr->prev_pic_type = hdr->pic_type;
+	if (!hdr->width) {
+		mtk_vdec_err(inst->ctx, "MPEG-4 VOP before any VOL");
+		return -EINVAL;
+	}
+
+	if (hdr->pic_type != MP4_PIC_B)
+		hdr->prev_pic_type = hdr->pic_type;
 	hdr->fcode = 0;
 	hdr->fcode_b = 0;
 	hdr->pic_type = mp4_get_bits(b, 2);
-	while (mp4_get_bits(b, 1) && mp4_bits_left(b))
-		modulo++;
+
+	/* modulo_time_base: B counts from the forward anchor's second. */
+	if (hdr->pic_type == MP4_PIC_B) {
+		secs = hdr->anchor_base;
+	} else {
+		hdr->anchor_base = hdr->sec_base;
+		secs = hdr->sec_base;
+	}
+	while (mp4_get_bits(b, 1) && mp4_bits_left(b)) {
+		secs++;
+		if (hdr->pic_type != MP4_PIC_B)
+			hdr->sec_base++;
+	}
 	mp4_get_bits(b, 1);			/* marker */
 	inc = mp4_get_bits(b, mp4_time_bits(hdr->time_res));
 	mp4_get_bits(b, 1);			/* marker */
+
+	time = secs * hdr->time_res + inc;
+	if (hdr->pic_type == MP4_PIC_B) {
+		hdr->time_delta_b = time - hdr->prev_time;
+		if (hdr->interlaced) {
+			unsigned int tf, half, base;
+
+			if (hdr->tframe == -1)
+				hdr->tframe = hdr->time_delta_b;
+			tf = hdr->tframe ? hdr->tframe : 1;
+			half = tf / 2;
+			base = (u32)(hdr->prev_time + half) / tf;
+			hdr->field_trd = ((u32)(hdr->cur_time + half) / tf - base) * 2;
+			hdr->field_trb = ((u32)(time + half) / tf - base) * 2;
+		}
+	} else {
+		hdr->prev_time = hdr->cur_time;
+		hdr->cur_time = time;
+		hdr->time_delta = time - hdr->prev_time;
+	}
 
 	hdr->coded = mp4_get_bits(b, 1);
 	if (!hdr->coded)
 		return 0;
 
-	time = modulo * hdr->time_res + inc;
-	if (hdr->pic_type == MP4_PIC_B) {
-		hdr->time_delta_b = time - hdr->last_time;
-	} else {
-		hdr->time_delta = time - hdr->last_time;
-		hdr->last_time = time;
-	}
-
 	hdr->rounding = 0;
-	if (hdr->pic_type == MP4_PIC_P || hdr->pic_type == MP4_PIC_S)
+	if (hdr->pic_type == MP4_PIC_P ||
+	    (hdr->pic_type == MP4_PIC_S && hdr->sprite == 2))
 		hdr->rounding = mp4_get_bits(b, 1);
 	hdr->intra_dc_vlc_thr = mp4_get_bits(b, 3);
+	hdr->tff = false;
+	hdr->alt_scan = false;
+	if (hdr->interlaced) {
+		hdr->tff = mp4_get_bits(b, 1);
+		hdr->alt_scan = mp4_get_bits(b, 1);
+	}
+	hdr->gmc_pts = 0;
+	if (hdr->pic_type == MP4_PIC_S) {
+		int ret;
+
+		if (hdr->sprite != 2) {
+			mtk_vdec_err(inst->ctx, "MPEG-4 S-VOP without GMC");
+			return -EINVAL;
+		}
+		ret = mp4_parse_gmc(inst, b);
+		if (ret)
+			return ret;
+	}
 	hdr->quant = mp4_get_bits(b, 5);
 	/* vop_fcode closes the VOP header; it reaches the hardware in +0x088. */
 	if (hdr->pic_type != MP4_PIC_I) {
@@ -445,6 +670,7 @@ static int mp4_parse_short_header(struct vdec_mpeg4_inst *inst,
 		hdr->height = 144U << (hdr->src_fmt - 2);
 		break;
 	default:
+		/* 7 is H.263+ PLUSPTYPE, which this block cannot decode. */
 		mtk_vdec_err(inst->ctx, "unsupported H.263 source format %u",
 			     hdr->src_fmt);
 		return -EINVAL;
@@ -452,7 +678,11 @@ static int mp4_parse_short_header(struct vdec_mpeg4_inst *inst,
 
 	hdr->prev_pic_type = hdr->pic_type;
 	hdr->pic_type = mp4_get_bits(b, 1) ? MP4_PIC_P : MP4_PIC_I;
-	mp4_get_bits(b, 4);			/* unrestricted MV, AP, AC, PB */
+	/* Annexes D, E, F and G: the vendor library refuses every one. */
+	if (mp4_get_bits(b, 4)) {
+		mtk_vdec_err(inst->ctx, "H.263 optional modes not supported");
+		return -EINVAL;
+	}
 	hdr->quant = mp4_get_bits(b, 5);
 	mp4_get_bits(b, 1);			/* zero bit */
 	while (mp4_get_bits(b, 1) && mp4_bits_left(b))
@@ -463,24 +693,28 @@ static int mp4_parse_short_header(struct vdec_mpeg4_inst *inst,
 	hdr->intra_dc_vlc_thr = 0;
 	hdr->fcode = 1;
 	hdr->fcode_b = 0;
-	hdr->last_time = tr;
+	hdr->cur_time = tr;
 	return 0;
 }
 
 /*
  * The short header path never fills the time fields, so the time-delta
  * registers stay zero there -- that is the vendor behaviour, not a shortcut.
+ * On return *next is the offset of a second VOP in the same buffer, or 0.
  */
 static int mp4_parse_header(struct vdec_mpeg4_inst *inst,
-			    struct mtk_vcodec_mem *bs)
+			    struct mtk_vcodec_mem *bs, size_t *next)
 {
 	struct vdec_mpeg4_bits b = { .data = bs->va, .size = bs->size };
 	const u8 *p = bs->va;
-	unsigned int i;
+	unsigned int i, j;
 	int ret;
 
-	if (!p || bs->size < 4)
+	*next = 0;
+	if (!p)
 		return -EINVAL;
+	if (bs->size < 4)
+		return -ENODATA;
 
 	if (inst->h263) {
 		inst->hdr.time_delta = 0;
@@ -499,9 +733,19 @@ static int mp4_parse_header(struct vdec_mpeg4_inst *inst,
 			ret = mp4_parse_vol(inst, &b);
 			if (ret)
 				return ret;
+		} else if (p[i + 3] == 0xb5) {
+			inst->vo_verid = 0;
+			if (mp4_get_bits(&b, 1))
+				inst->vo_verid = mp4_get_bits(&b, 4);
 		} else if (p[i + 3] == 0xb6) {
 			ret = mp4_parse_vop(inst, &b);
 			inst->hdr_bits = b.pos;
+			for (j = i + 4; !ret && j + 3 < bs->size; j++)
+				if (!p[j] && !p[j + 1] && p[j + 2] == 1 &&
+				    p[j + 3] == 0xb6) {
+					*next = j;
+					break;
+				}
 			return ret;
 		}
 	}
@@ -521,36 +765,46 @@ static void mp4_write_plane(struct vdec_mpeg4_inst *inst, unsigned int reg_y,
 	mp4_w(inst, inst->reg_base.mc, reg_c, (u32)(c >> 8));
 }
 
+/* The direct-mode scale pair: (d - b) / d and b / d, both in 1/16384. */
+static u32 mp4_ratio(int d, int b, int bias)
+{
+	int n = d + bias;
+
+	if (!n)
+		return 0;
+	return (((d - b) * 0x4000 / n) & 0xffff) |
+	       ((u32)((b * 0x4000 + bias * 0x4000) / n) << 16);
+}
+
 static void mp4_write_mv_window(struct vdec_mpeg4_inst *inst)
 {
 	struct vdec_mpeg4_hdr *hdr = &inst->hdr;
 	void __iomem *av = inst->reg_base.av;
 	dma_addr_t mv = inst->mv_buf.dma_addr;
-	u32 ratio = 0;
-
-	if (hdr->time_delta)
-		ratio = ((((hdr->time_delta - hdr->time_delta_b) * 0x4000) /
-			  hdr->time_delta) & 0xffff) |
-			(((hdr->time_delta_b << 14) / hdr->time_delta) << 16);
+	int ftrd = hdr->field_trd, ftrb = hdr->field_trb;
+	u32 x, y;
 
 	mp4_w(inst, av, 0x2e0, (u32)(hdr->time_delta & 0xffff) |
 			 ((u32)hdr->time_delta_b << 16));
-	/*
-	 * The four fields behind 0x2e4..0x2ec and 0x2f4 are zero in both vendor
-	 * captures, which collapses their expressions to these constants.
-	 */
-	mp4_w(inst, av, 0x2e4, 0x00000000);
-	mp4_w(inst, av, 0x2e8, 0x00010001);
-	mp4_w(inst, av, 0x2ec, 0xffffffff);
-	mp4_w(inst, av, 0x2f0, ratio);
-	mp4_w(inst, av, 0x2f4, 0x00000000);
+	mp4_w(inst, av, 0x2e4, (u32)(ftrd & 0xffff) | ((u32)ftrb << 16));
+	mp4_w(inst, av, 0x2e8, ((ftrd + 1) & 0xffff) | ((u32)(ftrb + 1) << 16));
+	mp4_w(inst, av, 0x2ec, ((ftrd + 0xffff) & 0xffff) | ((u32)(ftrb - 1) << 16));
+	mp4_w(inst, av, 0x2f0, mp4_ratio(hdr->time_delta, hdr->time_delta_b, 0));
+	mp4_w(inst, av, 0x2f4, mp4_ratio(ftrd, ftrb, 0));
 	/* MPEG-4 only: neither appears anywhere in an H.263 trace. */
 	if (!inst->h263) {
-		mp4_w(inst, av, 0x2f8, 0x40000000);
-		mp4_w(inst, av, 0x2fc, 0x40000000);
+		mp4_w(inst, av, 0x2f8, ftrd == -1 ? 0 : mp4_ratio(ftrd, ftrb, 1));
+		mp4_w(inst, av, 0x2fc, ftrd == 1 ? 0 : mp4_ratio(ftrd, ftrb, -1));
 	}
-	mp4_w(inst, av, 0x2d8, 0x00000000);
-	mp4_w(inst, av, 0x2dc, 0x00000000);
+	mp4_w(inst, av, 0x2d8, hdr->qpel | (hdr->tff << 1));
+	/* The GMC vector, halved unless quarter-pel. */
+	x = hdr->gmc_mv[0];
+	y = hdr->gmc_mv[1];
+	if (!hdr->qpel) {
+		x >>= 1;
+		y >>= 1;
+	}
+	mp4_w(inst, av, 0x2dc, (y & 0xffff) | (x << 16));
 	mp4_w(inst, av, 0x20c, (u32)(mv >> 4));
 	mp4_rmw(inst, av, 0x218,
 		(hdr->pic_type == MP4_PIC_B && hdr->prev_pic_type == MP4_PIC_I) ?
@@ -574,11 +828,18 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 	unsigned int i;
 
 	mp4_w(inst, mc, 0x1fc, 0x00000001);
-	mp4_w(inst, mc, 0x200, 0x00000000);
+	mp4_w(inst, mc, 0x200, hdr->qpel);
 	mp4_w(inst, mc, 0x204, hdr->rounding);
 	mp4_w(inst, mc, 0x208, hdr->width & 0x1fff);
 	mp4_w(inst, mc, 0x20c, hdr->height & 0x1fff);
 	mp4_w(inst, mc, 0x21c, 0x00000000);
+	if (hdr->gmc_pts) {
+		mp4_w(inst, mc, 0x210, hdr->gmc_pts);
+		mp4_w(inst, mc, 0x214, (hdr->gmc_mv[1] & 0xffff) |
+				       ((u32)hdr->gmc_mv[0] << 16));
+		mp4_w(inst, mc, 0x218, (hdr->gmc_mv[3] & 0xffff) |
+				       ((u32)hdr->gmc_mv[2] << 16));
+	}
 
 	/* The three internal frame stores are contiguous, chroma at +W*H. */
 	for (i = 0; i < MP4_MAX_FB; i++) {
@@ -614,6 +875,8 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 #define MP4_VLD_FETCH_STAT	0x0e8
 #define MP4_VLD_PEEK		0x0f0
 #define MP4_VLD_PROC_STAT	0x0f4
+#define MP4_VLD_ERR		0x3cc
+#define MP4_VLD_ERR_MB		0x00000100
 #define MP4_FETCH_WAIT_US	1000
 
 /* Quiet and bounded in microseconds, never in iterations. */
@@ -684,6 +947,43 @@ static int mp4_skip_bits(struct vdec_mpeg4_inst *inst, unsigned int bits)
 	return 0;
 }
 
+/*
+ * P pictures walk the MC SRAM one dword at a time: the address goes to
+ * 0x93c and the data is read back from 0x940.
+ */
+static void mp4_mc_sram_walk(struct vdec_mpeg4_inst *inst)
+{
+	void __iomem *mc = inst->reg_base.mc;
+	unsigned int sram_sz = ((inst->mb_cnt + 0x7f) >> 1) & 0x7fffffc0;
+	u32 *dst = inst->work_buf.va;
+	unsigned int i;
+
+	if (!dst)
+		return;
+
+	for (i = 0; i < sram_sz / 4; i++) {
+		mp4_w(inst, mc, MP4_MC_SRAM_ADDR, MP4_MC_SRAM_BASE + i);
+		dst[i] = readl(mc + MP4_MC_SRAM_DATA);
+	}
+}
+
+/* The same region written back; bit 16 of the address selects a write. */
+static void mp4_mc_sram_restore(struct vdec_mpeg4_inst *inst)
+{
+	void __iomem *mc = inst->reg_base.mc;
+	unsigned int sram_sz = ((inst->mb_cnt + 0x7f) >> 1) & 0x7fffffc0;
+	u32 *src = inst->work_buf.va;
+	unsigned int i;
+
+	if (!src)
+		return;
+
+	for (i = 0; i < sram_sz / 4; i++) {
+		mp4_w(inst, mc, MP4_MC_SRAM_ADDR, MP4_MC_SRAM_WRITE + i);
+		mp4_w(inst, mc, MP4_MC_SRAM_DATA, src[i]);
+	}
+}
+
 static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 				 struct mtk_vcodec_mem *bs)
 {
@@ -693,21 +993,51 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	dma_addr_t work = inst->work_buf.dma_addr;
 	u32 base = (u32)inst->bs_buf.dma_addr;
 	u32 len = bs->size;
+	unsigned int i, m;
 	u32 val;
 	int ret;
 
-	/* Constant over every picture of the capture, I, P and B alike. */
-	mp4_w(inst, vld, 0x1e8, 0x00000100);
+	/* Custom quantiser matrices go in every picture, four entries a word. */
+	for (m = 0; m < 2; m++) {
+		if (!hdr->quant_type || !hdr->load_mat[m])
+			continue;
+		for (i = 0; i < 16; i++) {
+			const u8 *q = &hdr->mat[m][i * 4];
+
+			mp4_w(inst, vld, 0x260, m * 0x40 + i * 4);
+			mp4_w(inst, vld, 0x264, q[0] << 24 | q[1] << 16 |
+						q[2] << 8 | q[3]);
+		}
+		mp4_w(inst, vld, 0x104, 0x100 << m);
+	}
+
+	/* A B picture names its backward anchor's type here. */
+	val = 0x100;
+	if (hdr->pic_type == MP4_PIC_B) {
+		val = hdr->prev_pic_type == MP4_PIC_P ? 0x100 : 0x101;
+		if (hdr->prev_pic_type == MP4_PIC_I)
+			val |= 2;
+	}
+	mp4_rmw(inst, vld, 0x1e8, val, 0xfffffefc);
 	mp4_w(inst, vld, 0x1c8, 0x00010001);
 
-	/* Packed picture type, fcode pair and mode flags; only fcode varies. */
-	val = (hdr->pic_type << 21) | (hdr->fcode << 12) | (hdr->fcode_b << 4);
+	/* Packed picture type, fcode pair and the interlaced scan flags. */
+	val = (hdr->pic_type << 21) | (hdr->tff << 26) | (hdr->alt_scan << 17) |
+	      (hdr->fcode << 12) | (hdr->fcode_b << 4);
 	if (inst->h263)
 		val |= 0x1000;
 	mp4_w(inst, vld, 0x088, val);
 
-	val = inst->h263 ? (0x04000000 | 0x00080000) : 0;
-	mp4_w(inst, vld, 0x1c4, val + hdr->time_res);
+	/* The VOL coding tools. H.263 counts as resync-free. */
+	val = (hdr->qpel << 25) | (hdr->quant_type << 24) |
+	      (hdr->interlaced << 22) | (hdr->data_part << 21);
+	if (hdr->pic_type != MP4_PIC_B)
+		val |= hdr->rvlc << 20;
+	if (inst->h263)
+		val |= 0x04000000 | 0x00080000;
+	else if (hdr->resync_disable)
+		val |= 0x04000000;
+	mp4_rmw(inst, vld, 0x1c4, val + hdr->time_res, 0xf8070000);
 	mp4_w(inst, vld, 0x1d8, hdr->src_fmt);
 	mp4_w(inst, vld, 0x1d4, hdr->quant | (hdr->intra_dc_vlc_thr << 8));
 	mp4_w(inst, vld, 0x090, 0x000001ff);
@@ -750,6 +1080,10 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, vld, 0x084, 0xfffff600);
 	mp4_w(inst, vld, 0x0dc, 0x00010000);
 
+	/* A B picture reads the skip state the last P picture left. */
+	if (hdr->pic_type == MP4_PIC_B)
+		mp4_mc_sram_restore(inst);
+
 	if (hdr->pic_type == MP4_PIC_I) {
 		mp4_rmw(inst, vld, 0x2ec, 0, 0xfffffffc);
 		mp4_rmw(inst, vld, 0x2f0, 0x000103ff, 0xfc00fc00);
@@ -765,6 +1099,8 @@ static int mp4_write_vld_window(struct vdec_mpeg4_inst *inst,
 		mp4_rmw(inst, vld, 0x2f0, 0x08000000, 0xf7ffffff);
 	}
 	mp4_rmw(inst, vld, 0x304, 0x00008000, 0xffff7fff);
+	if (hdr->data_part)
+		mp4_rmw(inst, vld, 0x2ec, 0x00020000, 0xfffdffff);
 
 	mp4_w(inst, vld, 0x1e4, 0x00000001);
 	mp4_w(inst, vld, 0x1e4, 0x00000000);
@@ -787,26 +1123,6 @@ static void mp4_write_init_regs(struct vdec_mpeg4_inst *inst)
 	mp4_w(inst, misc, MP4_MISC_DCM_CON, 0x00000001);
 	/* Another codec's session can leave the hardware break asserted. */
 	mp4_w(inst, misc, MP4_MISC_BREAK, 0x00000000);
-}
-
-/*
- * P pictures walk the MC SRAM one dword at a time: the address goes to
- * 0x93c and the data is read back from 0x940.
- */
-static void mp4_mc_sram_walk(struct vdec_mpeg4_inst *inst)
-{
-	void __iomem *mc = inst->reg_base.mc;
-	unsigned int sram_sz = ((inst->mb_cnt + 0x7f) >> 1) & 0x7fffffc0;
-	u32 *dst = inst->work_buf.va;
-	unsigned int i;
-
-	if (!dst)
-		return;
-
-	for (i = 0; i < sram_sz / 4; i++) {
-		mp4_w(inst, mc, MP4_MC_SRAM_ADDR, MP4_MC_SRAM_BASE + i);
-		dst[i] = readl(mc + MP4_MC_SRAM_DATA);
-	}
 }
 
 static int vdec_mpeg4_init(struct mtk_vcodec_dec_ctx *ctx)
@@ -921,20 +1237,42 @@ static void mp4_push_free(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
 	inst->free_tail = next;
 }
 
-static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
-			     struct vdec_fb *fb, bool *res_chg)
+/* Displayed buffers go back through the free list as well. */
+static void mp4_push_disp(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
 {
-	struct vdec_mpeg4_inst *inst = h_vdec;
+	unsigned int next = (inst->disp_tail + 1) % ARRAY_SIZE(inst->disp_q);
+
+	if (!fb)
+		return;
+	if (next != inst->disp_head) {
+		fb->status |= FB_ST_DISPLAY;
+		inst->disp_q[inst->disp_tail] = fb;
+		inst->disp_tail = next;
+	}
+	mp4_push_free(inst, fb);
+}
+
+/* Display order: with B pictures an anchor waits for the next anchor. */
+static void mp4_emit(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
+{
+	if (inst->hdr.pic_type == MP4_PIC_B || inst->h263 || inst->hdr.low_delay) {
+		mp4_push_disp(inst, fb);
+		return;
+	}
+	mp4_push_disp(inst, inst->held_fb);
+	inst->held_fb = fb;
+}
+
+static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
+			   struct mtk_vcodec_mem *bs, struct vdec_fb *fb,
+			   bool *res_chg, size_t *next)
+{
 	struct vdec_mpeg4_hdr *hdr = &inst->hdr;
+	struct vdec_mpeg4_hdr saved = *hdr;
+	bool anchor;
 	int ret;
 
-	*res_chg = false;
-
-	/* bs NULL means flush; nothing is queued behind this decoder. */
-	if (!bs)
-		return 0;
-
-	ret = mp4_parse_header(inst, bs);
+	ret = mp4_parse_header(inst, bs, next);
 	if (ret == -ENODATA) {
 		mp4_push_free(inst, fb);
 		return 0;
@@ -947,26 +1285,49 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	if (hdr->width != inst->pic_info.pic_w ||
 	    hdr->height != inst->pic_info.pic_h || !inst->bufs_valid) {
+		if (hdr->width > 1920 || hdr->height > 1088) {
+			mp4_push_free(inst, fb);
+			mtk_vdec_err(inst->ctx, "MPEG-4 %ux%u above 1920x1088",
+				     hdr->width, hdr->height);
+			return -EINVAL;
+		}
 		ret = vdec_mpeg4_alloc_bufs(inst, hdr->width, hdr->height);
 		if (ret)
 			return ret;
 		*res_chg = true;
-		if (!fb)
-			return 0;
+		inst->anchors = 0;
+		/* The same buffer comes back once the new capture queue is up. */
+		hdr->sec_base = saved.sec_base;
+		hdr->anchor_base = saved.anchor_base;
+		hdr->prev_time = saved.prev_time;
+		hdr->cur_time = saved.cur_time;
+		hdr->pic_type = saved.pic_type;
+		hdr->prev_pic_type = saved.prev_pic_type;
+		mp4_push_free(inst, fb);
+		*next = 0;
+		return 0;
 	}
 
-	if (!fb || !hdr->coded) {
+	anchor = hdr->pic_type != MP4_PIC_B;
+	/* A B picture needs both anchors; before that it is dropped. */
+	if (!fb || !hdr->coded || (!anchor && inst->anchors < 2)) {
 		mp4_push_free(inst, fb);
 		return 0;
 	}
 
 	/* After the allocation, which frees bs_buf. */
 	ret = mp4_stage_bitstream(inst, bs);
-	if (ret)
+	if (ret) {
+		mp4_push_free(inst, fb);
 		return ret;
+	}
 
-	/* The reference slot rotates once per decoded picture. */
-	inst->ref_slot ^= 1;
+	/* Anchors alternate between two frame stores; B has its own. */
+	if (anchor) {
+		inst->ref_slot ^= 1;
+		if (inst->anchors < 2)
+			inst->anchors++;
+	}
 
 	inst->ctx->irq_status = 0;
 	WRITE_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE], 0);
@@ -990,6 +1351,14 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		ret = -ETIMEDOUT;
 	}
 
+	/*
+	 * A B picture the reader flags as broken is dropped, not shown: what
+	 * the block leaves behind is the forward anchor with damaged rows.
+	 */
+	if (!ret && hdr->pic_type == MP4_PIC_B &&
+	    (readl(inst->reg_base.vld + MP4_VLD_ERR) & MP4_VLD_ERR_MB))
+		ret = -EBADMSG;
+
 	/* Post-decode: re-arm the block, then read back the P-picture MV state. */
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_SPEC_CON, MP4_MISC_SPEC_CON_VAL);
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_FUNC_CON, MP4_MISC_FUNC_CON_VAL);
@@ -1000,11 +1369,80 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 		mp4_mc_sram_walk(inst);
 
 	mp4_break_hw(inst);
-	fb->status |= FB_ST_DISPLAY;
-	inst->disp_fb = fb;
-	mp4_push_free(inst, fb);
+	if (ret == -EBADMSG) {
+		mtk_vdec_err(inst->ctx, "MPEG-4 B picture dropped: bitstream error");
+		mp4_push_free(inst, fb);
+		return 0;
+	}
+	mp4_emit(inst, fb);
 
 	return 0;
+}
+
+static int mp4_stash(struct vdec_mpeg4_inst *inst, const u8 *data, size_t len)
+{
+	if (len > inst->stash_cap) {
+		kvfree(inst->stash);
+		inst->stash_cap = 0;
+		inst->stash = kvmalloc(len, GFP_KERNEL);
+		if (!inst->stash)
+			return -ENOMEM;
+		inst->stash_cap = len;
+	}
+	memcpy(inst->stash, data, len);
+	inst->stash_len = len;
+	return 0;
+}
+
+/*
+ * A packed sample carries an anchor and the B picture shown before it; the
+ * sample after it is a not-coded VOP standing in for that B picture. The B
+ * picture is decoded in its place, which is what the vendor library does.
+ */
+static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
+			     struct vdec_fb *fb, bool *res_chg)
+{
+	struct vdec_mpeg4_inst *inst = h_vdec;
+	struct mtk_vcodec_mem sm = { 0 };
+	bool placeholder;
+	size_t next;
+	int ret;
+
+	*res_chg = false;
+
+	/* bs NULL means flush: release the anchor held for display order. */
+	if (!bs) {
+		mp4_push_disp(inst, inst->held_fb);
+		inst->held_fb = NULL;
+		inst->stash_len = 0;
+		return 0;
+	}
+
+	if (!inst->stash_len || !fb) {
+		ret = mp4_decode_unit(inst, bs, fb, res_chg, &next);
+		if (!ret && next && fb && !*res_chg)
+			ret = mp4_stash(inst, bs->va + next, bs->size - next);
+		return ret;
+	}
+
+	/* Peek at this sample without letting it move the stream state. */
+	{
+		struct vdec_mpeg4_hdr saved = inst->hdr;
+		unsigned int bits = inst->hdr_bits;
+
+		ret = mp4_parse_header(inst, bs, &next);
+		placeholder = !ret && !inst->hdr.coded && !next;
+		inst->hdr = saved;
+		inst->hdr_bits = bits;
+	}
+
+	sm.va = inst->stash;
+	sm.size = inst->stash_len;
+	inst->stash_len = 0;
+	ret = mp4_decode_unit(inst, &sm, fb, res_chg, &next);
+	if (!placeholder && !ret)
+		ret = mp4_stash(inst, bs->va, bs->size);
+	return ret;
 }
 
 static int vdec_mpeg4_get_param(void *h_vdec, enum vdec_get_param_type type,
@@ -1019,8 +1457,12 @@ static int vdec_mpeg4_get_param(void *h_vdec, enum vdec_get_param_type type,
 	 * error return stalls the queue instead.
 	 */
 	case GET_PARAM_DISP_FRAME_BUFFER:
-		*(struct vdec_fb **)out = inst->disp_fb;
-		inst->disp_fb = NULL;
+		*(struct vdec_fb **)out = NULL;
+		if (inst->disp_head != inst->disp_tail) {
+			*(struct vdec_fb **)out = inst->disp_q[inst->disp_head];
+			inst->disp_head = (inst->disp_head + 1) %
+					  ARRAY_SIZE(inst->disp_q);
+		}
 		break;
 
 	/* References live in this decoder's own buffers, never the client's. */
@@ -1046,7 +1488,7 @@ static int vdec_mpeg4_get_param(void *h_vdec, enum vdec_get_param_type type,
 		break;
 	}
 	case GET_PARAM_DPB_SIZE:
-		*(unsigned int *)out = 2;
+		*(unsigned int *)out = 3;
 		break;
 	default:
 		return -EINVAL;
@@ -1063,6 +1505,7 @@ static void vdec_mpeg4_deinit(void *h_vdec)
 		return;
 
 	vdec_mpeg4_free_bufs(inst);
+	kvfree(inst->stash);
 	kfree(inst);
 }
 
