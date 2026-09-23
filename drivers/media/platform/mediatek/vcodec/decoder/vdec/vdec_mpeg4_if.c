@@ -135,6 +135,7 @@ struct vdec_mpeg4_hdr {
 };
 
 struct vdec_mpeg4_inst {
+	unsigned int trace_pic;
 	bool ufo;
 	u32 ufo_y_len;
 	u32 ufo_c_len;
@@ -250,14 +251,47 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	return 0;
 }
 
+static unsigned int mpeg4_trace;
+module_param(mpeg4_trace, uint, 0644);
+MODULE_PARM_DESC(mpeg4_trace, "Log this many register writes, in the vendor trace's form");
+
+/* Name each window by the physical base the vendor trace uses. */
+static void mp4_trace_w(struct vdec_mpeg4_inst *inst, void __iomem *base,
+			unsigned int reg, u32 val)
+{
+	struct vdec_mpeg4_hw_reg_base *r = &inst->reg_base;
+	u32 phys = 0;
+
+	if (base == r->misc)
+		phys = 0x16020000;
+	else if (base == r->vld)
+		phys = 0x16021000;
+	else if (base == r->top)
+		phys = 0x16021000, reg += 0x800;
+	else if (base == r->mc)
+		phys = 0x16022000;
+	else if (base == r->av)
+		phys = 0x16024000;
+	else if (base == r->pp)
+		phys = 0x16025000;
+	mpeg4_trace--;
+	pr_info("XDMP4 W 0x%08x +0x%05x 0x%08x\n", phys, reg, val);
+}
+
 static void mp4_sys_w(struct vdec_mpeg4_inst *inst, unsigned int reg, u32 val)
 {
+	if (mpeg4_trace) {
+		mpeg4_trace--;
+		pr_info("XDMP4 W 0x16000000 +0x%05x 0x%08x\n", reg, val);
+	}
 	mtk_vcodec_write_vdecsys(inst->ctx, reg, val);
 }
 
 static void mp4_w(struct vdec_mpeg4_inst *inst, void __iomem *base,
 		 unsigned int reg, u32 val)
 {
+	if (mpeg4_trace)
+		mp4_trace_w(inst, base, reg, val);
 	writel(val, base + reg);
 }
 
@@ -265,7 +299,10 @@ static void mp4_w(struct vdec_mpeg4_inst *inst, void __iomem *base,
 static void mp4_rmw(struct vdec_mpeg4_inst *inst, void __iomem *base,
 		    unsigned int reg, u32 val, u32 pad)
 {
-	writel(val | (pad & readl(base + reg)), base + reg);
+	val |= pad & readl(base + reg);
+	if (mpeg4_trace)
+		mp4_trace_w(inst, base, reg, val);
+	writel(val, base + reg);
 }
 
 static bool mpeg4_ufo = true;
@@ -856,8 +893,9 @@ static void mp4_write_mc_window(struct vdec_mpeg4_inst *inst,
 	mp4_w(inst, mc, 0x1fc, 0x00000001);
 	mp4_w(inst, mc, 0x200, hdr->qpel);
 	mp4_w(inst, mc, 0x204, hdr->rounding);
-	mp4_w(inst, mc, 0x208, hdr->width & 0x1fff);
-	mp4_w(inst, mc, 0x20c, hdr->height & 0x1fff);
+	/* Whole macroblocks: references clamp at the coded edge, as the vendor's do. */
+	mp4_w(inst, mc, 0x208, inst->coded_w & 0x1fff);
+	mp4_w(inst, mc, 0x20c, inst->coded_h & 0x1fff);
 	mp4_w(inst, mc, 0x21c, 0x00000000);
 	if (hdr->gmc_pts) {
 		mp4_w(inst, mc, 0x210, hdr->gmc_pts);
@@ -1381,6 +1419,8 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 
 	inst->ctx->irq_status = 0;
 	WRITE_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE], 0);
+	if (mpeg4_trace)
+		pr_info("XDMP4 === frame %u start === type %u\n", inst->trace_pic, hdr->pic_type);
 	mp4_w(inst, inst->reg_base.vld, MP4_VLD_SRST, 0x00000101);
 	mp4_write_init_regs(inst);
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_SRST_SEL, 0x00000001);
@@ -1419,6 +1459,10 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 		mp4_mc_sram_walk(inst);
 
 	mp4_break_hw(inst);
+	if (mpeg4_trace)
+		pr_info("XDMP4 === frame %u end === err 0x%08x\n", inst->trace_pic,
+			readl(inst->reg_base.vld + MP4_VLD_ERR));
+	inst->trace_pic++;
 	if (ret == -EBADMSG) {
 		mtk_vdec_err(inst->ctx, "MPEG-4 B picture dropped: bitstream error");
 		mp4_push_free(inst, fb);
