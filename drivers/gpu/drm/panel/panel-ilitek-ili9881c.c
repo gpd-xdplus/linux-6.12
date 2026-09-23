@@ -55,6 +55,8 @@ struct ili9881c {
 
 	struct regulator	*power;
 	struct gpio_desc	*reset;
+	/* XD+: blue indicator, lit while the panel is powered off */
+	struct gpio_desc	*indicator;
 
 	enum drm_panel_orientation	orientation;
 };
@@ -1350,6 +1352,7 @@ static int ili9881c_prepare(struct drm_panel *panel)
 	msleep(20 + ctx->desc->reset_settle_ms);
 
 init:
+	gpiod_set_value_cansleep(ctx->indicator, 0);
 	for (i = 0; i < ctx->desc->init_length; i++) {
 		const struct ili9881c_instr *instr = &ctx->desc->init[i];
 
@@ -1421,6 +1424,7 @@ static int ili9881c_unprepare(struct drm_panel *panel)
 {
 	struct ili9881c *ctx = panel_to_ili9881c(panel);
 
+	gpiod_set_value_cansleep(ctx->indicator, 1);
 	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	regulator_disable(ctx->power);
 	gpiod_set_value_cansleep(ctx->reset, 1);
@@ -1602,6 +1606,12 @@ static int ili9881c_dsi_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->reset))
 		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->reset),
 				     "Couldn't get our reset GPIO\n");
+
+	ctx->indicator = devm_gpiod_get_optional(&dsi->dev, "indicator",
+						 GPIOD_OUT_LOW);
+	if (IS_ERR(ctx->indicator))
+		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->indicator),
+				     "Couldn't get our indicator GPIO\n");
 
 	ret = of_drm_get_panel_orientation(dsi->dev.of_node, &ctx->orientation);
 	if (ret) {
