@@ -644,12 +644,7 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 			}
 		}
 
-		/* A new address is a new buffer; log every one of those too. */
-		static unsigned int xd_last_addr;
-		bool xd_new = addr != xd_last_addr;
-
-		xd_last_addr = addr;
-		if (xd_n++ < 8 || xd_n % 300 == 0 || xd_new) {
+		if (xd_n++ < 8 || xd_n % 300 == 0) {
 			struct iommu_domain *dom = iommu_get_domain_for_dev(dev);
 			phys_addr_t pa = dom ? iommu_iova_to_phys(dom, addr) : 0;
 
