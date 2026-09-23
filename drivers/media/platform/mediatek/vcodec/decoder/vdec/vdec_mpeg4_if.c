@@ -1379,6 +1379,21 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 	return 0;
 }
 
+/*
+ * Packed samples are in display order, but the anchor was decoded one sample
+ * before the B picture it follows, so the held anchor takes the later stamp.
+ */
+static void mp4_swap_ts(struct vdec_fb *b_fb, struct vdec_fb *anchor)
+{
+	struct vb2_buffer *b = &container_of(b_fb, struct mtk_video_dec_buf,
+					     frame_buffer)->m2m_buf.vb.vb2_buf;
+	struct vb2_buffer *a = &container_of(anchor, struct mtk_video_dec_buf,
+					     frame_buffer)->m2m_buf.vb.vb2_buf;
+
+	if (b->timestamp > a->timestamp)
+		swap(b->timestamp, a->timestamp);
+}
+
 static int mp4_stash(struct vdec_mpeg4_inst *inst, const u8 *data, size_t len)
 {
 	if (len > inst->stash_cap) {
@@ -1440,6 +1455,8 @@ static int vdec_mpeg4_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	sm.size = inst->stash_len;
 	inst->stash_len = 0;
 	ret = mp4_decode_unit(inst, &sm, fb, res_chg, &next);
+	if (!ret && inst->hdr.pic_type == MP4_PIC_B && inst->held_fb)
+		mp4_swap_ts(fb, inst->held_fb);
 	if (!placeholder && !ret)
 		ret = mp4_stash(inst, bs->va, bs->size);
 	return ret;
