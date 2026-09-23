@@ -599,7 +599,8 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 	hevc_w(vld, HEVC_VLD_BS_BASE64, base >> 6);
 	hevc_w(vld, HEVC_VLD_BS_END64, end >> 6);
 
-	hevc_poll_bit0(vld, HEVC_VLD_PROC_STAT, 50000);
+	/* Never reports NOP here, so the vendor's long spin is only lost time. */
+	hevc_poll_bit0(vld, HEVC_VLD_PROC_STAT, 32);
 
 	hevc_w(vld, HEVC_VLD_BS_BASE, base + consumed);
 	hevc_w(vld, HEVC_VLD_BS_END, end & ~0x3fU);
@@ -841,12 +842,13 @@ static bool hevc_wait_complete(struct vdec_hevc_inst *inst)
 	unsigned int i, settle;
 	bool done = false;
 
-	for (i = 0; i < 200; i++) {
+	/* Sleep in short steps: a busy wait here holds a core for the whole picture. */
+	for (i = 0; i < 1000; i++) {
 		if (hevc_is_complete(inst)) {
 			done = true;
 			break;
 		}
-		udelay(500);
+		usleep_range(100, 150);
 	}
 
 	if (!done)
