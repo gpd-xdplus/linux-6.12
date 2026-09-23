@@ -6,6 +6,7 @@
 #include "pvr_fw_startstop.h"
 #include "pvr_power.h"
 #include "pvr_queue.h"
+#include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_fwif.h"
 
 #include <drm/drm_drv.h>
@@ -71,6 +72,40 @@ pvr_power_request_idle(struct pvr_device *pvr_dev)
 }
 
 static int
+pvr_power_cancel_idle(struct pvr_device *pvr_dev)
+{
+	struct rogue_fwif_kccb_cmd pow_cmd;
+
+	pow_cmd.cmd_type = ROGUE_FWIF_KCCB_CMD_POW;
+	pow_cmd.cmd_data.pow_data.pow_type = ROGUE_FWIF_POW_FORCED_IDLE_REQ;
+	pow_cmd.cmd_data.pow_data.power_req_data.pow_request_type =
+		ROGUE_FWIF_POWER_CANCEL_FORCED_IDLE;
+
+	return pvr_power_send_command(pvr_dev, &pow_cmd);
+}
+
+static enum rogue_fwif_pow_state
+pvr_power_state(struct pvr_device *pvr_dev)
+{
+	return READ_ONCE(pvr_dev->fw_dev.fwif_sysdata->pow_state);
+}
+
+static void
+pvr_power_log_state(struct pvr_device *pvr_dev, const char *what, int err)
+{
+	struct rogue_fwif_ccb_ctl *ctrl = pvr_dev->kccb.ccb.ctrl;
+	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
+
+	dev_warn_ratelimited(from_pvr_device(pvr_dev)->dev,
+			     "%s failed (%d): pow_state %u sync %u kccb wr %u rd %u done %u hwr 0x%x\n",
+		 what, err, READ_ONCE(fw_dev->fwif_sysdata->pow_state),
+		 READ_ONCE(*fw_dev->power_sync), READ_ONCE(ctrl->write_offset),
+		 READ_ONCE(ctrl->read_offset),
+		 READ_ONCE(fw_dev->fwif_osdata->kccb_cmds_executed),
+		 READ_ONCE(fw_dev->fwif_sysdata->hwr_state_flags));
+}
+
+static int
 pvr_power_request_pwr_off(struct pvr_device *pvr_dev)
 {
 	struct rogue_fwif_kccb_cmd pow_cmd;
@@ -92,12 +127,27 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 		cancel_delayed_work_sync(&pvr_dev->watchdog.work);
 
 		err = pvr_power_request_idle(pvr_dev);
-		if (err)
-			return err;
+		/* The FW acknowledges a refused request too; the state tells them apart. */
+		if (!err && rpm_suspend && pvr_power_state(pvr_dev) != ROGUE_FWIF_POW_FORCED_IDLE)
+			err = -EBUSY;
+		if (!err)
+			err = pvr_power_request_pwr_off(pvr_dev);
+		if (!err && rpm_suspend && pvr_power_state(pvr_dev) != ROGUE_FWIF_POW_OFF)
+			err = -EBUSY;
+		if (err) {
+			pvr_power_log_state(pvr_dev, "FW power off", err);
+			if (!rpm_suspend)
+				return err;
 
-		err = pvr_power_request_pwr_off(pvr_dev);
-		if (err)
-			return err;
+			/* A latched runtime PM error leaves the GPU unusable until
+			 * reboot: keep the FW running and let runtime PM retry. */
+			err = pvr_power_cancel_idle(pvr_dev);
+			if (err)
+				pvr_power_log_state(pvr_dev, "FW idle cancel", err);
+			queue_delayed_work(pvr_dev->sched_wq, &pvr_dev->watchdog.work,
+					   msecs_to_jiffies(WATCHDOG_TIME_MS));
+			return -EBUSY;
+		}
 	}
 
 	if (rpm_suspend) {
@@ -106,6 +156,16 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 	}
 
 	err = pvr_fw_stop(pvr_dev);
+	if (err) {
+		pvr_power_log_state(pvr_dev, "FW stop", err);
+		dev_warn(from_pvr_device(pvr_dev)->dev,
+			 "FW stop: sidekick 0x%x slc 0x%x slc1 0x%llx bif 0x%x bifpm 0x%x\n",
+			 pvr_cr_read32(pvr_dev, ROGUE_CR_SIDEKICK_IDLE),
+			 pvr_cr_read32(pvr_dev, ROGUE_CR_SLC_IDLE),
+			 pvr_cr_read64(pvr_dev, ROGUE_CR_SLC_STATUS1),
+			 pvr_cr_read32(pvr_dev, ROGUE_CR_BIF_STATUS_MMU),
+			 pvr_cr_read32(pvr_dev, ROGUE_CR_BIFPM_STATUS_MMU));
+	}
 	if (err && rpm_suspend)
 		enable_irq(pvr_dev->irq);
 
