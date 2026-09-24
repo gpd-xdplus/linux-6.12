@@ -1246,7 +1246,8 @@
 };
 
 /* MT6630 combo on MSDC3 (SDIO). The WMT driver sequences PMU_EN and RST
- * itself, then asks the host to rescan; the card interrupts in-band. */
+ * itself, then asks the host to rescan; cap-sdio-irq keeps the core from
+ * polling the card for interrupts. */
 / {
 	connectivity-combo {
 		compatible = "mediatek,connectivity-combo";
@@ -1281,6 +1282,7 @@
 	sd-uhs-sdr50;
 	sd-uhs-sdr104;
 	keep-power-in-suspend;
+	cap-sdio-irq;
 	vmmc-supply = <&combo_vmmc>;
 	vqmmc-supply = <&mt6397_vio18_reg>;
 	#address-cells = <1>;
