@@ -146,6 +146,35 @@ static void pvr_device_process_active_queues(struct pvr_device *pvr_dev)
 	mutex_unlock(&pvr_dev->queues.lock);
 }
 
+static bool pvr_device_has_active_queues(struct pvr_device *pvr_dev)
+{
+	bool active;
+
+	mutex_lock(&pvr_dev->queues.lock);
+	active = !list_empty(&pvr_dev->queues.active);
+	mutex_unlock(&pvr_dev->queues.lock);
+
+	return active;
+}
+
+/* A done UFO can land after its event was processed, and an idle GPU sends
+ * no later event: look again shortly after, twice. */
+static void pvr_device_queues_recheck(struct work_struct *work)
+{
+	struct pvr_device *pvr_dev =
+		container_of(to_delayed_work(work), struct pvr_device, queues.recheck);
+
+	if (!pvr_dev->fw_dev.booted)
+		return;
+
+	pvr_kccb_wake_up_waiters(pvr_dev);
+	pvr_device_process_active_queues(pvr_dev);
+
+	if (atomic_dec_if_positive(&pvr_dev->queues.recheck_left) > 0 &&
+	    pvr_device_has_active_queues(pvr_dev))
+		mod_delayed_work(system_wq, &pvr_dev->queues.recheck, msecs_to_jiffies(10));
+}
+
 static irqreturn_t pvr_device_irq_thread_handler(int irq, void *data)
 {
 	struct pvr_device *pvr_dev = data;
@@ -167,6 +196,12 @@ static irqreturn_t pvr_device_irq_thread_handler(int irq, void *data)
 		pm_runtime_mark_last_busy(from_pvr_device(pvr_dev)->dev);
 
 		ret = IRQ_HANDLED;
+	}
+
+	if (ret == IRQ_HANDLED && pvr_dev->fw_dev.booted &&
+	    pvr_device_has_active_queues(pvr_dev)) {
+		atomic_set(&pvr_dev->queues.recheck_left, 2);
+		mod_delayed_work(system_wq, &pvr_dev->queues.recheck, 1);
 	}
 
 	/* Unmask FW irqs before returning, so new interrupts can be received. */
@@ -204,6 +239,7 @@ pvr_device_irq_init(struct pvr_device *pvr_dev)
 	struct platform_device *plat_dev = to_platform_device(drm_dev->dev);
 
 	init_waitqueue_head(&pvr_dev->kccb.rtn_q);
+	INIT_DELAYED_WORK(&pvr_dev->queues.recheck, pvr_device_queues_recheck);
 
 	pvr_dev->irq = platform_get_irq(plat_dev, 0);
 	if (pvr_dev->irq < 0)
@@ -226,6 +262,7 @@ static void
 pvr_device_irq_fini(struct pvr_device *pvr_dev)
 {
 	free_irq(pvr_dev->irq, pvr_dev);
+	cancel_delayed_work_sync(&pvr_dev->queues.recheck);
 }
 
 /**
