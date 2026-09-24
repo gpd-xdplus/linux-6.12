@@ -237,6 +237,15 @@ struct pvr_device {
 		/** @queues.lock: Lock protecting access to the active/idle
 		 *  lists. */
 		struct mutex lock;
+
+		/**
+		 * @queues.recheck: Re-reads active queues shortly after an event,
+		 * in case a done UFO landed after the event was processed.
+		 */
+		struct delayed_work recheck;
+
+		/** @queues.recheck_left: Rechecks left for the last event. */
+		atomic_t recheck_left;
 	} queues;
 
 	/**
