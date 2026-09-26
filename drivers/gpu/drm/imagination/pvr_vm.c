@@ -1178,6 +1178,33 @@ err_unlock:
 }
 
 /**
+ * pvr_vm_mapped_size_from() - Get the size mapped from a device-virtual address
+ *                             to the end of its mapping.
+ * @vm_ctx: Target VM context.
+ * @device_addr: Virtual device address inside a mapping.
+ *
+ * Returns:
+ *  * The number of bytes mapped from @device_addr to the end of the mapping
+ *    containing it, or
+ *  * 0 if @device_addr is not mapped.
+ */
+u64 pvr_vm_mapped_size_from(struct pvr_vm_context *vm_ctx, u64 device_addr)
+{
+	struct drm_gpuva *va;
+	u64 size = 0;
+
+	mutex_lock(&vm_ctx->lock);
+
+	va = drm_gpuva_find_first(&vm_ctx->gpuvm_mgr, device_addr, 1);
+	if (va)
+		size = va->va.addr + va->va.range - device_addr;
+
+	mutex_unlock(&vm_ctx->lock);
+
+	return size;
+}
+
+/**
  * pvr_vm_get_fw_mem_context: Get object representing firmware memory context
  * @vm_ctx: Target VM context.
  *
