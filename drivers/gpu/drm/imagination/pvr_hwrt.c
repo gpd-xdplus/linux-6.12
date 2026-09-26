@@ -475,13 +475,14 @@ pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
 		goto err_fini_kernel_structure;
 
 	for (; i < ARRAY_SIZE(hwrt->data); i++) {
+		/* Set before the free list can see this HWRT data. */
+		hwrt->data[i].hwrt_dataset = hwrt;
+
 		err = hwrt_data_init_fw_structure(pvr_file, hwrt, args,
 						  &args->rt_data_args[i],
 						  &hwrt->data[i]);
 		if (err < 0)
 			goto err_fini_data_structures;
-
-		hwrt->data[i].hwrt_dataset = hwrt;
 	}
 
 	kref_init(&hwrt->ref_count);
