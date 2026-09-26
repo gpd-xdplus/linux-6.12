@@ -18,11 +18,11 @@
  *   i2c2 @0x11009000 : gsensor @0x26, gyro @0x69
  *   i2c3 @0x11010000 : bq25892 @0x6b (charger, IRQ pio GPIO9), camera_main_af @0x18
  *   i2c4 @0x11011000 : alsps @0x29, lp8557_led @0x2c, tmp103 @0x70/71/72
- *   i2c6              : joystick(sf) @0x46  (analog sticks, ADC — "ADC keytouch")
+ *   i2c6              : stick MCU @0x46 (gamepad@46, IRQ GPIO104)
  *
  * INPUT: gamepad buttons and Back/Tasks/Mapper are plain GPIOs the vendor
- * polls; volume is on the SoC keypad; power is the PMIC key. Analog sticks
- * ("ADC keytouch", auxadc) are not ported.
+ * polls; volume is on the SoC keypad; power is the PMIC key. The gamepad
+ * buttons and sticks are one device, gamepad@46.
  *
  * Wifi (MT6630) is deferred — no mainline driver exists. The wifi node
  * is omitted entirely for now.
@@ -217,116 +217,6 @@
 		/* Vendor gpio_lcm_pwr_en. Not boot-on: probe cuts the supply LK left up. */
 		gpio = <&pio6397 14 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
-	};
-
-	/*
-	 * Gaming controller buttons. The vendor driver polls these GPIOs every
-	 * 10 ms and never uses their EINTs; the IRQ-driven gpio-keys saw none.
-	 * Name and codes follow the vendor "XBOX" device.
-	 */
-	gpio_keys: gpio-keys {
-		compatible = "gpio-keys-polled";
-		label = "XBOX";
-		poll-interval = <10>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&gpio_keys_pins>;
-
-		key-a {
-			label = "A";
-			gpios = <&pio 95 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_SOUTH>;
-			debounce-interval = <10>;
-		};
-		key-b {
-			label = "B";
-			gpios = <&pio 94 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_EAST>;
-			debounce-interval = <10>;
-		};
-		key-x {
-			label = "X";
-			gpios = <&pio 97 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_NORTH>;
-			debounce-interval = <10>;
-		};
-		key-y {
-			label = "Y";
-			gpios = <&pio 99 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_WEST>;
-			debounce-interval = <10>;
-		};
-		key-l {
-			label = "L";
-			gpios = <&pio 98 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_TL>;
-			debounce-interval = <10>;
-		};
-		key-r {
-			label = "R";
-			gpios = <&pio 93 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_TR>;
-			debounce-interval = <10>;
-		};
-		key-l2 {
-			label = "L2";
-			gpios = <&pio 30 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_TL2>;
-			debounce-interval = <10>;
-		};
-		key-r2 {
-			label = "R2";
-			gpios = <&pio 92 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_TR2>;
-			debounce-interval = <10>;
-		};
-		key-left {
-			label = "D-Pad Left";
-			gpios = <&pio 132 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_DPAD_LEFT>;
-			debounce-interval = <10>;
-		};
-		key-right {
-			label = "D-Pad Right";
-			gpios = <&pio 128 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_DPAD_RIGHT>;
-			debounce-interval = <10>;
-		};
-		key-up {
-			label = "D-Pad Up";
-			gpios = <&pio 130 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_DPAD_UP>;
-			debounce-interval = <10>;
-		};
-		key-down {
-			label = "D-Pad Down";
-			gpios = <&pio 129 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_DPAD_DOWN>;
-			debounce-interval = <10>;
-		};
-		key-l3 {
-			label = "L3";
-			gpios = <&pio 69 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_THUMBL>;
-			debounce-interval = <10>;
-		};
-		key-r3 {
-			label = "R3";
-			gpios = <&pio 70 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_THUMBR>;
-			debounce-interval = <10>;
-		};
-		key-start {
-			label = "Start";
-			gpios = <&pio 96 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_START>;
-			debounce-interval = <10>;
-		};
-		key-select {
-			label = "Select";
-			gpios = <&pio 131 GPIO_ACTIVE_LOW>;
-			linux,code = <BTN_SELECT>;
-			debounce-interval = <10>;
-		};
 	};
 
 	/* Back, Tasks and the "Gamepad Mapper" key; named as on the vendor kernel. */
@@ -652,17 +542,97 @@
 &i2c6 {
 	status = "okay";
 
-	sf_joystick: joystick@46 {
-		compatible = "sf,joystick";
+	/*
+	 * The whole controller: buttons on SoC GPIOs, polled every 10 ms, and the
+	 * stick MCU, read when it pulls GPIO104 low (it answers only then).
+	 */
+	gamepad: gamepad@46 {
+		compatible = "gpd,xdplus-gamepad";
 		reg = <0x46>;
-		interrupt-parent = <&pio>;
-		interrupts = <104 IRQ_TYPE_EDGE_FALLING>;
-		/*
-		 * TODO: no mainline driver for this custom joystick.
-		 * The BSP uses a custom "sf,joystick" binding.
-		 * The gpio-keys node above covers the same buttons via GPIO.
-		 */
-		status = "disabled";
+		interrupts-extended = <&pio 104 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&gpio_keys_pins &gamepad_irq_pins>;
+
+		key-a {
+			label = "A";
+			gpios = <&pio 95 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_SOUTH>;
+		};
+		key-b {
+			label = "B";
+			gpios = <&pio 94 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_EAST>;
+		};
+		key-x {
+			label = "X";
+			gpios = <&pio 97 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_NORTH>;
+		};
+		key-y {
+			label = "Y";
+			gpios = <&pio 99 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_WEST>;
+		};
+		key-l {
+			label = "L";
+			gpios = <&pio 98 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TL>;
+		};
+		key-r {
+			label = "R";
+			gpios = <&pio 93 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TR>;
+		};
+		key-l2 {
+			label = "L2";
+			gpios = <&pio 30 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TL2>;
+		};
+		key-r2 {
+			label = "R2";
+			gpios = <&pio 92 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_TR2>;
+		};
+		key-left {
+			label = "D-Pad Left";
+			gpios = <&pio 132 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_LEFT>;
+		};
+		key-right {
+			label = "D-Pad Right";
+			gpios = <&pio 128 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_RIGHT>;
+		};
+		key-up {
+			label = "D-Pad Up";
+			gpios = <&pio 130 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_UP>;
+		};
+		key-down {
+			label = "D-Pad Down";
+			gpios = <&pio 129 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_DPAD_DOWN>;
+		};
+		key-l3 {
+			label = "L3";
+			gpios = <&pio 69 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_THUMBL>;
+		};
+		key-r3 {
+			label = "R3";
+			gpios = <&pio 70 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_THUMBR>;
+		};
+		key-start {
+			label = "Start";
+			gpios = <&pio 96 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_START>;
+		};
+		key-select {
+			label = "Select";
+			gpios = <&pio 131 GPIO_ACTIVE_LOW>;
+			linux,code = <BTN_SELECT>;
+		};
 	};
 };
 
@@ -1100,6 +1070,15 @@
 	accdet_pins: accdet-pins {
 		pins {
 			pinmux = <MT8173_PIN_37_EINT16__FUNC_GPIO37>;
+			input-enable;
+			bias-disable;
+		};
+	};
+
+	/* Stick MCU interrupt; the vendor leaves it unbiased. */
+	gamepad_irq_pins: gamepad-irq-pins {
+		pins {
+			pinmux = <MT8173_PIN_104_MSDC2_CLK__FUNC_GPIO104>;
 			input-enable;
 			bias-disable;
 		};
