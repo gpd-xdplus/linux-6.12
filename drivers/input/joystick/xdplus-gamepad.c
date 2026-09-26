@@ -95,6 +95,13 @@ static unsigned int xdgp_code(struct xdgp *gp, unsigned int code)
 	return gp->profile == XDGP_DS4 ? xdgp_ds4_code(code) : code;
 }
 
+/* Native reports the D-pad as a hat, as standard Linux pads do. */
+static bool xdgp_is_hat(struct xdgp *gp, unsigned int code)
+{
+	return gp->profile == XDGP_NATIVE &&
+	       code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT;
+}
+
 static irqreturn_t xdgp_stick_irq(int irq, void *data)
 {
 	struct xdgp *gp = data;
@@ -131,19 +138,30 @@ static irqreturn_t xdgp_stick_irq(int irq, void *data)
 static void xdgp_poll(struct input_dev *input)
 {
 	struct xdgp *gp = input_get_drvdata(input);
+	int hat_x = 0, hat_y = 0;
 	unsigned int i;
 
 	for (i = 0; i < gp->nbuttons; i++) {
+		unsigned int code = gp->buttons[i].code;
 		int v = gpiod_get_value_cansleep(gp->buttons[i].gpiod);
 
 		if (v < 0)
 			continue;
-		input_report_key(input, xdgp_code(gp, gp->buttons[i].code), v);
+		if (xdgp_is_hat(gp, code)) {
+			hat_x += v * ((code == BTN_DPAD_RIGHT) - (code == BTN_DPAD_LEFT));
+			hat_y += v * ((code == BTN_DPAD_DOWN) - (code == BTN_DPAD_UP));
+			continue;
+		}
+		input_report_key(input, xdgp_code(gp, code), v);
 		/* The vendor module also reported L2/R2 as full-scale axes. */
-		if (gp->profile == XDGP_DS4 && gp->buttons[i].code == BTN_TL2)
+		if (gp->profile == XDGP_DS4 && code == BTN_TL2)
 			input_report_abs(input, ABS_RX, v ? XDGP_DS4_MAX : 0);
-		if (gp->profile == XDGP_DS4 && gp->buttons[i].code == BTN_TR2)
+		if (gp->profile == XDGP_DS4 && code == BTN_TR2)
 			input_report_abs(input, ABS_RY, v ? XDGP_DS4_MAX : 0);
+	}
+	if (gp->profile == XDGP_NATIVE) {
+		input_report_abs(input, ABS_HAT0X, hat_x);
+		input_report_abs(input, ABS_HAT0Y, hat_y);
 	}
 	input_sync(input);
 }
@@ -222,11 +240,16 @@ static struct input_dev *xdgp_create_input(struct xdgp *gp)
 					     XDGP_AXIS_FLAT);
 			input_abs_set_val(input, code, XDGP_CENTRE);
 		}
+		input_set_abs_params(input, ABS_HAT0X, -1, 1, 0, 0);
+		input_set_abs_params(input, ABS_HAT0Y, -1, 1, 0, 0);
 	}
 
-	for (i = 0; i < gp->nbuttons; i++)
-		input_set_capability(input, EV_KEY,
-				     xdgp_code(gp, gp->buttons[i].code));
+	for (i = 0; i < gp->nbuttons; i++) {
+		unsigned int code = gp->buttons[i].code;
+
+		if (!xdgp_is_hat(gp, code))
+			input_set_capability(input, EV_KEY, xdgp_code(gp, code));
+	}
 
 	ret = input_setup_polling(input, xdgp_poll);
 	if (ret)
