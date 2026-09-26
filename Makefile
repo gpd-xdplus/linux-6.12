@@ -38,6 +38,11 @@ __all:
 # descending is started. They are now explicitly listed as the
 # prepare rule.
 
+# GPD XD Plus: stamp the version banner with a neutral builder, never the
+# local account and host; the environment still overrides.
+export KBUILD_BUILD_USER ?= xdplus
+export KBUILD_BUILD_HOST ?= xdplus-builder
+
 this-makefile := $(lastword $(MAKEFILE_LIST))
 abs_srctree := $(realpath $(dir $(this-makefile)))
 abs_objtree := $(CURDIR)
