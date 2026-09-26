@@ -105,6 +105,13 @@
 			no-map;
 		};
 
+		/* In 4GB mode GPU writes to bus ~0 land here; keep the kernel
+		 * out until that GPU fault is fixed. */
+		gpu-low-alias@100000000 {
+			reg = <0x1 0x0 0x0 0x4000000>;
+			no-map;
+		};
+
 		/* Display register map snapshot for the DA peek. */
 		xdmap@44542000 {
 			reg = <0 0x44542000 0 0x20000>;
