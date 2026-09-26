@@ -5,14 +5,16 @@
  * One input device for the whole controller: sixteen buttons on SoC GPIOs,
  * sampled every poll (they have no usable interrupt), and two analog sticks
  * read from the stick microcontroller at i2c 0x46 as four bytes from register
- * 0x55. The vendor kernel split these across a prebuilt module and presented
- * the result as a Sony pad; this driver reports the Linux gamepad layout
- * under the device's own name so user space can key its mapping on that.
+ * 0x55. The MCU raises its interrupt only when a stick moves and answers only
+ * after raising it: at rest it NAKs or returns 0xff, so the sticks are read
+ * from the interrupt, never polled. The vendor kernel presented all this as a
+ * Sony pad; this driver reports the Linux gamepad layout under its own name.
  */
 
 #include <linux/bits.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
+#include <linux/interrupt.h>
 #include <linux/input.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -20,11 +22,11 @@
 
 #define XDGP_REG_STICKS		0x55
 #define XDGP_POLL_MS		10
-#define XDGP_AXIS_MAX		255
-#define XDGP_AXIS_FLAT		16
+/* Full deflection spans only about 56-199 of the byte; report 128 +- 68. */
+#define XDGP_AXIS_MIN		60
+#define XDGP_AXIS_MAX		196
+#define XDGP_AXIS_FLAT		10
 #define XDGP_AXIS_FUZZ		2
-/* Silence the log after this many consecutive stick read failures. */
-#define XDGP_ERR_QUIET		8
 
 struct xdgp_button {
 	struct gpio_desc *gpiod;
@@ -36,7 +38,6 @@ struct xdgp {
 	struct input_dev *input;
 	struct xdgp_button *buttons;
 	unsigned int nbuttons;
-	unsigned int read_errors;
 };
 
 /* Byte order from the MCU, and which bytes run opposite to the axis. */
@@ -51,27 +52,30 @@ static const struct {
 	{ ABS_RY, 2, true },
 };
 
-static void xdgp_report_sticks(struct xdgp *gp)
+static irqreturn_t xdgp_stick_irq(int irq, void *data)
 {
+	struct xdgp *gp = data;
 	u8 buf[4];
 	int ret, i;
 
 	ret = i2c_smbus_read_i2c_block_data(gp->client, XDGP_REG_STICKS,
 					    sizeof(buf), buf);
 	if (ret != sizeof(buf)) {
-		if (gp->read_errors++ < XDGP_ERR_QUIET)
-			dev_warn_ratelimited(&gp->client->dev,
-					     "stick read failed: %d\n", ret);
-		return;
+		dev_warn_ratelimited(&gp->client->dev, "stick read failed: %d\n",
+				     ret);
+		return IRQ_HANDLED;
 	}
-	gp->read_errors = 0;
 
 	for (i = 0; i < ARRAY_SIZE(xdgp_axes); i++) {
 		int v = buf[xdgp_axes[i].byte];
 
+		if (xdgp_axes[i].invert)
+			v = 255 - v;
 		input_report_abs(gp->input, xdgp_axes[i].code,
-				 xdgp_axes[i].invert ? XDGP_AXIS_MAX - v : v);
+				 clamp(v, XDGP_AXIS_MIN, XDGP_AXIS_MAX));
 	}
+	input_sync(gp->input);
+	return IRQ_HANDLED;
 }
 
 static void xdgp_poll(struct input_dev *input)
@@ -85,7 +89,6 @@ static void xdgp_poll(struct input_dev *input)
 		if (v >= 0)
 			input_report_key(input, gp->buttons[i].code, v);
 	}
-	xdgp_report_sticks(gp);
 	input_sync(input);
 }
 
@@ -133,6 +136,8 @@ static int xdgp_probe(struct i2c_client *client)
 	struct xdgp *gp;
 	int ret, i;
 
+	if (!client->irq)
+		return dev_err_probe(dev, -EINVAL, "no stick interrupt\n");
 	if (!i2c_check_functionality(client->adapter,
 				     I2C_FUNC_SMBUS_READ_I2C_BLOCK))
 		return -ENODEV;
@@ -155,18 +160,42 @@ static int xdgp_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	for (i = 0; i < ARRAY_SIZE(xdgp_axes); i++)
-		input_set_abs_params(gp->input, xdgp_axes[i].code, 0,
-				     XDGP_AXIS_MAX, XDGP_AXIS_FUZZ,
-				     XDGP_AXIS_FLAT);
+	/* Centre until the first movement: the MCU reports nothing at rest. */
+	for (i = 0; i < ARRAY_SIZE(xdgp_axes); i++) {
+		input_set_abs_params(gp->input, xdgp_axes[i].code,
+				     XDGP_AXIS_MIN, XDGP_AXIS_MAX,
+				     XDGP_AXIS_FUZZ, XDGP_AXIS_FLAT);
+		input_abs_set_val(gp->input, xdgp_axes[i].code, 128);
+	}
 
 	ret = input_setup_polling(gp->input, xdgp_poll);
 	if (ret)
 		return ret;
 	input_set_poll_interval(gp->input, XDGP_POLL_MS);
 
-	return input_register_device(gp->input);
+	ret = input_register_device(gp->input);
+	if (ret)
+		return ret;
+
+	return devm_request_threaded_irq(dev, client->irq, NULL,
+					 xdgp_stick_irq, IRQF_ONESHOT,
+					 "xdplus-gamepad", gp);
 }
+
+/* The lid presses the sticks when shut; they must not wake the SoC. */
+static int xdgp_suspend(struct device *dev)
+{
+	disable_irq(to_i2c_client(dev)->irq);
+	return 0;
+}
+
+static int xdgp_resume(struct device *dev)
+{
+	enable_irq(to_i2c_client(dev)->irq);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(xdgp_pm, xdgp_suspend, xdgp_resume);
 
 static const struct of_device_id xdgp_of_match[] = {
 	{ .compatible = "gpd,xdplus-gamepad" },
@@ -178,6 +207,7 @@ static struct i2c_driver xdgp_driver = {
 	.driver = {
 		.name = "xdplus-gamepad",
 		.of_match_table = xdgp_of_match,
+		.pm = pm_sleep_ptr(&xdgp_pm),
 	},
 	.probe = xdgp_probe,
 };
