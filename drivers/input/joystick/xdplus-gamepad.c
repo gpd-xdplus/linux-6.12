@@ -7,8 +7,13 @@
  * read from the stick microcontroller at i2c 0x46 as four bytes from register
  * 0x55. The MCU raises its interrupt only when a stick moves and answers only
  * after raising it: at rest it NAKs or returns 0xff, so the sticks are read
- * from the interrupt, never polled. The vendor kernel presented all this as a
- * Sony pad; this driver reports the Linux gamepad layout under its own name.
+ * from the interrupt, never polled.
+ *
+ * Two profiles, switched through the "profile" sysfs attribute: "native", the
+ * Linux gamepad layout under the device's own name, and "ds4", exactly what
+ * the vendor kernel sent (a DualShock 4 identity with its button codes), so
+ * that bindings made on that kernel keep working. A switch re-registers the
+ * input device.
  */
 
 #include <linux/bits.h>
@@ -18,6 +23,7 @@
 #include <linux/input.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/property.h>
 
 #define XDGP_REG_STICKS		0x55
@@ -25,8 +31,18 @@
 /* Full deflection spans only about 56-199 of the byte; report 128 +- 68. */
 #define XDGP_AXIS_MIN		60
 #define XDGP_AXIS_MAX		196
-#define XDGP_AXIS_FLAT		10
+/* The right stick rests up to 15 off centre; the vendor's dead zone was 16. */
+#define XDGP_AXIS_FLAT		16
 #define XDGP_AXIS_FUZZ		2
+#define XDGP_CENTRE		128
+#define XDGP_DS4_MAX		255
+
+enum xdgp_profile { XDGP_NATIVE, XDGP_DS4 };
+
+static const char * const xdgp_profile_names[] = {
+	[XDGP_NATIVE] = "native",
+	[XDGP_DS4] = "ds4",
+};
 
 struct xdgp_button {
 	struct gpio_desc *gpiod;
@@ -38,19 +54,46 @@ struct xdgp {
 	struct input_dev *input;
 	struct xdgp_button *buttons;
 	unsigned int nbuttons;
+	enum xdgp_profile profile;
+	struct mutex lock;	/* serialises profile switches */
 };
 
-/* Byte order from the MCU, and which bytes run opposite to the axis. */
-static const struct {
-	unsigned int code;
-	unsigned int byte;
-	bool invert;
-} xdgp_axes[] = {
-	{ ABS_X,  1, true },
-	{ ABS_Y,  0, true },
-	{ ABS_RX, 3, true },
-	{ ABS_RY, 2, true },
+/* MCU byte per stick axis; every byte runs opposite to its axis. */
+static const unsigned int xdgp_axis_byte[] = { 1, 0, 3, 2 };
+
+static const unsigned int xdgp_axis_code[][4] = {
+	[XDGP_NATIVE] = { ABS_X, ABS_Y, ABS_RX, ABS_RY },
+	[XDGP_DS4] = { ABS_X, ABS_Y, ABS_Z, ABS_RZ },
 };
+
+/* The vendor module's DualShock 4 code for each button. */
+static unsigned int xdgp_ds4_code(unsigned int code)
+{
+	switch (code) {
+	case BTN_SOUTH:		return 0x131;
+	case BTN_EAST:		return 0x132;
+	case BTN_NORTH:		return 0x130;
+	case BTN_WEST:		return 0x133;
+	case BTN_TL:		return 0x134;
+	case BTN_TR:		return 0x135;
+	case BTN_TL2:		return 0x136;
+	case BTN_TR2:		return 0x137;
+	case BTN_SELECT:	return 0x138;
+	case BTN_START:		return 0x139;
+	case BTN_THUMBL:	return 0x13a;
+	case BTN_THUMBR:	return 0x13b;
+	case BTN_DPAD_UP:	return 0x124;
+	case BTN_DPAD_RIGHT:	return 0x125;
+	case BTN_DPAD_DOWN:	return 0x126;
+	case BTN_DPAD_LEFT:	return 0x127;
+	default:		return code;
+	}
+}
+
+static unsigned int xdgp_code(struct xdgp *gp, unsigned int code)
+{
+	return gp->profile == XDGP_DS4 ? xdgp_ds4_code(code) : code;
+}
 
 static irqreturn_t xdgp_stick_irq(int irq, void *data)
 {
@@ -66,13 +109,20 @@ static irqreturn_t xdgp_stick_irq(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(xdgp_axes); i++) {
-		int v = buf[xdgp_axes[i].byte];
+	for (i = 0; i < ARRAY_SIZE(xdgp_axis_byte); i++) {
+		int v = clamp(255 - buf[xdgp_axis_byte[i]], XDGP_AXIS_MIN,
+			      XDGP_AXIS_MAX);
 
-		if (xdgp_axes[i].invert)
-			v = 255 - v;
-		input_report_abs(gp->input, xdgp_axes[i].code,
-				 clamp(v, XDGP_AXIS_MIN, XDGP_AXIS_MAX));
+		if (gp->profile == XDGP_DS4) {
+			int d = v - XDGP_CENTRE;
+			int span = XDGP_AXIS_MAX - XDGP_CENTRE - XDGP_AXIS_FLAT;
+
+			/* The vendor module applied the dead zone itself. */
+			d = d > XDGP_AXIS_FLAT ? d - XDGP_AXIS_FLAT :
+			    d < -XDGP_AXIS_FLAT ? d + XDGP_AXIS_FLAT : 0;
+			v = d * XDGP_DS4_MAX / span;
+		}
+		input_report_abs(gp->input, xdgp_axis_code[gp->profile][i], v);
 	}
 	input_sync(gp->input);
 	return IRQ_HANDLED;
@@ -86,8 +136,14 @@ static void xdgp_poll(struct input_dev *input)
 	for (i = 0; i < gp->nbuttons; i++) {
 		int v = gpiod_get_value_cansleep(gp->buttons[i].gpiod);
 
-		if (v >= 0)
-			input_report_key(input, gp->buttons[i].code, v);
+		if (v < 0)
+			continue;
+		input_report_key(input, xdgp_code(gp, gp->buttons[i].code), v);
+		/* The vendor module also reported L2/R2 as full-scale axes. */
+		if (gp->profile == XDGP_DS4 && gp->buttons[i].code == BTN_TL2)
+			input_report_abs(input, ABS_RX, v ? XDGP_DS4_MAX : 0);
+		if (gp->profile == XDGP_DS4 && gp->buttons[i].code == BTN_TR2)
+			input_report_abs(input, ABS_RY, v ? XDGP_DS4_MAX : 0);
 	}
 	input_sync(input);
 }
@@ -124,17 +180,135 @@ static int xdgp_parse_buttons(struct xdgp *gp)
 			return dev_err_probe(dev, PTR_ERR(b->gpiod),
 					     "%s: no gpio\n", label);
 		}
-		input_set_capability(gp->input, EV_KEY, b->code);
 		n++;
 	}
 	return 0;
+}
+
+static struct input_dev *xdgp_create_input(struct xdgp *gp)
+{
+	struct input_dev *input;
+	unsigned int i;
+	int ret;
+
+	input = input_allocate_device();
+	if (!input)
+		return ERR_PTR(-ENOMEM);
+
+	input->dev.parent = &gp->client->dev;
+	input->phys = "xdplus-gamepad/input0";
+	input_set_drvdata(input, gp);
+
+	if (gp->profile == XDGP_DS4) {
+		input->name = "DualShock 4";
+		input->id.bustype = BUS_USB;
+		input->id.vendor = 0x054c;
+		input->id.product = 0x05c4;
+		input->id.version = 0x0001;
+		for (i = 0; i < ARRAY_SIZE(xdgp_axis_byte); i++)
+			input_set_abs_params(input, xdgp_axis_code[XDGP_DS4][i],
+					     -XDGP_DS4_MAX, XDGP_DS4_MAX, 0, 0);
+		input_set_abs_params(input, ABS_RX, 0, XDGP_DS4_MAX, 0, 0);
+		input_set_abs_params(input, ABS_RY, 0, XDGP_DS4_MAX, 0, 0);
+	} else {
+		input->name = "GPD XD Plus Gamepad";
+		input->id.bustype = BUS_HOST;
+		/* Centre until the first movement: the MCU is silent at rest. */
+		for (i = 0; i < ARRAY_SIZE(xdgp_axis_byte); i++) {
+			unsigned int code = xdgp_axis_code[XDGP_NATIVE][i];
+
+			input_set_abs_params(input, code, XDGP_AXIS_MIN,
+					     XDGP_AXIS_MAX, XDGP_AXIS_FUZZ,
+					     XDGP_AXIS_FLAT);
+			input_abs_set_val(input, code, XDGP_CENTRE);
+		}
+	}
+
+	for (i = 0; i < gp->nbuttons; i++)
+		input_set_capability(input, EV_KEY,
+				     xdgp_code(gp, gp->buttons[i].code));
+
+	ret = input_setup_polling(input, xdgp_poll);
+	if (ret)
+		goto err;
+	input_set_poll_interval(input, XDGP_POLL_MS);
+
+	ret = input_register_device(input);
+	if (ret)
+		goto err;
+	return input;
+
+err:
+	input_free_device(input);
+	return ERR_PTR(ret);
+}
+
+static ssize_t profile_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct xdgp *gp = i2c_get_clientdata(to_i2c_client(dev));
+
+	return sysfs_emit(buf, "%s\n", xdgp_profile_names[gp->profile]);
+}
+
+static ssize_t profile_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct xdgp *gp = i2c_get_clientdata(to_i2c_client(dev));
+	enum xdgp_profile old;
+	struct input_dev *input;
+	int p;
+
+	p = sysfs_match_string(xdgp_profile_names, buf);
+	if (p < 0)
+		return p;
+
+	guard(mutex)(&gp->lock);
+	if (p == gp->profile)
+		return count;
+
+	/* The stick thread must never see a device being torn down. */
+	disable_irq(gp->client->irq);
+	input_unregister_device(gp->input);
+	old = gp->profile;
+	gp->profile = p;
+	input = xdgp_create_input(gp);
+	if (IS_ERR(input)) {
+		gp->profile = old;
+		gp->input = xdgp_create_input(gp);
+		if (IS_ERR(gp->input)) {
+			gp->input = NULL;
+			dev_err(dev, "gamepad lost: %ld\n", PTR_ERR(input));
+			return PTR_ERR(input);
+		}
+		enable_irq(gp->client->irq);
+		return PTR_ERR(input);
+	}
+	gp->input = input;
+	enable_irq(gp->client->irq);
+	return count;
+}
+static DEVICE_ATTR_RW(profile);
+
+static struct attribute *xdgp_attrs[] = {
+	&dev_attr_profile.attr,
+	NULL
+};
+ATTRIBUTE_GROUPS(xdgp);
+
+static void xdgp_unregister(void *data)
+{
+	struct xdgp *gp = data;
+
+	if (gp->input)
+		input_unregister_device(gp->input);
 }
 
 static int xdgp_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct xdgp *gp;
-	int ret, i;
+	int ret;
 
 	if (!client->irq)
 		return dev_err_probe(dev, -EINVAL, "no stick interrupt\n");
@@ -146,34 +320,18 @@ static int xdgp_probe(struct i2c_client *client)
 	if (!gp)
 		return -ENOMEM;
 	gp->client = client;
-
-	gp->input = devm_input_allocate_device(dev);
-	if (!gp->input)
-		return -ENOMEM;
-
-	gp->input->name = "GPD XD Plus Gamepad";
-	gp->input->phys = "xdplus-gamepad/input0";
-	gp->input->id.bustype = BUS_HOST;
-	input_set_drvdata(gp->input, gp);
+	gp->profile = XDGP_NATIVE;
+	mutex_init(&gp->lock);
+	i2c_set_clientdata(client, gp);
 
 	ret = xdgp_parse_buttons(gp);
 	if (ret)
 		return ret;
 
-	/* Centre until the first movement: the MCU reports nothing at rest. */
-	for (i = 0; i < ARRAY_SIZE(xdgp_axes); i++) {
-		input_set_abs_params(gp->input, xdgp_axes[i].code,
-				     XDGP_AXIS_MIN, XDGP_AXIS_MAX,
-				     XDGP_AXIS_FUZZ, XDGP_AXIS_FLAT);
-		input_abs_set_val(gp->input, xdgp_axes[i].code, 128);
-	}
-
-	ret = input_setup_polling(gp->input, xdgp_poll);
-	if (ret)
-		return ret;
-	input_set_poll_interval(gp->input, XDGP_POLL_MS);
-
-	ret = input_register_device(gp->input);
+	gp->input = xdgp_create_input(gp);
+	if (IS_ERR(gp->input))
+		return PTR_ERR(gp->input);
+	ret = devm_add_action_or_reset(dev, xdgp_unregister, gp);
 	if (ret)
 		return ret;
 
@@ -208,6 +366,7 @@ static struct i2c_driver xdgp_driver = {
 		.name = "xdplus-gamepad",
 		.of_match_table = xdgp_of_match,
 		.pm = pm_sleep_ptr(&xdgp_pm),
+		.dev_groups = xdgp_groups,
 	},
 	.probe = xdgp_probe,
 };
