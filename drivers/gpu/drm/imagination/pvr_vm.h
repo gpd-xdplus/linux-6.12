@@ -63,6 +63,8 @@ struct pvr_fw_object *
 pvr_vm_get_fw_mem_context(struct pvr_vm_context *vm_ctx);
 
 struct pvr_vm_context *pvr_vm_context_lookup(struct pvr_file *pvr_file, u32 handle);
+u64 pvr_vm_mapped_size_from(struct pvr_vm_context *vm_ctx, u64 device_addr);
+
 struct pvr_vm_context *pvr_vm_context_get(struct pvr_vm_context *vm_ctx);
 bool pvr_vm_context_put(struct pvr_vm_context *vm_ctx);
 void pvr_destroy_vm_contexts_for_file(struct pvr_file *pvr_file);

@@ -95,8 +95,7 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 	free_list->obj = free_list_obj;
 	free_list->free_list_gpu_addr = args->free_list_gpu_addr;
 	free_list->initial_num_pages = args->initial_num_pages;
-
-	pvr_vm_context_put(vm_ctx);
+	free_list->vm_ctx = vm_ctx;
 
 	return 0;
 
@@ -115,6 +114,7 @@ free_list_destroy_kernel_structure(struct pvr_free_list *free_list)
 	WARN_ON(!list_empty(&free_list->hwrt_list));
 
 	pvr_gem_object_put(free_list->obj);
+	pvr_vm_context_put(free_list->vm_ctx);
 }
 
 /**
