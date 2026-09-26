@@ -6,6 +6,7 @@
 #include "pvr_gem.h"
 #include "pvr_rogue_cr_defs_client.h"
 #include "pvr_rogue_fwif.h"
+#include "pvr_vm.h"
 
 #include <drm/drm_gem.h>
 #include <linux/bitops.h>
@@ -31,6 +32,9 @@ struct pvr_rt_mtile_info {
 	u32 num_tiles_x;
 	u32 num_tiles_y;
 };
+
+/* PM macrotile array per render target: 4x4 macrotiles, 8 bytes each. */
+#define MTA_SIZE_PER_RT (4 * 4 * 8)
 
 /* Size of Shadow Render Target Cache entry */
 #define SRTC_ENTRY_SIZE sizeof(u32)
@@ -61,6 +65,21 @@ hwrt_init_kernel_structure(struct pvr_file *pvr_file,
 	    pvr_get_free_list_min_pages(pvr_dev)) {
 		err = -EINVAL;
 		goto err_put_free_lists;
+	}
+
+	/* The PM writes a macrotile array per layer; a short one sends it astray. */
+	if (!PVR_HAS_FEATURE(pvr_dev, simple_internal_parameter_format)) {
+		struct pvr_vm_context *vm_ctx = hwrt->free_lists[ROGUE_FW_LOCAL_FREELIST]->vm_ctx;
+
+		for (int i = 0; i < ARRAY_SIZE(args->rt_data_args); i++) {
+			u64 addr = args->rt_data_args[i].macrotile_array_dev_addr;
+
+			if (pvr_vm_mapped_size_from(vm_ctx, addr) <
+			    (u64)args->layers * MTA_SIZE_PER_RT) {
+				err = -EINVAL;
+				goto err_put_free_lists;
+			}
+		}
 	}
 
 	return 0;
