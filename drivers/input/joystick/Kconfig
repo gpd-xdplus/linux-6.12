@@ -54,6 +54,17 @@ config JOYSTICK_ADC
 	  To compile this driver as a module, choose M here: the
 	  module will be called adc-joystick.
 
+config JOYSTICK_XDPLUS
+	tristate "GPD XD Plus built-in gamepad"
+	depends on I2C && GPIOLIB && OF
+	help
+	  Say Y here for the GPD XD Plus handheld's built-in controller:
+	  buttons on SoC GPIOs and two analog sticks behind an i2c
+	  microcontroller, reported as one gamepad.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called xdplus-gamepad.
+
 config JOYSTICK_ADI
 	tristate "Logitech ADI digital joysticks and gamepads"
 	select GAMEPORT
