@@ -73,7 +73,6 @@
 			super_partition = "system";
 			slot_select_misc = "para";
 			dynamic_partitions = "true";
-			dynamic_partitions_retrofit = "true";
 		};
 	};
 
