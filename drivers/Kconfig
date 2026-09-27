@@ -255,4 +255,6 @@ config ASHMEM
 
 	  If unsure, say Y for Android.
 
+source "drivers/kernelsu/Kconfig"
+
 endmenu
