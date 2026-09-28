@@ -70,7 +70,7 @@
 		android {
 			compatible = "android,firmware";
 			boot_devices = "soc/11230000.mmc";
-			super_partition = "system";
+			super_partition = "super";
 			slot_select_misc = "para";
 			dynamic_partitions = "true";
 		};
