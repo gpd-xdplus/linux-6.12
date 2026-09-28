@@ -81,7 +81,8 @@ static struct tz_slot *tz_win;
 static DECLARE_BITMAP(tz_slot_used, 64);
 static DEFINE_SPINLOCK(tz_slot_lock);
 
-static bool tz_trace = true;
+/* Per-call SMC trace; logs every keymaster call, so off unless asked for. */
+static bool tz_trace;
 module_param_named(trace, tz_trace, bool, 0644);
 
 static struct tz_slot *tz_slot_get(void)
