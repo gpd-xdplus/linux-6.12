@@ -2678,6 +2678,17 @@ static int mt6391_codec_prepare(struct snd_pcm_substream *substream,
 	} else if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		pr_debug("%s playback rate = %d\n", __func__, runtime->rate);
 		codec_data->sample_rate[MT6391_ADDA_DAC] = runtime->rate;
+		/* Same for the downlink: the amp switch runs before any rate is
+		 * known, so the first stream after boot played at 8 kHz, silent.
+		 */
+		if (mt6391_get_dl_status(codec_data)) {
+			uint32_t mode = mt6391_get_dl_input_mode(runtime->rate);
+
+			mt6391_set_reg(codec_data, MT6397_AFE_PMIC_NEWIF_CFG0,
+				       mode << 12, 0xf000);
+			mt6391_set_reg(codec_data, MT6397_AFE_DL_SRC2_CON0_H,
+				       mode << 12, 0xf000);
+		}
 	}
 	return 0;
 }
