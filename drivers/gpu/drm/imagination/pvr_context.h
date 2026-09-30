@@ -69,6 +69,11 @@ struct pvr_context {
 	 */
 	atomic_t faulty;
 
+	/**
+	 * @guilty_resets: Number of FW resets this context was blamed for.
+	 */
+	atomic_t guilty_resets;
+
 	/** @queues: Union containing all kind of queues. */
 	union {
 		struct {
@@ -220,6 +225,9 @@ int pvr_context_destroy(struct pvr_file *pvr_file, u32 handle);
 void pvr_destroy_contexts_for_file(struct pvr_file *pvr_file);
 
 void pvr_context_device_init(struct pvr_device *pvr_dev);
+
+void pvr_context_reset_notify(struct pvr_device *pvr_dev, u32 ctx_id,
+			      u32 reason, u32 flags);
 
 void pvr_context_device_fini(struct pvr_device *pvr_dev);
 

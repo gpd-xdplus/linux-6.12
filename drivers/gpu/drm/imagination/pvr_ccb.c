@@ -2,6 +2,7 @@
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
 #include "pvr_ccb.h"
+#include "pvr_context.h"
 #include "pvr_device.h"
 #include "pvr_drv.h"
 #include "pvr_dump.h"
@@ -165,6 +166,10 @@ process_fwccb_command(struct pvr_device *pvr_dev, struct rogue_fwif_fwccb_cmd *c
 	case ROGUE_FWIF_FWCCB_CMD_CONTEXT_RESET_NOTIFICATION:
 		pvr_dump_context_reset_notification(pvr_dev,
 						    &cmd->cmd_data.cmd_context_reset_notification);
+		pvr_context_reset_notify(pvr_dev,
+					 cmd->cmd_data.cmd_context_reset_notification.server_common_context_id,
+					 cmd->cmd_data.cmd_context_reset_notification.reset_reason,
+					 cmd->cmd_data.cmd_context_reset_notification.flags);
 		break;
 
 	default:
