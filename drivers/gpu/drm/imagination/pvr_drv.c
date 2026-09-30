@@ -726,6 +726,37 @@ pvr_ioctl_destroy_context(struct drm_device *drm_dev, void *raw_args,
 }
 
 /**
+ * pvr_ioctl_get_context_reset_status() - IOCTL to read a context's reset count
+ * @drm_dev: [IN] DRM device.
+ * @raw_args: [IN/OUT] Arguments passed to this IOCTL. This must be of type
+ *                     &struct drm_pvr_ioctl_get_context_reset_status_args.
+ * @file: [IN] DRM file private data.
+ *
+ * Called from userspace with %DRM_IOCTL_PVR_GET_CONTEXT_RESET_STATUS.
+ *
+ * Return:
+ *  * 0 on success, or
+ *  * -%EINVAL if the handle does not name a context of this file.
+ */
+static int
+pvr_ioctl_get_context_reset_status(struct drm_device *drm_dev, void *raw_args,
+				   struct drm_file *file)
+{
+	struct drm_pvr_ioctl_get_context_reset_status_args *args = raw_args;
+	struct pvr_file *pvr_file = file->driver_priv;
+	struct pvr_context *ctx;
+
+	ctx = pvr_context_lookup(pvr_file, args->handle);
+	if (!ctx)
+		return -EINVAL;
+
+	args->guilty_resets = atomic_read(&ctx->guilty_resets);
+	pvr_context_put(ctx);
+
+	return 0;
+}
+
+/**
  * pvr_ioctl_create_free_list() - IOCTL to create a free list
  * @drm_dev: [IN] DRM device.
  * @raw_args: [IN/OUT] Arguments passed to this IOCTL. This must be of type
@@ -1290,6 +1321,7 @@ static const struct drm_ioctl_desc pvr_drm_driver_ioctls[] = {
 	DRM_PVR_IOCTL(CREATE_HWRT_DATASET, create_hwrt_dataset, DRM_RENDER_ALLOW),
 	DRM_PVR_IOCTL(DESTROY_HWRT_DATASET, destroy_hwrt_dataset, DRM_RENDER_ALLOW),
 	DRM_PVR_IOCTL(SUBMIT_JOBS, submit_jobs, DRM_RENDER_ALLOW),
+	DRM_PVR_IOCTL(GET_CONTEXT_RESET_STATUS, get_context_reset_status, DRM_RENDER_ALLOW),
 };
 
 /* clang-format on */
