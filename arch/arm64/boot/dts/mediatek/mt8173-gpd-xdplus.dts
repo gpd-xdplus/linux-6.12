@@ -219,6 +219,9 @@
 		io-channels = <&pmic_auxadc 0>, <&pmic_auxadc 8>;
 		io-channel-names = "batsns", "batsns_ocv";
 		gpd,fuel-gauge = <&pmic_fgadc>;
+		/* BC1.1 charger-type detection: PMIC block, PHY D+/D- switch */
+		gpd,pmic = <&pmic>;
+		gpd,usb-phy = <&u2port0>;
 		status = "okay";
 	};
 
