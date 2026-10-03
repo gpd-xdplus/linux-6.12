@@ -12,13 +12,21 @@
  * voltage and the reading reads high.
  */
 
+#include <linux/bitfield.h>
+#include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/iio/consumer.h>
+#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/regmap.h>
+#include <linux/workqueue.h>
 
 struct xdplus_battery {
 	struct power_supply *psy;
@@ -30,6 +38,12 @@ struct xdplus_battery {
 	int charge_offset_uah;	/* counter reading that means "empty" */
 	bool coulomb;
 	unsigned long reanchor_at;	/* jiffies of the last re-anchor */
+	struct device *dev;
+	struct regmap *pmic;
+	void __iomem *u2phy;
+	struct notifier_block nb;
+	struct delayed_work bc12_work;
+	bool online;
 };
 
 /* At rest, how far the counter may drift from the voltage estimate. */
@@ -242,6 +256,172 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 	}
 }
 
+/*
+ * Charger-type detection. The bq25892 has no D+/D- detector of its own (its
+ * PSEL pin is strapped for 500 mA), so the PMIC's BC1.1 block does it, as on
+ * the vendor kernel, with the USB PHY's switch routing D+/D- to that block.
+ * Data contact detection is skipped: the gadget's D+ pull-up makes a host
+ * look like a dumb charger. Anything not echoing D- stays at 500 mA.
+ */
+#define MT6397_CHR_CON18		0x0024
+#define  BC11_CMP_OUT			BIT(7)
+#define  BC11_VSRC_EN			GENMASK(3, 2)
+#define  BC11_RST			BIT(1)
+#define  BC11_BB_CTRL			BIT(0)
+#define MT6397_CHR_CON19		0x0026
+#define  BC11_BIAS_EN			BIT(8)
+#define  BC11_IPU_EN			GENMASK(7, 6)
+#define  BC11_IPD_EN			GENMASK(5, 4)
+#define  BC11_CMP_EN			GENMASK(3, 2)
+#define  BC11_VREF_VTH			GENMASK(1, 0)
+#define U2PHY_ACR6			0x018
+#define  U2PHY_BC11_SW_EN		BIT(23)
+
+#define XDPLUS_BC12_DELAY		msecs_to_jiffies(300)
+
+enum { XDPLUS_SDP, XDPLUS_CDP, XDPLUS_DCP };
+
+static void xdplus_bc12_con19(struct xdplus_battery *bat, u32 val)
+{
+	regmap_update_bits(bat->pmic, MT6397_CHR_CON19,
+			   BC11_IPU_EN | BC11_IPD_EN | BC11_CMP_EN | BC11_VREF_VTH,
+			   val);
+}
+
+static bool xdplus_bc12_sample(struct xdplus_battery *bat)
+{
+	u32 val = 0;
+
+	msleep(80);
+	regmap_read(bat->pmic, MT6397_CHR_CON18, &val);
+	return val & BC11_CMP_OUT;
+}
+
+static int xdplus_bc12_detect(struct xdplus_battery *bat)
+{
+	bool primary, secondary = false;
+	u32 acr6;
+
+	acr6 = readl(bat->u2phy + U2PHY_ACR6);
+	writel(acr6 | U2PHY_BC11_SW_EN, bat->u2phy + U2PHY_ACR6);
+	udelay(1);
+
+	regmap_update_bits(bat->pmic, MT6397_CHR_CON19, BC11_BIAS_EN,
+			   BC11_BIAS_EN);
+	xdplus_bc12_con19(bat, 0);
+	regmap_update_bits(bat->pmic, MT6397_CHR_CON18,
+			   BC11_VSRC_EN | BC11_RST | BC11_BB_CTRL,
+			   BC11_RST | BC11_BB_CTRL);
+	msleep(50);
+
+	/* Primary: source on D+, does D- follow? */
+	regmap_update_bits(bat->pmic, MT6397_CHR_CON18, BC11_VSRC_EN,
+			   FIELD_PREP(BC11_VSRC_EN, 2));
+	xdplus_bc12_con19(bat, FIELD_PREP(BC11_IPD_EN, 1) |
+			       FIELD_PREP(BC11_CMP_EN, 1));
+	primary = xdplus_bc12_sample(bat);
+	regmap_update_bits(bat->pmic, MT6397_CHR_CON18, BC11_VSRC_EN, 0);
+	xdplus_bc12_con19(bat, 0);
+
+	/* Secondary: a DCP shorts D+ to D-, a CDP does not. */
+	if (primary) {
+		xdplus_bc12_con19(bat, FIELD_PREP(BC11_IPU_EN, 2) |
+				       FIELD_PREP(BC11_CMP_EN, 1) |
+				       FIELD_PREP(BC11_VREF_VTH, 1));
+		secondary = xdplus_bc12_sample(bat);
+		xdplus_bc12_con19(bat, 0);
+	}
+
+	regmap_update_bits(bat->pmic, MT6397_CHR_CON19, BC11_BIAS_EN, 0);
+	writel(readl(bat->u2phy + U2PHY_ACR6) & ~U2PHY_BC11_SW_EN,
+	       bat->u2phy + U2PHY_ACR6);
+	udelay(1);
+
+	if (!primary)
+		return XDPLUS_SDP;
+	return secondary ? XDPLUS_DCP : XDPLUS_CDP;
+}
+
+static void xdplus_bc12_work(struct work_struct *work)
+{
+	static const char * const names[] = { "SDP", "CDP", "DCP" };
+	static const int limits_ua[] = { 500000, 1500000, 2000000 };
+	struct xdplus_battery *bat = container_of(to_delayed_work(work),
+						  struct xdplus_battery,
+						  bc12_work);
+	union power_supply_propval v;
+	int type;
+
+	if (power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_ONLINE,
+				      &v))
+		return;
+	if (!v.intval || bat->online) {
+		bat->online = v.intval;
+		return;
+	}
+	bat->online = true;
+
+	type = xdplus_bc12_detect(bat);
+	v.intval = limits_ua[type];
+	power_supply_set_property(bat->charger,
+				  POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &v);
+	dev_info(bat->dev, "charger type %s, input limit %d mA\n",
+		 names[type], limits_ua[type] / 1000);
+}
+
+/* Called in atomic context: only queue the check. */
+static int xdplus_bc12_notify(struct notifier_block *nb, unsigned long event,
+			      void *data)
+{
+	struct xdplus_battery *bat = container_of(nb, struct xdplus_battery, nb);
+
+	if (data == bat->charger)
+		mod_delayed_work(system_wq, &bat->bc12_work, XDPLUS_BC12_DELAY);
+	return NOTIFY_OK;
+}
+
+static void xdplus_bc12_stop(void *data)
+{
+	struct xdplus_battery *bat = data;
+
+	power_supply_unreg_notifier(&bat->nb);
+	cancel_delayed_work_sync(&bat->bc12_work);
+	iounmap(bat->u2phy);
+}
+
+static int xdplus_bc12_init(struct xdplus_battery *bat, struct device *dev)
+{
+	struct device_node *np;
+	struct platform_device *pmic;
+
+	np = of_parse_phandle(dev->of_node, "gpd,pmic", 0);
+	if (!np)
+		return 0;
+	pmic = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pmic)
+		return -EPROBE_DEFER;
+	bat->pmic = dev_get_regmap(pmic->dev.parent, NULL);
+	put_device(&pmic->dev);
+	if (!bat->pmic)
+		return -EPROBE_DEFER;
+
+	np = of_parse_phandle(dev->of_node, "gpd,usb-phy", 0);
+	if (!np)
+		return dev_err_probe(dev, -EINVAL, "gpd,pmic without gpd,usb-phy\n");
+	bat->u2phy = of_iomap(np, 0);
+	of_node_put(np);
+	if (!bat->u2phy)
+		return -ENOMEM;
+
+	bat->dev = dev;
+	INIT_DELAYED_WORK(&bat->bc12_work, xdplus_bc12_work);
+	bat->nb.notifier_call = xdplus_bc12_notify;
+	power_supply_reg_notifier(&bat->nb);
+	schedule_delayed_work(&bat->bc12_work, 0);
+	return devm_add_action_or_reset(dev, xdplus_bc12_stop, bat);
+}
+
 static const struct power_supply_desc xdplus_battery_desc = {
 	.name = "battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
@@ -352,6 +532,10 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 		bat->vbat = NULL;
 		dev_info(dev, "no PMIC battery sense channel, using the charger\n");
 	}
+
+	ret = xdplus_bc12_init(bat, dev);
+	if (ret)
+		return ret;
 
 	cfg.drv_data = bat;
 	cfg.fwnode = dev_fwnode(dev);
