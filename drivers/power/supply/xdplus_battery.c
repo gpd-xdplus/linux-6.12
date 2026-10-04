@@ -15,6 +15,7 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
+#include <linux/init.h>
 #include <linux/iio/consumer.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
@@ -37,6 +38,7 @@ struct xdplus_battery {
 	struct iio_channel *ocv;
 	int charge_offset_uah;	/* counter reading that means "empty" */
 	bool coulomb;
+	int saved_cap;		/* level last written to the PMIC, -1 if none */
 	unsigned long reanchor_at;	/* jiffies of the last re-anchor */
 	struct device *dev;
 	struct regmap *pmic;
@@ -45,6 +47,23 @@ struct xdplus_battery {
 	struct delayed_work bc12_work;
 	bool online;
 };
+
+/*
+ * The reported level is kept in the spare bits of the RTC's alarm-hour
+ * register, where the vendor kernel kept it too: the PMIC holds them through
+ * a warm reset, and the RTC driver preserves them when it sets an alarm.
+ * Stored as level + 1, so a register nobody wrote reads as "nothing".
+ */
+#define XDPLUS_RTC_BBPU		0xe000
+#define XDPLUS_RTC_BBPU_CBUSY	BIT(6)
+#define XDPLUS_RTC_AL_HOU	0xe01c
+#define XDPLUS_RTC_SOC		GENMASK(14, 8)
+#define XDPLUS_RTC_WRTGR	0xe03c
+
+/* The bootloader's boot_reason values that mean the PMIC stayed powered. */
+#define XDPLUS_BR_WDT			3
+#define XDPLUS_BR_WDT_BY_PASS_PWK	4
+#define XDPLUS_BR_2SEC_REBOOT		6
 
 /* At rest, how far the counter may drift from the voltage estimate. */
 #define XDPLUS_REST_UA		60000
@@ -199,6 +218,47 @@ static void xdplus_battery_check_anchor(struct xdplus_battery *bat, int coulomb,
 	xdplus_battery_reanchor(bat, rest_cap, uah, "at rest, counter adrift");
 }
 
+static void xdplus_battery_save(struct xdplus_battery *bat, int cap)
+{
+	unsigned int busy;
+
+	if (!bat->pmic || cap == bat->saved_cap)
+		return;
+
+	if (regmap_update_bits(bat->pmic, XDPLUS_RTC_AL_HOU, XDPLUS_RTC_SOC,
+			       FIELD_PREP(XDPLUS_RTC_SOC, cap + 1)) ||
+	    regmap_write(bat->pmic, XDPLUS_RTC_WRTGR, 1))
+		return;
+	regmap_read_poll_timeout(bat->pmic, XDPLUS_RTC_BBPU, busy,
+				 !(busy & XDPLUS_RTC_BBPU_CBUSY), 100, 10000);
+	bat->saved_cap = cap;
+}
+
+static int xdplus_battery_saved(struct xdplus_battery *bat)
+{
+	unsigned int val;
+
+	if (!bat->pmic || regmap_read(bat->pmic, XDPLUS_RTC_AL_HOU, &val))
+		return -ENODATA;
+
+	val = FIELD_GET(XDPLUS_RTC_SOC, val);
+	if (val < 1 || val > 101)
+		return -ENODATA;
+	return val - 1;
+}
+
+static bool xdplus_battery_warm_reset(void)
+{
+	const char *p = strstr(saved_command_line, "boot_reason=");
+	int reason;
+
+	if (!p || sscanf(p, "boot_reason=%d", &reason) != 1)
+		return false;
+	return reason == XDPLUS_BR_WDT ||
+	       reason == XDPLUS_BR_WDT_BY_PASS_PWK ||
+	       reason == XDPLUS_BR_2SEC_REBOOT;
+}
+
 static int xdplus_battery_capacity_now(struct xdplus_battery *bat, int *capacity)
 {
 	int full = bat->info->charge_full_design_uah;
@@ -214,6 +274,7 @@ static int xdplus_battery_capacity_now(struct xdplus_battery *bat, int *capacity
 	*capacity = clamp(DIV_ROUND_CLOSEST(uah / 100, full / 10000), 0, 100);
 
 	xdplus_battery_check_anchor(bat, *capacity, uah);
+	xdplus_battery_save(bat, *capacity);
 	return 0;
 }
 
@@ -441,7 +502,8 @@ static void xdplus_battery_seed(struct xdplus_battery *bat)
 	struct device *dev = &bat->psy->dev;
 	union power_supply_propval c, st;
 	int full = bat->info->charge_full_design_uah;
-	int mv, cap, ret;
+	int mv, cap, saved, ret;
+	const char *from = "boot OCV";
 
 	if (!bat->fg || !bat->ocv || full <= 0)
 		return;
@@ -455,6 +517,18 @@ static void xdplus_battery_seed(struct xdplus_battery *bat)
 	cap = power_supply_batinfo_ocv2cap(bat->info, mv * 1000, 20);
 	if (cap < 0)
 		return;
+
+	/*
+	 * A warm reset leaves the latch at whatever the last power-on saw,
+	 * so the level reported just before the reset is the better seed.
+	 */
+	saved = xdplus_battery_warm_reset() ? xdplus_battery_saved(bat) : -ENODATA;
+	if (saved >= 0) {
+		dev_info(dev, "warm reset: last reported %d%%, power-on latch says %d%%\n",
+			 saved, cap);
+		cap = saved;
+		from = "boot OCV, level kept over the reset";
+	}
 
 	/*
 	 * The latch is only as good as the power-on it was taken at: a warm
@@ -481,7 +555,7 @@ static void xdplus_battery_seed(struct xdplus_battery *bat)
 
 	bat->charge_offset_uah = c.intval - (int)div_u64((u64)full * cap, 100);
 	bat->coulomb = true;
-	dev_info(dev, "seeded at %d%% from a %d mV boot OCV\n", cap, mv);
+	dev_info(dev, "seeded at %d%%, %d mV %s\n", cap, mv, from);
 }
 
 static int xdplus_battery_probe(struct platform_device *pdev)
@@ -555,6 +629,7 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 				     "battery node has no OCV table\n");
 	}
 
+	bat->saved_cap = -1;
 	xdplus_battery_seed(bat);
 
 	platform_set_drvdata(pdev, bat);
