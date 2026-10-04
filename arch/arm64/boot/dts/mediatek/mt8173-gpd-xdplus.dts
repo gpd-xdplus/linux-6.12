@@ -236,6 +236,30 @@
 		enable-active-high;
 	};
 
+	/* Vendor hdmi_power_control: the connector's supply switch */
+	hdmi_fixed_5v: regulator-hdmi-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "HDMI_5V";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&pio6397 37 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+	};
+
+	hdmi-connector {
+		compatible = "hdmi-connector";
+		label = "hdmi";
+		type = "c";
+		ddc-i2c-bus = <&hdmiddc0>;
+
+		port {
+			hdmi_connector_in: endpoint {
+				remote-endpoint = <&hdmi0_out>;
+			};
+		};
+	};
+
 	/* Back, Tasks and the "Gamepad Mapper" key; named as on the vendor kernel. */
 	nav_keys: nav-keys {
 		compatible = "gpio-keys-polled";
@@ -737,18 +761,36 @@
 	};
 };
 
+/* Mini-HDMI: OVL1 -> RDMA1 -> DPI0 -> the SoC's own HDMI transmitter */
 &dpi0 {
-	status = "disabled";
+	status = "okay";
 };
 
-/* HDMI: the XD+ has an HDMI output (MTK internal HDMI) */
 &hdmi0 {
-	status = "disabled";
-	/* TODO: enable if HDMI output is needed */
+	status = "okay";
+
+	ports {
+		port@1 {
+			reg = <1>;
+
+			hdmi0_out: endpoint {
+				remote-endpoint = <&hdmi_connector_in>;
+			};
+		};
+	};
 };
 
 &hdmi_phy {
-	status = "disabled";
+	status = "okay";
+};
+
+&cec {
+	status = "okay";
+};
+
+&hdmiddc0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&hdmi_ddc_pins>;
 };
 
 /* PWM0: backlight */
@@ -1050,6 +1092,13 @@
 };
 
 &pio {
+	hdmi_ddc_pins: hdmi-ddc-pins {
+		pins {
+			pinmux = <MT8173_PIN_19_HDMISCK__FUNC_HDMISCK>,
+				 <MT8173_PIN_20_HDMISD__FUNC_HDMISD>;
+		};
+	};
+
 	/* Speaker power amplifier enable, driven by the codec driver */
 	extspkamp_pins: extspkamp-pins {
 		pins {
@@ -1309,7 +1358,7 @@
  */
 
 /* Audio: the MT8173 AFE reaches the MT6391 codec in the PMIC over the
- * internal ADDA link. HDMI audio is left out while hdmi0 is disabled.
+ * internal ADDA link; HDMI audio goes through the transmitter's hdmi-codec.
  */
 &afe {
 	status = "okay";
@@ -1319,7 +1368,7 @@
 	sound {
 		compatible = "mediatek,mt8173-mt6391";
 		mediatek,platform = <&afe>;
-		mediatek,audio-codec = <&mt6397codec>;
+		mediatek,audio-codec = <&mt6397codec>, <&hdmi0>;
 	};
 };
 
