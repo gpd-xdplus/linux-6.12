@@ -26,6 +26,7 @@
 
 #define MTK_MDP_FMT_FLAG_OUTPUT		BIT(0)
 #define MTK_MDP_FMT_FLAG_CAPTURE	BIT(1)
+#define MTK_MDP_FMT_FLAG_DIRECT		BIT(2)
 
 #define MTK_MDP_VPU_INIT		BIT(0)
 #define MTK_MDP_CTX_ERROR		BIT(5)
@@ -147,6 +148,7 @@ struct mtk_mdp_variant {
  * @id_counter:	An integer id given to the next opened context
  * @wdt_wq:	work queue for VPU watchdog
  * @wdt_work:	worker for VPU watchdog
+ * @direct:	CPU-driven RGB path, NULL when unavailable
  */
 struct mtk_mdp_dev {
 	struct mutex			lock;
@@ -165,6 +167,7 @@ struct mtk_mdp_dev {
 	unsigned long			id_counter;
 	struct workqueue_struct		*wdt_wq;
 	struct work_struct		wdt_work;
+	struct mtk_mdp_direct		*direct;
 };
 
 /**
