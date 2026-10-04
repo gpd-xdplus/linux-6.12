@@ -19,6 +19,7 @@
 #include <linux/workqueue.h>
 
 #include "mtk_mdp_core.h"
+#include "mtk_mdp_direct.h"
 #include "mtk_mdp_m2m.h"
 #include "mtk_vpu.h"
 
@@ -164,6 +165,9 @@ static int mtk_mdp_probe(struct platform_device *pdev)
 
 		mtk_mdp_register_component(mdp, comp);
 	}
+
+	/* Optional: without it the RGB formats fail their jobs. */
+	mtk_mdp_direct_init(mdp);
 
 	mdp->job_wq = create_singlethread_workqueue(MTK_MDP_MODULE_NAME);
 	if (!mdp->job_wq) {

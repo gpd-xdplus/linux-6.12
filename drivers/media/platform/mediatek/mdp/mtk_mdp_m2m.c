@@ -15,6 +15,7 @@
 #include <media/v4l2-ioctl.h>
 
 #include "mtk_mdp_core.h"
+#include "mtk_mdp_direct.h"
 #include "mtk_mdp_m2m.h"
 #include "mtk_mdp_regs.h"
 #include "mtk_vpu.h"
@@ -87,6 +88,25 @@ static const struct mtk_mdp_fmt mtk_mdp_formats[] = {
 		.num_comp	= 3,
 		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
 				  MTK_MDP_FMT_FLAG_CAPTURE,
+	}, {
+		/* RGB goes through the CPU-driven path, not the VPU. */
+		.pixelformat	= V4L2_PIX_FMT_RGBA32,
+		.depth		= { 32 },
+		.row_depth	= { 32 },
+		.num_planes	= 1,
+		.num_comp	= 1,
+		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
+				  MTK_MDP_FMT_FLAG_CAPTURE |
+				  MTK_MDP_FMT_FLAG_DIRECT,
+	}, {
+		.pixelformat	= V4L2_PIX_FMT_RGBX32,
+		.depth		= { 32 },
+		.row_depth	= { 32 },
+		.num_planes	= 1,
+		.num_comp	= 1,
+		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
+				  MTK_MDP_FMT_FLAG_CAPTURE |
+				  MTK_MDP_FMT_FLAG_DIRECT,
 	}
 };
 
@@ -191,7 +211,7 @@ static const struct mtk_mdp_fmt *mtk_mdp_try_fmt_mplane(struct mtk_mdp_ctx *ctx,
 	int i;
 
 	fmt = mtk_mdp_find_fmt(pix_mp->pixelformat, f->type);
-	if (!fmt)
+	if (!fmt || (mtk_mdp_direct_fmt(fmt) && !mdp->direct))
 		fmt = mtk_mdp_find_fmt_by_index(0, f->type);
 	if (!fmt) {
 		dev_dbg(&ctx->mdp_dev->pdev->dev,
@@ -446,7 +466,7 @@ static void mtk_mdp_prepare_addr(struct mtk_mdp_ctx *ctx,
 		addr->addr[i] = vb2_dma_contig_plane_dma_addr(vb, i) +
 				vb->planes[i].data_offset;
 
-	if (planes == 1) {
+	if (planes == 1 && !mtk_mdp_direct_fmt(frame->fmt)) {
 		if (frame->fmt->pixelformat == V4L2_PIX_FMT_YVU420) {
 			addr->addr[1] = (dma_addr_t)(addr->addr[0] + pix_size);
 			addr->addr[2] = (dma_addr_t)(addr->addr[1] +
@@ -516,6 +536,17 @@ static void mtk_mdp_m2m_worker(struct work_struct *work)
 	}
 
 	mtk_mdp_m2m_get_bufs(ctx);
+
+	if (mtk_mdp_direct_job(ctx)) {
+		ret = mtk_mdp_direct_process(ctx);
+		if (ret) {
+			dev_err(&mdp->pdev->dev, "direct processing failed: %d",
+				ret);
+			goto worker_end;
+		}
+		buf_state = VB2_BUF_STATE_DONE;
+		goto worker_end;
+	}
 
 	mtk_mdp_hw_set_input_addr(ctx, &ctx->s_frame.addr);
 	mtk_mdp_hw_set_output_addr(ctx, &ctx->d_frame.addr);
