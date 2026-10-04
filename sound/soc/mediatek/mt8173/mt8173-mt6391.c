@@ -7,7 +7,9 @@
  * end; HDMI audio goes out through the display driver's hdmi-codec.
  */
 
+#include <linux/device.h>
 #include <linux/module.h>
+#include <sound/jack.h>
 #include <sound/soc.h>
 
 /* The HDMI pair comes last so a board without HDMI can simply shorten the
@@ -20,6 +22,94 @@ enum {
 	DAI_LINK_HDMI,
 	DAI_LINK_HDMI_BE,
 };
+
+/*
+ * Android's framework learns of an HDMI audio sink from the vendor kernels'
+ * "switch" class: /sys/class/switch/hdmi_audio/state plus a change uevent
+ * carrying SWITCH_NAME and SWITCH_STATE. Mainline has no such class, so the
+ * card provides that one device, driven by the hdmi-codec's plug report.
+ */
+static const struct class xd_switch_class = {
+	.name = "switch",
+};
+
+static struct device *xd_hdmi_switch;
+static int xd_hdmi_switch_state;
+static struct snd_soc_jack xd_hdmi_jack;
+
+static ssize_t state_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	return sysfs_emit(buf, "%d\n", xd_hdmi_switch_state);
+}
+static DEVICE_ATTR_RO(state);
+
+static ssize_t name_show(struct device *dev, struct device_attribute *attr,
+			 char *buf)
+{
+	return sysfs_emit(buf, "%s\n", dev_name(dev));
+}
+static DEVICE_ATTR_RO(name);
+
+static int xd_hdmi_jack_event(struct notifier_block *nb, unsigned long status,
+			      void *data)
+{
+	char state[20];
+	char *envp[] = { "SWITCH_NAME=hdmi_audio", state, NULL };
+	int plugged = !!(status & SND_JACK_LINEOUT);
+
+	if (!xd_hdmi_switch || plugged == xd_hdmi_switch_state)
+		return NOTIFY_OK;
+	xd_hdmi_switch_state = plugged;
+	snprintf(state, sizeof(state), "SWITCH_STATE=%d", plugged);
+	kobject_uevent_env(&xd_hdmi_switch->kobj, KOBJ_CHANGE, envp);
+	return NOTIFY_OK;
+}
+
+static struct notifier_block xd_hdmi_jack_nb = {
+	.notifier_call = xd_hdmi_jack_event,
+};
+
+static void xd_hdmi_switch_remove(void *data)
+{
+	device_unregister(xd_hdmi_switch);
+	xd_hdmi_switch = NULL;
+	class_unregister(&xd_switch_class);
+}
+
+static int xd_hdmi_switch_create(struct device *parent)
+{
+	int ret;
+
+	ret = class_register(&xd_switch_class);
+	if (ret)
+		return ret;
+	xd_hdmi_switch = device_create(&xd_switch_class, NULL, MKDEV(0, 0), NULL,
+				       "hdmi_audio");
+	if (IS_ERR(xd_hdmi_switch)) {
+		ret = PTR_ERR(xd_hdmi_switch);
+		xd_hdmi_switch = NULL;
+		class_unregister(&xd_switch_class);
+		return ret;
+	}
+	device_create_file(xd_hdmi_switch, &dev_attr_state);
+	device_create_file(xd_hdmi_switch, &dev_attr_name);
+	return devm_add_action_or_reset(parent, xd_hdmi_switch_remove, NULL);
+}
+
+static int mt8173_mt6391_hdmi_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
+	int ret;
+
+	/* VIDEOOUT, not LINEOUT: Android would take that switch for a line jack. */
+	ret = snd_soc_card_jack_new(rtd->card, "HDMI Jack", SND_JACK_VIDEOOUT,
+				    &xd_hdmi_jack);
+	if (ret)
+		return ret;
+	snd_soc_jack_notifier_register(&xd_hdmi_jack, &xd_hdmi_jack_nb);
+	return snd_soc_component_set_jack(codec, &xd_hdmi_jack, NULL);
+}
 
 SND_SOC_DAILINK_DEFS(playback,
 	DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
@@ -86,6 +176,7 @@ static struct snd_soc_dai_link mt8173_mt6391_dais[] = {
 		.name = "HDMI BE",
 		.no_pcm = 1,
 		.dpcm_playback = 1,
+		.init = mt8173_mt6391_hdmi_init,
 		SND_SOC_DAILINK_REG(hdmi_be),
 	},
 };
@@ -129,10 +220,14 @@ static int mt8173_mt6391_dev_probe(struct platform_device *pdev)
 	/* HDMI audio is optional: without it the card stops at the ADDA link. */
 	hdmi_node = of_parse_phandle(pdev->dev.of_node,
 				     "mediatek,audio-codec", 1);
-	if (hdmi_node)
+	if (hdmi_node) {
 		mt8173_mt6391_dais[DAI_LINK_HDMI_BE].codecs->of_node = hdmi_node;
-	else
+		ret = xd_hdmi_switch_create(&pdev->dev);
+		if (ret)
+			dev_warn(&pdev->dev, "no hdmi_audio switch: %d\n", ret);
+	} else {
 		card->num_links = DAI_LINK_HDMI;
+	}
 
 	card->dev = &pdev->dev;
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
