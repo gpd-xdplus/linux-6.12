@@ -14,7 +14,7 @@
 
 #include "pvr_rogue_fwif_client.h"
 
-#define MAX_DEADLINE_MS 30000
+#define MAX_DEADLINE_MS 10000
 /* XD+: a frame here is milliseconds; report a hung job in seconds. */
 #define SCHED_TIMEOUT_PERIOD 5000
 
@@ -693,9 +693,19 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 		cmd->partial_render_geom_frag_fence.value = job->done_fence->seqno - 1;
 	}
 
-	/* Submit job to FW */
-	pvr_cccb_write_command_with_header(cccb, job->fw_ccb_cmd_type, job->cmd_len, job->cmd,
-					   job->id, job->id);
+	/* A context the FW blamed for a reset only advances its timeline: its
+	 * queued work would overrun again. The FW needs a NULL command to anchor
+	 * the fence and update, as in the DDK's kick sync.
+	 */
+	if (atomic_read(&job->ctx->faulty)) {
+		dma_fence_set_error(job->done_fence, -EIO);
+		pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_NULL, 0, NULL,
+						   job->id, job->id);
+	} else {
+		/* Submit job to FW */
+		pvr_cccb_write_command_with_header(cccb, job->fw_ccb_cmd_type, job->cmd_len,
+						   job->cmd, job->id, job->id);
+	}
 
 	/* Signal the job fence. */
 	pvr_fw_object_get_fw_addr(queue->timeline_ufo.fw_obj, &ufos[0].addr);
@@ -841,7 +851,11 @@ pvr_queue_timedout_job(struct drm_sched_job *s_job)
 		return DRM_GPU_SCHED_STAT_NOMINAL;
 	}
 
-	dev_err(sched->dev, "Job timeout\n");
+	job = container_of(s_job, struct pvr_job, base);
+	dev_err(sched->dev, "Job timeout: ctx %u type %u job %u seqno %llu timeline %u guilty %d\n",
+		queue->ctx->ctx_id, queue->type, job->id, job->done_fence->seqno,
+		READ_ONCE(*queue->timeline_ufo.value),
+		atomic_read(&queue->ctx->guilty_resets));
 
 	/* Before we stop the scheduler, make sure the queue is out of any list, so
 	 * any call to pvr_queue_update_active_state_locked() that might happen
