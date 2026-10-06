@@ -69,6 +69,9 @@ struct pvr_job {
 	/** @ctx: Pointer to owning context. */
 	struct pvr_context *ctx;
 
+	/** @guilty_gen: @ctx's guilty reset count when the job was created. */
+	u32 guilty_gen;
+
 	/** @cmd: Command data. Format depends on @type. */
 	void *cmd;
 
