@@ -693,11 +693,10 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 		cmd->partial_render_geom_frag_fence.value = job->done_fence->seqno - 1;
 	}
 
-	/* A context the FW blamed for a reset only advances its timeline: its
-	 * queued work would overrun again. The FW needs a NULL command to anchor
-	 * the fence and update, as in the DDK's kick sync.
+	/* Work queued before the FW blamed the context for a reset would overrun
+	 * again: send a NULL command, which still anchors the fence and update.
 	 */
-	if (atomic_read(&job->ctx->faulty)) {
+	if (job->guilty_gen != (u32)atomic_read(&job->ctx->guilty_resets)) {
 		dma_fence_set_error(job->done_fence, -EIO);
 		pvr_cccb_write_command_with_header(cccb, ROGUE_FWIF_CCB_CMD_TYPE_NULL, 0, NULL,
 						   job->id, job->id);
