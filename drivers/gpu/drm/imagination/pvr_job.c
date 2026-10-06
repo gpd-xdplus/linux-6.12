@@ -439,6 +439,7 @@ create_job(struct pvr_device *pvr_dev,
 		err = -EINVAL;
 		goto err_put_job;
 	}
+	job->guilty_gen = atomic_read(&job->ctx->guilty_resets);
 
 	if (args->hwrt.set_handle) {
 		job->hwrt = pvr_hwrt_data_lookup(pvr_file, args->hwrt.set_handle,

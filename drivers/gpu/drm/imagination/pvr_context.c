@@ -431,11 +431,9 @@ pvr_context_reset_notify(struct pvr_device *pvr_dev, u32 ctx_id, u32 reason,
 	/* Release erases the ID before freeing, so the lock keeps ctx alive. */
 	xa_lock(&pvr_dev->ctx_ids);
 	ctx = xa_load(&pvr_dev->ctx_ids, ctx_id);
-	if (ctx) {
+	/* Jobs queued before this reset are dropped; later ones run. */
+	if (ctx)
 		atomic_inc(&ctx->guilty_resets);
-		/* Lost: drm_sched cancels its queued jobs, submit refuses new ones. */
-		atomic_set(&ctx->faulty, 1);
-	}
 	xa_unlock(&pvr_dev->ctx_ids);
 }
 
