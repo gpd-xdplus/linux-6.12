@@ -326,6 +326,8 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
 ddp_cmdq_cb_out:
 
 	if (mtk_crtc->pending_needs_vblank) {
+		/* This frame's vblank irq may not have run: stamp the event with it. */
+		drm_crtc_handle_vblank(&mtk_crtc->base);
 		mtk_crtc_finish_page_flip(mtk_crtc);
 		mtk_crtc->pending_needs_vblank = false;
 	}
