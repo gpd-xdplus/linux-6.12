@@ -580,24 +580,29 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 	 */
 	WARN_ON(pvr_power_get_clear(pvr_dev));
 
+	/*
+	 * A hard reset waits for the threaded IRQ handler, which may itself be
+	 * waiting for reset_sem in a firmware-requested soft reset: wait first.
+	 */
+	if (hard_reset)
+		disable_irq(pvr_dev->irq);
+
 	down_write(&pvr_dev->reset_sem);
 
 	if (pvr_dev->lost) {
+		if (hard_reset)
+			enable_irq(pvr_dev->irq);
 		err = -EIO;
 		goto err_up_write;
 	}
 
-	/* Disable IRQs for the duration of the reset. */
-	if (hard_reset) {
-		disable_irq(pvr_dev->irq);
-	} else {
-		/*
-		 * Soft reset is triggered as a response to a FW command to the Host and is
-		 * processed from the threaded IRQ handler. This code cannot (nor needs to)
-		 * wait for any IRQ processing to complete.
-		 */
+	/*
+	 * Soft reset is triggered as a response to a FW command to the Host and is
+	 * processed from the threaded IRQ handler. This code cannot (nor needs to)
+	 * wait for any IRQ processing to complete.
+	 */
+	if (!hard_reset)
 		disable_irq_nosync(pvr_dev->irq);
-	}
 
 	do {
 		if (hard_reset) {
