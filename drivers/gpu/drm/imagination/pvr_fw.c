@@ -18,10 +18,12 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_mm.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/sizes.h>
+#include <linux/workqueue.h>
 
 #define FW_MAX_SUPPORTED_MAJOR_VERSION 1
 
@@ -1080,22 +1082,9 @@ pvr_fw_mts_schedule(struct pvr_device *pvr_dev, u32 val)
 	mb();
 }
 
-/**
- * pvr_fw_structure_cleanup() - Send FW cleanup request for an object
- * @pvr_dev: Target PowerVR device.
- * @type: Type of object to cleanup. Must be one of &enum rogue_fwif_cleanup_type.
- * @fw_obj: Pointer to FW object containing object to cleanup.
- * @offset: Offset within FW object of object to cleanup.
- *
- * Returns:
- *  * 0 on success,
- *  * -EBUSY if object is busy,
- *  * -ETIMEDOUT on timeout, or
- *  * -EIO if device is lost.
- */
-int
-pvr_fw_structure_cleanup(struct pvr_device *pvr_dev, u32 type, struct pvr_fw_object *fw_obj,
-			 u32 offset)
+static int
+pvr_fw_structure_cleanup_once(struct pvr_device *pvr_dev, u32 type, struct pvr_fw_object *fw_obj,
+			      u32 offset)
 {
 	struct rogue_fwif_kccb_cmd cmd;
 	int slot_nr;
@@ -1150,6 +1139,66 @@ err_drm_dev_exit:
 
 err_up_read:
 	up_read(&pvr_dev->reset_sem);
+
+	return err;
+}
+
+/* Busy FW cleanups are retried this often before a hard reset. */
+#define PVR_FW_CLEANUP_RETRIES 20U
+#define PVR_FW_CLEANUP_RETRY_MS 100U
+
+/**
+ * pvr_fw_structure_cleanup() - Send FW cleanup request for an object
+ * @pvr_dev: Target PowerVR device.
+ * @type: Type of object to cleanup. Must be one of &enum rogue_fwif_cleanup_type.
+ * @fw_obj: Pointer to FW object containing object to cleanup.
+ * @offset: Offset within FW object of object to cleanup.
+ *
+ * Returns:
+ *  * 0 on success,
+ *  * -EBUSY if object is busy,
+ *  * -ETIMEDOUT on timeout, or
+ *  * -EIO if device is lost.
+ */
+int
+pvr_fw_structure_cleanup(struct pvr_device *pvr_dev, u32 type, struct pvr_fw_object *fw_obj,
+			 u32 offset)
+{
+	unsigned int retries = 0;
+	bool reset = false;
+	int err;
+
+	for (unsigned int attempt = 0;; attempt++) {
+		err = pvr_fw_structure_cleanup_once(pvr_dev, type, fw_obj, offset);
+		if (err != -EBUSY && err != -ETIMEDOUT)
+			break;
+
+		/* The FW may still be finishing work recovered from a reset. */
+		if (attempt < PVR_FW_CLEANUP_RETRIES) {
+			pvr_fwccb_process(pvr_dev);
+			msleep(PVR_FW_CLEANUP_RETRY_MS);
+			retries++;
+			continue;
+		}
+
+		/* A reset from a work item could wait on that work item. */
+		if (reset || current_work())
+			break;
+
+		drm_warn(from_pvr_device(pvr_dev),
+			 "FW still holds cleanup type %u (%d), hard resetting", type, err);
+		if (pvr_power_reset(pvr_dev, true))
+			break;
+
+		reset = true;
+		attempt = 0;
+	}
+
+	if (err)
+		drm_err(from_pvr_device(pvr_dev), "FW cleanup type %u failed: %d", type, err);
+	else if (retries)
+		drm_info(from_pvr_device(pvr_dev), "FW cleanup type %u done after %u retries%s",
+			 type, retries, reset ? " and a reset" : "");
 
 	return err;
 }
