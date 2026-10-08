@@ -795,9 +795,48 @@ static void pvr_queue_stop(struct pvr_queue *queue, struct pvr_job *bad_job)
 	drm_sched_stop(&queue->scheduler, bad_job ? &bad_job->base : NULL);
 }
 
+static void init_fw_context(struct pvr_queue *queue, void *fw_ctx_map);
+static void reg_state_init(void *cpu_ptr, void *priv);
+
+/* The FW rebooted mid-job: give the queue the FW state of a new one. */
+static void pvr_queue_reinit_fw_state(struct pvr_queue *queue)
+{
+	struct pvr_device *pvr_dev = queue->ctx->pvr_dev;
+	struct rogue_fwif_fwcommoncontext *cctx_fw;
+	struct rogue_fwif_cccb_ctl *ctrl = queue->cccb.ctrl;
+	int state_size = get_ctx_state_size(pvr_dev, queue->type);
+	void *map;
+	u32 pid;
+
+	queue->cccb.write_offset = 0;
+	WRITE_ONCE(ctrl->write_offset, 0);
+	WRITE_ONCE(ctrl->read_offset, 0);
+	WRITE_ONCE(ctrl->dep_offset, 0);
+
+	map = pvr_fw_object_vmap(queue->ctx->fw_obj);
+	if (!IS_ERR(map)) {
+		cctx_fw = map + queue->ctx_offset;
+		pid = cctx_fw->pid;
+		memset(cctx_fw, 0, sizeof(*cctx_fw));
+		init_fw_context(queue, map);
+		cctx_fw->pid = pid;
+		pvr_fw_object_vunmap(queue->ctx->fw_obj);
+	}
+
+	map = pvr_fw_object_vmap(queue->reg_state_obj);
+	if (!IS_ERR(map)) {
+		if (state_size > 0)
+			memset(map, 0, state_size);
+		reg_state_init(map, queue);
+		pvr_fw_object_vunmap(queue->reg_state_obj);
+	}
+
+	/* Writes above must land before the FW is next kicked. */
+	wmb();
+}
+
 static void pvr_queue_start(struct pvr_queue *queue)
 {
-	struct rogue_fwif_cccb_ctl *ctrl = queue->cccb.ctrl;
 	bool unfinished = false;
 	struct pvr_job *job;
 
@@ -818,16 +857,12 @@ static void pvr_queue_start(struct pvr_queue *queue)
 		}
 	}
 
-	/* Unfinished jobs are cancelled below. Their commands must not run
-	 * later, but the context stays usable: a ban would take down
-	 * innocent clients such as the compositor along with the hung one.
+	/* Unfinished jobs are cancelled below. Rather than banning the context,
+	 * which would take down innocent clients such as the compositor along
+	 * with the hung one, its FW state is rebuilt as for a new queue.
 	 */
-	if (unfinished) {
-		u32 write_offset = READ_ONCE(ctrl->write_offset);
-
-		WRITE_ONCE(ctrl->dep_offset, write_offset);
-		WRITE_ONCE(ctrl->read_offset, write_offset);
-	}
+	if (unfinished)
+		pvr_queue_reinit_fw_state(queue);
 
 	drm_sched_start(&queue->scheduler);
 }
