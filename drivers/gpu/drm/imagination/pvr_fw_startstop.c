@@ -9,6 +9,7 @@
 #include "pvr_rogue_meta.h"
 #include "pvr_vm.h"
 
+#include <drm/drm_print.h>
 #include <linux/compiler.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -202,13 +203,14 @@ err_reset:
 /**
  * pvr_fw_stop() - Stop FW processor
  * @pvr_dev: Target PowerVR device.
+ * @force: Reset the FW processor even if it does not go idle (hard reset).
  *
  * Returns:
  *  * 0 on success, or
  *  * Any error returned by pvr_cr_poll_reg32().
  */
 int
-pvr_fw_stop(struct pvr_device *pvr_dev)
+pvr_fw_stop(struct pvr_device *pvr_dev, bool force)
 {
 	const u32 sidekick_idle_mask = ROGUE_CR_SIDEKICK_IDLE_MASKFULL &
 				       ~(ROGUE_CR_SIDEKICK_IDLE_GARTEN_EN |
@@ -331,8 +333,11 @@ pvr_fw_stop(struct pvr_device *pvr_dev)
 						ROGUE_CR_SIDEKICK_IDLE_GARTEN_EN,
 						ROGUE_CR_SIDEKICK_IDLE_GARTEN_EN,
 						POLL_TIMEOUT_USEC);
-			if (err)
+			/* A hard reset is not asked of the FW, so a live FW never idles. */
+			if (err && !force)
 				return err;
+			if (err)
+				drm_warn(from_pvr_device(pvr_dev), "FW processor busy, resetting it anyway");
 		}
 	} else {
 		/*
