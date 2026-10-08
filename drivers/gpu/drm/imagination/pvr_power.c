@@ -571,6 +571,7 @@ pvr_power_get_clear(struct pvr_device *pvr_dev)
 int
 pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 {
+	struct pvr_queue_reset_release *rel = NULL;
 	bool queues_disabled = false;
 	int err;
 
@@ -646,11 +647,13 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 	} while (err);
 
 	if (queues_disabled)
-		pvr_queue_device_post_reset(pvr_dev);
+		rel = pvr_queue_device_post_reset(pvr_dev);
 
 	enable_irq(pvr_dev->irq);
 
 	up_write(&pvr_dev->reset_sem);
+
+	pvr_queue_reset_release(rel);
 
 	pvr_power_put(pvr_dev);
 
@@ -663,10 +666,12 @@ err_device_lost:
 	/* Leave IRQs disabled if the device is lost. */
 
 	if (queues_disabled)
-		pvr_queue_device_post_reset(pvr_dev);
+		rel = pvr_queue_device_post_reset(pvr_dev);
 
 err_up_write:
 	up_write(&pvr_dev->reset_sem);
+
+	pvr_queue_reset_release(rel);
 
 	pvr_power_put(pvr_dev);
 

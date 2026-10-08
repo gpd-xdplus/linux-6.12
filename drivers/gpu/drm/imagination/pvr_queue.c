@@ -1416,26 +1416,111 @@ err_free_queue:
 
 void pvr_queue_device_pre_reset(struct pvr_device *pvr_dev)
 {
-	struct pvr_queue *queue;
+	struct pvr_queue *queue, **queues;
+	unsigned int count = 0, n = 0;
 
 	mutex_lock(&pvr_dev->queues.lock);
 	list_for_each_entry(queue, &pvr_dev->queues.idle, node)
-		pvr_queue_stop(queue, NULL);
+		count++;
 	list_for_each_entry(queue, &pvr_dev->queues.active, node)
-		pvr_queue_stop(queue, NULL);
+		count++;
+
+	queues = kmalloc_array(count, sizeof(*queues), GFP_KERNEL);
+	if (!queues) {
+		/* Fall back to stopping under the lock. */
+		list_for_each_entry(queue, &pvr_dev->queues.idle, node)
+			pvr_queue_stop(queue, NULL);
+		list_for_each_entry(queue, &pvr_dev->queues.active, node)
+			pvr_queue_stop(queue, NULL);
+		mutex_unlock(&pvr_dev->queues.lock);
+		return;
+	}
+
+	/* A context already on its way out is skipped: its queues go too. */
+	list_for_each_entry(queue, &pvr_dev->queues.idle, node) {
+		if (kref_get_unless_zero(&queue->ctx->ref_count))
+			queues[n++] = queue;
+	}
+	list_for_each_entry(queue, &pvr_dev->queues.active, node) {
+		if (kref_get_unless_zero(&queue->ctx->ref_count))
+			queues[n++] = queue;
+	}
 	mutex_unlock(&pvr_dev->queues.lock);
+
+	/* Stopping waits for run_job, which takes queues.lock. */
+	for (unsigned int i = 0; i < n; i++)
+		pvr_queue_stop(queues[i], NULL);
+
+	pvr_dev->reset_queues = queues;
+	pvr_dev->reset_queue_count = n;
 }
 
-void pvr_queue_device_post_reset(struct pvr_device *pvr_dev)
+struct pvr_queue_reset_release {
+	struct work_struct work;
+	struct pvr_queue **queues;
+	unsigned int count;
+};
+
+static void pvr_queue_reset_release_work(struct work_struct *work)
 {
+	struct pvr_queue_reset_release *rel =
+		container_of(work, struct pvr_queue_reset_release, work);
+
+	for (unsigned int i = 0; i < rel->count; i++)
+		pvr_context_put(rel->queues[i]->ctx);
+
+	kfree(rel->queues);
+	kfree(rel);
+}
+
+/**
+ * pvr_queue_device_post_reset() - Restart the queues a reset stopped.
+ * @pvr_dev: Device pointer.
+ *
+ * Return: the context references to drop with pvr_queue_reset_release()
+ * once reset_sem is released, or %NULL.
+ */
+struct pvr_queue_reset_release *pvr_queue_device_post_reset(struct pvr_device *pvr_dev)
+{
+	struct pvr_queue_reset_release *rel;
 	struct pvr_queue *queue;
 
-	mutex_lock(&pvr_dev->queues.lock);
-	list_for_each_entry(queue, &pvr_dev->queues.active, node)
-		pvr_queue_start(queue);
-	list_for_each_entry(queue, &pvr_dev->queues.idle, node)
-		pvr_queue_start(queue);
-	mutex_unlock(&pvr_dev->queues.lock);
+	if (!pvr_dev->reset_queues) {
+		mutex_lock(&pvr_dev->queues.lock);
+		list_for_each_entry(queue, &pvr_dev->queues.active, node)
+			pvr_queue_start(queue);
+		list_for_each_entry(queue, &pvr_dev->queues.idle, node)
+			pvr_queue_start(queue);
+		mutex_unlock(&pvr_dev->queues.lock);
+		return NULL;
+	}
+
+	for (unsigned int i = 0; i < pvr_dev->reset_queue_count; i++)
+		pvr_queue_start(pvr_dev->reset_queues[i]);
+
+	rel = kmalloc(sizeof(*rel), GFP_KERNEL | __GFP_NOFAIL);
+	rel->queues = pvr_dev->reset_queues;
+	rel->count = pvr_dev->reset_queue_count;
+	pvr_dev->reset_queues = NULL;
+	pvr_dev->reset_queue_count = 0;
+
+	return rel;
+}
+
+/**
+ * pvr_queue_reset_release() - Drop the context references a reset took.
+ * @rel: Value returned by pvr_queue_device_post_reset(), may be %NULL.
+ *
+ * A last reference frees the context, which talks to the FW and takes
+ * reset_sem, so it is dropped from a work item.
+ */
+void pvr_queue_reset_release(struct pvr_queue_reset_release *rel)
+{
+	if (!rel)
+		return;
+
+	INIT_WORK(&rel->work, pvr_queue_reset_release_work);
+	queue_work(system_wq, &rel->work);
 }
 
 /**
