@@ -335,6 +335,13 @@ struct pvr_device {
 	 */
 	struct rw_semaphore reset_sem;
 
+	/**
+	 * @reset_queues: Queues a hard reset stopped, each holding a context
+	 * reference; @reset_queue_count: how many. Protected by @reset_sem.
+	 */
+	struct pvr_queue **reset_queues;
+	unsigned int reset_queue_count;
+
 	/** @sched_wq: Workqueue for schedulers. */
 	struct workqueue_struct *sched_wq;
 

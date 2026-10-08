@@ -164,7 +164,11 @@ void pvr_queue_process(struct pvr_queue *queue);
 
 void pvr_queue_device_pre_reset(struct pvr_device *pvr_dev);
 
-void pvr_queue_device_post_reset(struct pvr_device *pvr_dev);
+struct pvr_queue_reset_release;
+
+struct pvr_queue_reset_release *pvr_queue_device_post_reset(struct pvr_device *pvr_dev);
+
+void pvr_queue_reset_release(struct pvr_queue_reset_release *rel);
 
 int pvr_queue_device_init(struct pvr_device *pvr_dev);
 
