@@ -834,6 +834,8 @@ static void pvr_queue_stop(struct pvr_queue *queue, struct pvr_job *bad_job)
 
 static void pvr_queue_start(struct pvr_queue *queue)
 {
+	struct rogue_fwif_cccb_ctl *ctrl = queue->cccb.ctrl;
+	bool unfinished = false;
 	struct pvr_job *job;
 
 	/* Make sure we CPU-signal the UFO object, so other queues don't get
@@ -849,11 +851,19 @@ static void pvr_queue_start(struct pvr_queue *queue)
 			WARN_ON(job->base.s_fence->parent);
 			job->base.s_fence->parent = dma_fence_get(job->done_fence);
 		} else {
-			/* If we had unfinished jobs, flag the entity as guilty so no
-			 * new job can be submitted.
-			 */
-			atomic_set(&queue->ctx->faulty, 1);
+			unfinished = true;
 		}
+	}
+
+	/* Unfinished jobs are cancelled below. Their commands must not run
+	 * later, but the context stays usable: a ban would take down
+	 * innocent clients such as the compositor along with the hung one.
+	 */
+	if (unfinished) {
+		u32 write_offset = READ_ONCE(ctrl->write_offset);
+
+		WRITE_ONCE(ctrl->dep_offset, write_offset);
+		WRITE_ONCE(ctrl->read_offset, write_offset);
 	}
 
 	drm_sched_start(&queue->scheduler, 0);
