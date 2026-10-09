@@ -81,6 +81,7 @@ pvr_ioctl_create_bo(struct drm_device *drm_dev, void *raw_args,
 
 	struct pvr_gem_object *pvr_obj;
 	size_t sanitized_size;
+	u64 flags = args->flags;
 
 	int idx;
 	int err;
@@ -110,11 +111,20 @@ pvr_ioctl_create_bo(struct drm_device *drm_dev, void *raw_args,
 
 	sanitized_size = (size_t)args->size;
 
+	/* The cached mapping needs a CPU mapping to exist at all. */
+	if (flags & DRM_PVR_BO_CPU_CACHED) {
+		if (!(flags & DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS)) {
+			err = -EINVAL;
+			goto err_drm_dev_exit;
+		}
+		flags = (flags & ~DRM_PVR_BO_CPU_CACHED) | PVR_BO_CPU_CACHED;
+	}
+
 	/*
 	 * Create a buffer object and transfer ownership to a userspace-
 	 * accessible handle.
 	 */
-	pvr_obj = pvr_gem_object_create(pvr_dev, sanitized_size, args->flags);
+	pvr_obj = pvr_gem_object_create(pvr_dev, sanitized_size, flags);
 	if (IS_ERR(pvr_obj)) {
 		err = PTR_ERR(pvr_obj);
 		goto err_drm_dev_exit;
@@ -758,6 +768,41 @@ pvr_ioctl_get_context_reset_status(struct drm_device *drm_dev, void *raw_args,
 }
 
 /**
+ * pvr_ioctl_sync_bo() - IOCTL to make a CPU-cached buffer object consistent
+ * @drm_dev: [IN] DRM device (unused).
+ * @raw_args: [IN] Arguments passed to this IOCTL. This must be of type
+ *                 &struct drm_pvr_ioctl_sync_bo_args.
+ * @file: [IN] DRM file private data.
+ *
+ * Called from userspace with %DRM_IOCTL_PVR_SYNC_BO.
+ *
+ * Return:
+ *  * 0 on success,
+ *  * -%EINVAL on unknown flags or an invalid handle.
+ */
+static int
+pvr_ioctl_sync_bo(struct drm_device *drm_dev, void *raw_args,
+		  struct drm_file *file)
+{
+	struct drm_pvr_ioctl_sync_bo_args *args = raw_args;
+	struct pvr_file *pvr_file = to_pvr_file(file);
+	struct pvr_gem_object *pvr_obj;
+
+	if (args->flags & ~(DRM_PVR_SYNC_BO_TO_CPU | DRM_PVR_SYNC_BO_TO_DEVICE))
+		return -EINVAL;
+
+	pvr_obj = pvr_gem_object_from_handle(pvr_file, args->handle);
+	if (!pvr_obj)
+		return -EINVAL;
+
+	pvr_gem_object_sync(pvr_obj, args->flags & DRM_PVR_SYNC_BO_TO_CPU,
+			    args->flags & DRM_PVR_SYNC_BO_TO_DEVICE);
+	pvr_gem_object_put(pvr_obj);
+
+	return 0;
+}
+
+/**
  * pvr_ioctl_create_free_list() - IOCTL to create a free list
  * @drm_dev: [IN] DRM device.
  * @raw_args: [IN/OUT] Arguments passed to this IOCTL. This must be of type
@@ -1323,6 +1368,7 @@ static const struct drm_ioctl_desc pvr_drm_driver_ioctls[] = {
 	DRM_PVR_IOCTL(DESTROY_HWRT_DATASET, destroy_hwrt_dataset, DRM_RENDER_ALLOW),
 	DRM_PVR_IOCTL(SUBMIT_JOBS, submit_jobs, DRM_RENDER_ALLOW),
 	DRM_PVR_IOCTL(GET_CONTEXT_RESET_STATUS, get_context_reset_status, DRM_RENDER_ALLOW),
+	DRM_PVR_IOCTL(SYNC_BO, sync_bo, DRM_RENDER_ALLOW),
 };
 
 /* clang-format on */
