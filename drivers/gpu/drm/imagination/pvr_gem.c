@@ -282,6 +282,34 @@ pvr_gem_object_vunmap(struct pvr_gem_object *pvr_obj)
 }
 
 /**
+ * pvr_gem_object_sync() - Makes a CPU-cached object consistent with memory.
+ * @pvr_obj: Target PowerVR GEM object.
+ * @for_cpu: Invalidate the CPU caches, before the CPU reads device writes.
+ * @for_device: Clean the CPU caches, before the device reads CPU writes.
+ *
+ * Objects mapped write-combined, or not yet backed for the device, need nothing.
+ */
+void
+pvr_gem_object_sync(struct pvr_gem_object *pvr_obj, bool for_cpu, bool for_device)
+{
+	struct drm_gem_shmem_object *shmem_obj = shmem_gem_from_pvr_gem(pvr_obj);
+	struct drm_gem_object *obj = gem_from_pvr_gem(pvr_obj);
+	struct device *dev = shmem_obj->base.dev->dev;
+
+	if (!(pvr_obj->flags & PVR_BO_CPU_CACHED))
+		return;
+
+	dma_resv_lock(obj->resv, NULL);
+	if (shmem_obj->sgt) {
+		if (for_device)
+			dma_sync_sgtable_for_device(dev, shmem_obj->sgt, DMA_BIDIRECTIONAL);
+		if (for_cpu)
+			dma_sync_sgtable_for_cpu(dev, shmem_obj->sgt, DMA_BIDIRECTIONAL);
+	}
+	dma_resv_unlock(obj->resv);
+}
+
+/**
  * pvr_gem_object_zero() - Zeroes the physical memory behind an object.
  * @pvr_obj: Target PowerVR GEM object.
  *
