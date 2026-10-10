@@ -76,6 +76,9 @@ void
 pvr_sync_signal_array_push_fences(struct xarray *array);
 
 int
+pvr_sync_add_dep_to_job(struct drm_sched_job *job, struct dma_fence *f);
+
+int
 pvr_sync_add_deps_to_job(struct pvr_file *pvr_file, struct drm_sched_job *job,
 			 u32 sync_op_count,
 			 const struct drm_pvr_sync_op *sync_ops,
