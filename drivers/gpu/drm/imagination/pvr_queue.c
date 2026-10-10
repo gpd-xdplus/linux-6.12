@@ -644,6 +644,12 @@ static void pvr_queue_submit_job_to_cccb(struct pvr_job *job)
 	pvr_queue_update_active_state(queue);
 
 	xa_for_each(&job->base.dependencies, index, fence) {
+		/* Satisfied once that fragment job was pushed; its completion
+		 * is not needed and waiting for it serialises TA behind 3D.
+		 */
+		if (fence == job->frag_order_fence)
+			continue;
+
 		jfence = to_pvr_queue_job_fence(fence);
 		if (!jfence)
 			continue;
@@ -916,6 +922,8 @@ static void pvr_queue_free_job(struct drm_sched_job *sched_job)
 		pvr_job_put(job->paired_job);
 
 	job->paired_job = NULL;
+	dma_fence_put(job->frag_order_fence);
+	job->frag_order_fence = NULL;
 	pvr_job_put(job);
 }
 
