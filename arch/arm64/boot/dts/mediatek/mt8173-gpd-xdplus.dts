@@ -549,6 +549,11 @@
 		ti,boost-voltage = <5000000>;
 		ti,boost-max-current = <1200000>;
 		status = "okay";
+
+		/* The charger's boost feeds VBUS when the USB port is a host. */
+		bq25892_vbus: usb-otg-vbus {
+			regulator-name = "usb_otg_vbus";
+		};
 	};
 };
 
@@ -1111,6 +1116,13 @@
 };
 
 &pio {
+	usb_id_pins_float: usb-iddig-pull-up-pins {
+		pins-iddig {
+			pinmux = <MT8173_PIN_16_IDDIG__FUNC_IDDIG>;
+			bias-pull-up;
+		};
+	};
+
 	hdmi_ddc_pins: hdmi-ddc-pins {
 		pins {
 			pinmux = <MT8173_PIN_19_HDMISCK__FUNC_HDMISCK>,
@@ -1313,14 +1325,29 @@
 	};
 };
 
-/* USB: micro-USB OTG */
+/* USB: OTG port. IDDIG (pin 16) reads low while a host adapter is plugged. */
+/ {
+	extcon_usb: extcon-iddig {
+		compatible = "linux,extcon-usb-gpio";
+		id-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;
+	};
+};
+
 &ssusb {
 	status = "okay";
-	/* Peripheral only for now: adb is the bring-up witness and no IDDIG
-	 * or extcon is wired yet, so OTG auto-role would never pick device.
-	 */
-	dr_mode = "peripheral";
+	/* ID picks the role; VBUS for host mode is the charger's boost. */
+	dr_mode = "otg";
+	extcon = <&extcon_usb>;
+	vbus-supply = <&bq25892_vbus>;
+	wakeup-source;
+	pinctrl-names = "default";
+	pinctrl-0 = <&usb_id_pins_float>;
 	/* Unclaimed, the regulator core switches the PHY rail off at 30 s. */
+	vusb33-supply = <&mt6397_vusb_reg>;
+};
+
+&usb_host {
+	status = "okay";
 	vusb33-supply = <&mt6397_vusb_reg>;
 };
 
