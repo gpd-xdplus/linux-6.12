@@ -674,6 +674,8 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 				*job_count = i;
 				return err;
 			}
+
+			geom_job->frag_order_fence = dma_fence_get(f);
 		}
 
 		/* The KCCB slot will be reserved by the geometry job, so we can
