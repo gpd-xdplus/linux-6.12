@@ -284,31 +284,70 @@ pvr_gem_object_vunmap(struct pvr_gem_object *pvr_obj)
 }
 
 /**
- * pvr_gem_object_sync() - Makes a CPU-cached object consistent with memory.
+ * pvr_gem_object_sync() - Makes a range of a CPU-cached object consistent with memory.
  * @pvr_obj: Target PowerVR GEM object.
+ * @offset: Start of the range, in bytes from the start of the object.
+ * @size: Length of the range in bytes; 0 reaches the end of the object.
  * @for_cpu: Invalidate the CPU caches, before the CPU reads device writes.
  * @for_device: Clean the CPU caches, before the device reads CPU writes.
  *
- * Objects mapped write-combined, or not yet backed for the device, need nothing.
+ * Only the range is touched: an invalidate discards dirty lines, so a
+ * whole-object sync would lose another thread's unflushed writes elsewhere in
+ * the object. Objects mapped write-combined, or not yet backed for the device,
+ * need nothing.
+ *
+ * Return:
+ *  * 0 on success, or
+ *  * -%EINVAL if the range lies outside the object.
  */
-void
-pvr_gem_object_sync(struct pvr_gem_object *pvr_obj, bool for_cpu, bool for_device)
+int
+pvr_gem_object_sync(struct pvr_gem_object *pvr_obj, u64 offset, u64 size,
+		    bool for_cpu, bool for_device)
 {
 	struct drm_gem_shmem_object *shmem_obj = shmem_gem_from_pvr_gem(pvr_obj);
 	struct drm_gem_object *obj = gem_from_pvr_gem(pvr_obj);
 	struct device *dev = shmem_obj->base.dev->dev;
+	struct scatterlist *sg;
+	u64 end, pos = 0;
+	unsigned int i;
 
-	if (!(pvr_obj->flags & PVR_BO_CPU_CACHED))
-		return;
+	if (offset > obj->size)
+		return -EINVAL;
+	if (!size)
+		size = obj->size - offset;
+	else if (size > obj->size - offset)
+		return -EINVAL;
+	end = offset + size;
+
+	if (!(pvr_obj->flags & PVR_BO_CPU_CACHED) || !size)
+		return 0;
 
 	dma_resv_lock(obj->resv, NULL);
 	if (shmem_obj->sgt) {
-		if (for_device)
-			dma_sync_sgtable_for_device(dev, shmem_obj->sgt, DMA_BIDIRECTIONAL);
-		if (for_cpu)
-			dma_sync_sgtable_for_cpu(dev, shmem_obj->sgt, DMA_BIDIRECTIONAL);
+		for_each_sgtable_dma_sg(shmem_obj->sgt, sg, i) {
+			const u64 len = sg_dma_len(sg);
+			const u64 from = max(offset, pos);
+			const u64 to = min(end, pos + len);
+
+			if (from < to) {
+				const dma_addr_t addr = sg_dma_address(sg) + (from - pos);
+
+				if (for_device)
+					dma_sync_single_for_device(dev, addr, to - from,
+								   DMA_BIDIRECTIONAL);
+				if (for_cpu)
+					dma_sync_single_for_cpu(dev, addr, to - from,
+								DMA_BIDIRECTIONAL);
+			}
+
+			pos += len;
+			if (pos >= end)
+				break;
+		}
 	}
 	dma_resv_unlock(obj->resv);
+
+	return 0;
 }
 
 /**
