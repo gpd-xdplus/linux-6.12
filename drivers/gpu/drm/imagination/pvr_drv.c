@@ -778,7 +778,7 @@ pvr_ioctl_get_context_reset_status(struct drm_device *drm_dev, void *raw_args,
  *
  * Return:
  *  * 0 on success,
- *  * -%EINVAL on unknown flags or an invalid handle.
+ *  * -%EINVAL on unknown flags, an invalid handle or a range outside the object.
  */
 static int
 pvr_ioctl_sync_bo(struct drm_device *drm_dev, void *raw_args,
@@ -787,6 +787,7 @@ pvr_ioctl_sync_bo(struct drm_device *drm_dev, void *raw_args,
 	struct drm_pvr_ioctl_sync_bo_args *args = raw_args;
 	struct pvr_file *pvr_file = to_pvr_file(file);
 	struct pvr_gem_object *pvr_obj;
+	int err;
 
 	if (args->flags & ~(DRM_PVR_SYNC_BO_TO_CPU | DRM_PVR_SYNC_BO_TO_DEVICE))
 		return -EINVAL;
@@ -795,11 +796,12 @@ pvr_ioctl_sync_bo(struct drm_device *drm_dev, void *raw_args,
 	if (!pvr_obj)
 		return -EINVAL;
 
-	pvr_gem_object_sync(pvr_obj, args->flags & DRM_PVR_SYNC_BO_TO_CPU,
-			    args->flags & DRM_PVR_SYNC_BO_TO_DEVICE);
+	err = pvr_gem_object_sync(pvr_obj, args->offset, args->size,
+				  args->flags & DRM_PVR_SYNC_BO_TO_CPU,
+				  args->flags & DRM_PVR_SYNC_BO_TO_DEVICE);
 	pvr_gem_object_put(pvr_obj);
 
-	return 0;
+	return err;
 }
 
 /**

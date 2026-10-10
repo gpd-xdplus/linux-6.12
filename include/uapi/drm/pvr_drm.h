@@ -845,9 +845,10 @@ struct drm_pvr_ioctl_get_context_reset_status_args {
 /**
  * DOC: PowerVR IOCTL SYNC_BO interface (local extension)
  *
- * Makes a %DRM_PVR_BO_CPU_CACHED buffer consistent between the CPU caches and
- * memory. Objects created without that flag need no maintenance and are
- * accepted as a no-op.
+ * Makes a range of a %DRM_PVR_BO_CPU_CACHED buffer consistent between the CPU
+ * caches and memory. Only the range is touched, so other users of the same
+ * object keep their unflushed writes. Objects created without that flag need
+ * no maintenance and are accepted as a no-op.
  */
 #define DRM_PVR_SYNC_BO_TO_CPU _BITULL(0)
 #define DRM_PVR_SYNC_BO_TO_DEVICE _BITULL(1)
@@ -865,6 +866,12 @@ struct drm_pvr_ioctl_sync_bo_args {
 	 * the CPU wrote; both may be set.
 	 */
 	__u32 flags;
+
+	/** @offset: [IN] Start of the range, in bytes from the start of the object. */
+	__u64 offset;
+
+	/** @size: [IN] Length of the range in bytes; 0 reaches the end of the object. */
+	__u64 size;
 };
 
 /**
