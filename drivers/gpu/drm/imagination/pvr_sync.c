@@ -202,7 +202,7 @@ pvr_sync_signal_array_push_fences(struct xarray *array)
 	}
 }
 
-static int
+int
 pvr_sync_add_dep_to_job(struct drm_sched_job *job, struct dma_fence *f)
 {
 	struct dma_fence_unwrap iter;
