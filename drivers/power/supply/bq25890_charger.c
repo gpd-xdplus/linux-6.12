@@ -1161,6 +1161,7 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 	union power_supply_propval val = {
 		.intval = 0,
 	};
+	int ret;
 
 	/*
 	 * When enabling 5V boost / Vbus output, we need to put the secondary
@@ -1169,6 +1170,11 @@ static int bq25890_vbus_enable(struct regulator_dev *rdev)
 	 */
 	if (bq->secondary_chrg)
 		power_supply_set_property(bq->secondary_chrg, POWER_SUPPLY_PROP_ONLINE, &val);
+
+	/* The boost does not start while charging stays enabled. */
+	ret = bq25890_field_write(bq, F_CHG_CFG, 0);
+	if (ret < 0)
+		return ret;
 
 	return bq25890_set_otg_cfg(bq, 1);
 }
@@ -1183,6 +1189,10 @@ static int bq25890_vbus_disable(struct regulator_dev *rdev)
 
 	ret = bq25890_set_otg_cfg(bq, 0);
 	if (ret)
+		return ret;
+
+	ret = bq25890_field_write(bq, F_CHG_CFG, 1);
+	if (ret < 0)
 		return ret;
 
 	if (bq->secondary_chrg)
