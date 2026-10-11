@@ -2671,10 +2671,24 @@ static int mt6391_codec_prepare(struct snd_pcm_substream *substream,
 		 * known, leaving the uplink at the init default and the PMIC
 		 * clocking a different rate from the AFE, which yields silence.
 		 */
-		if (mt6391_get_adc_status(codec_data))
-			mt6391_set_reg(codec_data, MT6397_AFE_UL_SRC_CON0_H,
-				       mt6391_get_ul_voice_mode(runtime->rate),
-				       0xffff);
+		if (mt6391_get_adc_status(codec_data)) {
+			uint32_t mode = mt6391_get_ul_voice_mode(runtime->rate);
+			uint32_t src = mt6391_get_reg(codec_data,
+						      MT6397_AFE_UL_SRC_CON0_L);
+
+			/* A mode change under a running uplink SRC leaves its
+			 * filter state runaway: the capture ramps to the rails.
+			 */
+			if ((mt6391_get_reg(codec_data, MT6397_AFE_UL_SRC_CON0_H) &
+			     0xffff) != mode) {
+				mt6391_set_reg(codec_data, MT6397_AFE_UL_SRC_CON0_L,
+					       0x0000, 0xffff);
+				mt6391_set_reg(codec_data, MT6397_AFE_UL_SRC_CON0_H,
+					       mode, 0xffff);
+				mt6391_set_reg(codec_data, MT6397_AFE_UL_SRC_CON0_L,
+					       src, 0xffff);
+			}
+		}
 	} else if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		pr_debug("%s playback rate = %d\n", __func__, runtime->rate);
 		codec_data->sample_rate[MT6391_ADDA_DAC] = runtime->rate;
