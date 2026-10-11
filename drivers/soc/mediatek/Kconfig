@@ -44,6 +44,14 @@ config MTK_MTBOOT
 	  boards whose BL31 does not power the target core itself. Selected
 	  by "enable-method = \"mt-boot\"" in the cpu nodes.
 
+config MTK_MT8173_DCM
+	bool "MediaTek MT8173 dynamic clock management"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select MFD_SYSCON
+	help
+	  Enables the MT8173 CPU cluster, bus fabric, CCI and infra/peri
+	  clock gating at boot, as the vendor kernel programs it.
+
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
 	depends on RESET_CONTROLLER
