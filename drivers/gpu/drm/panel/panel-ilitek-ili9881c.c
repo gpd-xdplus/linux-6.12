@@ -1850,10 +1850,12 @@ static const struct drm_display_mode gpd_xdplus_default_mode = {
 	.hsync_end	= 720 + 40 + 5,
 	.htotal		= 720 + 40 + 5 + 42,
 
+	/* 3 extra blank lines: the measured 60.12 Hz becomes ~60.01 Hz, the
+	 * rate of a CEA 60 Hz sink, so a mirror's flip phase barely walks. */
 	.vdisplay	= 1280,
-	.vsync_start	= 1280 + 14,
-	.vsync_end	= 1280 + 14 + 2,
-	.vtotal		= 1280 + 14 + 2 + 16,
+	.vsync_start	= 1280 + 17,
+	.vsync_end	= 1280 + 17 + 2,
+	.vtotal		= 1280 + 17 + 2 + 16,
 
 	.width_mm	= 62,
 	.height_mm	= 110,
