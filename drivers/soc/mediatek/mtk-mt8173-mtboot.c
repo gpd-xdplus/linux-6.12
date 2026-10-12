@@ -14,6 +14,7 @@
 
 #define pr_fmt(fmt) "mt-boot: " fmt
 
+#include <linux/arm-smccc.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/iopoll.h>
@@ -100,6 +101,8 @@ static struct regmap *spm;
 static struct regmap *infracfg;
 static struct regmap *mcucfg;
 static DEFINE_SPINLOCK(mtboot_lock);
+/* firmware that sequences core power itself (SMCCC >= 1.0, i.e. upstream TF-A) */
+static bool fw_powers_cores;
 
 static inline u32 spm_read(u32 reg)
 {
@@ -394,6 +397,15 @@ static int mtboot_init_regmaps(void)
 		return PTR_ERR(mcucfg);
 	}
 
+	{
+		struct arm_smccc_res res;
+
+		arm_smccc_smc(ARM_SMCCC_VERSION_FUNC_ID, 0, 0, 0, 0, 0, 0, 0, &res);
+		fw_powers_cores = (s32)res.a0 >= 0x10000;
+		pr_info("firmware SMCCC version %#lx: %s\n", res.a0,
+			fw_powers_cores ? "PSCI only" : "kernel-side MTCMOS");
+	}
+
 	pr_info("ready, power status %#x/%#x\n",
 		spm_read(SPM_PWR_STATUS), spm_read(SPM_PWR_STATUS_2ND));
 	return 0;
@@ -419,7 +431,7 @@ static int mtboot_cpu_boot(unsigned int cpu)
 	int ret;
 
 	ret = cpu_psci_ops.cpu_boot(cpu);
-	if (ret)
+	if (ret || fw_powers_cores)
 		return ret;
 	return core_power(cpu, true, true);
 }
@@ -445,7 +457,7 @@ static int mtboot_cpu_kill(unsigned int cpu)
 	int ret;
 
 	ret = cpu_psci_ops.cpu_kill(cpu);
-	if (ret)
+	if (ret || fw_powers_cores)
 		return ret;
 	return core_power(cpu, false, true);
 }
