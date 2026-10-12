@@ -530,11 +530,17 @@ TZ_RESULT KREE_InitTZ(void)
 				   TZPT_NONE, param);
 }
 
+/* set at init when the firmware runs no MTEE */
+bool tz_no_mtee;
+
 TZ_RESULT KREE_CreateSession(const char *ta_uuid, KREE_SESSION_HANDLE *pHandle)
 {
 	uint32_t paramTypes;
 	MTEEC_PARAM param[4];
 	TZ_RESULT ret;
+
+	if (tz_no_mtee)
+		return TZ_RESULT_ERROR_GENERIC;
 
 	if (!ta_uuid || !pHandle)
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;

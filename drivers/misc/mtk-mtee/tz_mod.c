@@ -13,6 +13,7 @@
 
 #define pr_fmt(fmt) "mtee: " fmt
 
+#include <linux/arm-smccc.h>
 #include <linux/module.h>
 #include <linux/sched/debug.h>
 #include <asm/sysreg.h>
@@ -1145,13 +1146,23 @@ static struct platform_driver tz_driver = {
 /* Control experiment: no SMC at all, to see whether the bad-boot class
  * needs the TEE. Leaves FBE and the larb TEE config unavailable.
  */
+extern bool tz_no_mtee;
 static bool tz_disable;
 module_param_named(disable, tz_disable, bool, 0444);
 
 static int __init tz_client_init(void)
 {
+	struct arm_smccc_res res;
+
 	if (tz_disable) {
 		pr_info("init: disabled by parameter, no TEE this boot\n");
+		return 0;
+	}
+	/* MTEE's BL31 predates SMCCC 1.0; upstream TF-A runs OP-TEE instead */
+	arm_smccc_smc(ARM_SMCCC_VERSION_FUNC_ID, 0, 0, 0, 0, 0, 0, 0, &res);
+	if ((s32)res.a0 >= 0x10000) {
+		pr_info("init: firmware SMCCC %#lx is not MTEE's, no TEE client\n", res.a0);
+		tz_no_mtee = true;
 		return 0;
 	}
 	tz_sys_init_once();
