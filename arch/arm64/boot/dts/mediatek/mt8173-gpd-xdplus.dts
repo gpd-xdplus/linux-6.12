@@ -75,6 +75,12 @@
 			slot_select_misc = "para";
 			dynamic_partitions = "true";
 		};
+
+		/* OP-TEE on upstream TF-A; its static shm is the window at 0x61000000 */
+		optee {
+			compatible = "linaro,optee-tz";
+			method = "smc";
+		};
 	};
 
 	chosen {
