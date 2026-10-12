@@ -75,9 +75,12 @@ MODULE_DEVICE_TABLE(of, of_match_clk_mt8173_mfgtop);
 static int clk_mt8173_mfgtop_power_on(struct generic_pm_domain *domain)
 {
 	struct mt8173_mfgtop_data *data = container_of(domain, struct mt8173_mfgtop_data, genpd);
+	int ret;
 
 	/* drives internal power management */
-	clk_prepare_enable(data->clk_26m);
+	ret = clk_prepare_enable(data->clk_26m);
+	if (ret)
+		return ret;
 
 	/* Power on/off delays for various signals */
 	regmap_write(data->regmap, MFG_ACTIVE_POWER_CON0,
@@ -153,8 +156,12 @@ static int clk_mt8173_mfgtop_probe(struct platform_device *pdev)
 		goto put_of_node;
 	}
 
-	ret = mtk_clk_register_gates(dev, node, mfg_clks, ARRAY_SIZE(mfg_clks),
+	/* 26M is toggled by genpd in the noirq phase, where this device's runtime PM is off */
+	ret = mtk_clk_register_gates(dev, node, mfg_clks, CLK_MFG_26M,
 				     data->clk_data);
+	if (!ret)
+		ret = mtk_clk_register_gates(NULL, node, &mfg_clks[CLK_MFG_26M], 1,
+					     data->clk_data);
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to register clock gates\n");
 		goto put_pm_runtime;
