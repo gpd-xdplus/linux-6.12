@@ -12,6 +12,10 @@
 #include <linux/delay.h>
 #include <linux/time.h>
 
+#include <linux/io.h>
+#include <linux/moduleparam.h>
+#include <media/v4l2-vp9.h>
+
 #include "../../common/mtk_vcodec_intr.h"
 #include "../vdec_drv_base.h"
 #include "../vdec_vpu_if.h"
@@ -202,6 +206,7 @@ struct vdec_vp9_inst {
 	struct vdec_vp9_vsi *vsi;
 	unsigned int total_frm_cnt;
 	struct mtk_vcodec_mem mem;
+	struct vp9_adapt *adapt;
 };
 
 static bool vp9_is_sf_ref_fb(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
@@ -531,6 +536,419 @@ static void vp9_swap_frm_bufs(struct vdec_vp9_inst *inst)
 		vsi->sf_next_ref_fb_idx = vp9_get_sf_ref_fb(inst);
 }
 
+/*
+ * Backward probability adaptation on the AP.
+ *
+ * Without error resilience or frame-parallel mode every frame ends with the
+ * libvpx adaptation pass. The firmware does it on the VPU, reading 3168
+ * symbol counters one MMIO word at a time: about 11 ms per frame, more than
+ * a 60 fps stream allows. Here the AP reads the counters and adapts with the
+ * v4l2-vp9 helpers; the firmware is told the frame was frame-parallel, so it
+ * skips its pass and stores the unadapted context, which the AP then
+ * overwrites with the adapted fields. The VPU's TCM is out of reach (its
+ * clock only runs inside an IPI), so everything goes through the context
+ * copy in DRAM.
+ *
+ * The firmware instance keeps libvpx's VP9_COMMON fields past the shared vsi,
+ * and FRAME_CONTEXT / FRAME_COUNTS in libvpx layout.
+ */
+#define VP9_FW_FRAME_TYPE	0x9c4
+#define VP9_FW_ERROR_RES	0x9f0
+#define VP9_FW_INTRA_ONLY	0x9f8
+#define VP9_FW_FRAME_PARALLEL	0xa00
+#define VP9_FW_REFRESH_CTX	0xa04
+#define VP9_FW_CTX_IDX		0xa08
+#define VP9_FW_ALLOW_HP		0xa0c
+#define VP9_FW_INTERP_FILTER	0xa10
+#define VP9_FW_FRAME_CTXS	0xad8
+#define VP9_FW_COUNTS		0x2ab4
+#define VP9_FW_TX_MODE		0x5e4c
+#define VP9_FW_LAST_FRAME_TYPE	0x5e50
+
+/* Symbol counters: four index/data pairs in the VDEC_HWG window. */
+#define VP9_CNT_BANK(n)		(0x1b0 + 8 * (n))
+#define VP9_RAW_SZ		0x3880
+
+struct vp9_fw_fc {
+	u8 y_mode[4][9];
+	u8 uv_mode[10][9];
+	u8 partition[16][3];
+	u8 coef[4][2][2][6][6][3];
+	u8 interp_filter[4][2];
+	u8 inter_mode[7][3];
+	u8 intra_inter[4];
+	u8 comp_inter[5];
+	u8 single_ref[5][2];
+	u8 comp_ref[5];
+	/* older libvpx order: largest transform first */
+	u8 tx32[2][3];
+	u8 tx16[2][2];
+	u8 tx8[2][1];
+	u8 skip[3];
+	u8 mv_joint[3];
+	struct {
+		u8 sign;
+		u8 classes[10];
+		u8 class0;
+		u8 bits[10];
+		u8 class0_fp[2][3];
+		u8 fp[3];
+		u8 class0_hp;
+		u8 hp;
+	} mv[2];
+} __packed;
+static_assert(offsetof(struct vp9_fw_fc, inter_mode) == 0x776);
+static_assert(offsetof(struct vp9_fw_fc, tx8) == 0x7ad);
+static_assert(offsetof(struct vp9_fw_fc, mv[1].class0_fp) == 0x7ec);
+static_assert(sizeof(struct vp9_fw_fc) == 0x7f7);
+
+struct vp9_fw_counts {
+	u32 y_mode[4][10];
+	u32 uv_mode[10][10];
+	u32 partition[16][4];
+	u32 coef[4][2][2][6][6][4];
+	u32 eob_branch[4][2][2][6][6];
+	u32 interp_filter[4][3];
+	u32 inter_mode[7][4];
+	u32 intra_inter[4][2];
+	u32 comp_inter[5][2];
+	u32 single_ref[5][2][2];
+	u32 comp_ref[5][2];
+	u32 tx32[2][4];
+	u32 tx16[2][3];
+	u32 tx8[2][2];
+	u32 skip[3][2];
+	u32 mv_joint[4];
+	struct {
+		u32 sign[2];
+		u32 classes[11];
+		u32 class0[2];
+		u32 bits[10][2];
+		u32 class0_fp[2][4];
+		u32 fp[4];
+		u32 class0_hp[2];
+		u32 hp[2];
+	} mv[2];
+};
+static_assert(offsetof(struct vp9_fw_counts, eob_branch) == 0x2730);
+static_assert(offsetof(struct vp9_fw_counts, intra_inter) == 0x30d0);
+static_assert(offsetof(struct vp9_fw_counts, skip) == 0x31d8);
+static_assert(offsetof(struct vp9_fw_counts, mv[1]) == 0x32cc);
+
+struct vp9_adapt {
+	u32 raw[VP9_RAW_SZ / 4];
+	struct vp9_fw_counts cnt;
+	struct vp9_fw_fc pre, out;
+	struct v4l2_vp9_frame_context v;
+	struct v4l2_vp9_frame_symbol_counts sc;
+	u32 tx16[2][4], eob[4][2][2][6][6][2];
+	u32 sign[2][2], classes[2][11], class0[2][2], bits[2][10][2];
+	u32 class0_fp[2][2][4], fp[2][4], class0_hp[2][2], hp[2][2];
+	/* compare mode: the firmware's results */
+	struct vp9_fw_counts fw_cnt;
+	struct vp9_fw_fc fw_out;
+	bool intra, tx_select, switchable, allow_hp;
+};
+
+/* 0: the firmware adapts; 1: the AP adapts; 2: both, the AP's result checked */
+static int vp9_ap_adapt = 1;
+module_param(vp9_ap_adapt, int, 0644);
+MODULE_PARM_DESC(vp9_ap_adapt, "VP9 probability adaptation: 0 firmware, 1 AP, 2 compare");
+
+static u32 vp9_fw_rd(struct vdec_vp9_inst *inst, unsigned int off)
+{
+	return readl((void __iomem *)inst->vsi + off);
+}
+
+static void vp9_fw_wr(struct vdec_vp9_inst *inst, unsigned int off, u32 v)
+{
+	writel(v, (void __iomem *)inst->vsi + off);
+}
+
+static void __iomem *vp9_fw_frame_ctx(struct vdec_vp9_inst *inst)
+{
+	return (void __iomem *)inst->vsi + VP9_FW_FRAME_CTXS +
+	       vp9_fw_rd(inst, VP9_FW_CTX_IDX) * sizeof(struct vp9_fw_fc);
+}
+
+static void vp9_read_counters(struct vdec_vp9_inst *inst, u32 *raw)
+{
+	static const struct { u16 off, n; } bank[4] = {
+		{ 0x0000, 0x240 }, { 0x1000, 0x400 }, { 0x2000, 0x400 }, { 0x3000, 0x220 },
+	};
+	void __iomem *hwg = inst->ctx->dev->reg_base[VDEC_HWG];
+	unsigned int b, i;
+
+	for (b = 0; b < 4; b++) {
+		void __iomem *idx = hwg + VP9_CNT_BANK(b);
+		u32 *dst = raw + bank[b].off / 4;
+
+		for (i = 0; i < bank[b].n; i++) {
+			writel_relaxed(i, idx);
+			dst[i] = readl_relaxed(idx + 4);
+		}
+	}
+}
+
+/* The firmware's unpacking of the counter banks into FRAME_COUNTS. */
+static void vp9_unpack_counts(const u32 *raw, struct vp9_fw_counts *c)
+{
+	const u8 *rb = (const u8 *)raw;
+	const u8 *mv = rb + 0x3640;
+	unsigned int t, p, r, b, x, n, i = 0;
+
+	for (t = 0; t < 4; t++)
+		for (p = 0; p < 2; p++)
+			for (r = 0; r < 2; r++)
+				for (b = 0; b < 6; b++)
+					for (x = 0; x < (b ? 6 : 3); x++) {
+						c->eob_branch[t][p][r][b][x] = raw[i];
+						if (!b && x == 2)
+							i += 2;
+						else if (b == 5 && x == 5)
+							i += 3;
+						else
+							i++;
+					}
+
+	i = 0x1000 / 4;
+	for (t = 0; t < 4; t++)
+		for (p = 0; p < 2; p++)
+			for (r = 0; r < 2; r++)
+				for (b = 0; b < 6; b++)
+					for (x = 0; x < (b ? 6 : 3); x++)
+						for (n = 0; n < 4; n++)
+							c->coef[t][p][r][b][x][n] = raw[i++];
+
+	memcpy(c->intra_inter, rb + 0x3100, sizeof(c->intra_inter));
+	memcpy(c->comp_inter, rb + 0x3120, sizeof(c->comp_inter));
+	memcpy(c->comp_ref, rb + 0x3150, sizeof(c->comp_ref));
+	memcpy(c->single_ref, rb + 0x3180, sizeof(c->single_ref));
+	memcpy(c->inter_mode, rb + 0x31d0, sizeof(c->inter_mode));
+	for (i = 0; i < 4; i++)
+		memcpy(c->y_mode[i], rb + 0x3240 + i * 0x30, sizeof(c->y_mode[i]));
+	memcpy(c->uv_mode, rb + 0x3300, sizeof(c->uv_mode));
+	memcpy(c->partition, rb + 0x3490, sizeof(c->partition));
+	for (i = 0; i < 4; i++)
+		memcpy(c->interp_filter[i], rb + 0x3590 + i * 0x10, sizeof(c->interp_filter[i]));
+	memcpy(c->tx8, rb + 0x35d0, sizeof(c->tx8));
+	for (i = 0; i < 2; i++)
+		memcpy(c->tx16[i], rb + 0x35e0 + i * 0x10, sizeof(c->tx16[i]));
+	memcpy(c->tx32, rb + 0x3600, sizeof(c->tx32));
+	for (i = 0; i < 3; i++)
+		memcpy(c->skip[i], rb + 0x3620 + i * 0x10, sizeof(c->skip[i]));
+	memcpy(c->mv_joint, mv + 0x10, sizeof(c->mv_joint));
+	for (i = 0; i < 2; i++, mv += 0xe0) {
+		memcpy(c->mv[i].sign, mv + 0x20, sizeof(c->mv[i].sign));
+		memcpy(c->mv[i].class0, mv + 0x28, sizeof(c->mv[i].class0));
+		memcpy(c->mv[i].classes, mv + 0x30, sizeof(c->mv[i].classes));
+		memcpy(c->mv[i].bits, mv + 0x60, sizeof(c->mv[i].bits));
+		memcpy(c->mv[i].class0_fp, mv + 0xc0, sizeof(c->mv[i].class0_fp));
+		memcpy(c->mv[i].fp, mv + 0xe0, sizeof(c->mv[i].fp));
+		memcpy(c->mv[i].class0_hp, mv + 0xf0, sizeof(c->mv[i].class0_hp));
+		memcpy(c->mv[i].hp, mv + 0xf8, sizeof(c->mv[i].hp));
+	}
+}
+
+static void vp9_fc_to_v4l2(const struct vp9_fw_fc *f, struct v4l2_vp9_frame_context *v)
+{
+	unsigned int i;
+
+	memcpy(v->tx8, f->tx8, sizeof(v->tx8));
+	memcpy(v->tx16, f->tx16, sizeof(v->tx16));
+	memcpy(v->tx32, f->tx32, sizeof(v->tx32));
+	memcpy(v->coef, f->coef, sizeof(v->coef));
+	memcpy(v->skip, f->skip, sizeof(v->skip));
+	memcpy(v->inter_mode, f->inter_mode, sizeof(v->inter_mode));
+	memcpy(v->interp_filter, f->interp_filter, sizeof(v->interp_filter));
+	memcpy(v->is_inter, f->intra_inter, sizeof(v->is_inter));
+	memcpy(v->comp_mode, f->comp_inter, sizeof(v->comp_mode));
+	memcpy(v->single_ref, f->single_ref, sizeof(v->single_ref));
+	memcpy(v->comp_ref, f->comp_ref, sizeof(v->comp_ref));
+	memcpy(v->y_mode, f->y_mode, sizeof(v->y_mode));
+	memcpy(v->uv_mode, f->uv_mode, sizeof(v->uv_mode));
+	memcpy(v->partition, f->partition, sizeof(v->partition));
+	memcpy(v->mv.joint, f->mv_joint, sizeof(v->mv.joint));
+	for (i = 0; i < 2; i++) {
+		v->mv.sign[i] = f->mv[i].sign;
+		memcpy(v->mv.classes[i], f->mv[i].classes, sizeof(v->mv.classes[i]));
+		v->mv.class0_bit[i] = f->mv[i].class0;
+		memcpy(v->mv.bits[i], f->mv[i].bits, sizeof(v->mv.bits[i]));
+		memcpy(v->mv.class0_fr[i], f->mv[i].class0_fp, sizeof(v->mv.class0_fr[i]));
+		memcpy(v->mv.fr[i], f->mv[i].fp, sizeof(v->mv.fr[i]));
+		v->mv.class0_hp[i] = f->mv[i].class0_hp;
+		v->mv.hp[i] = f->mv[i].hp;
+	}
+}
+
+/* Copies back only what libvpx adapts; the rest keeps this frame's probs. */
+static void vp9_v4l2_to_fc(const struct v4l2_vp9_frame_context *v, struct vp9_fw_fc *f,
+			   bool intra, bool tx_select, bool switchable, bool allow_hp)
+{
+	unsigned int i;
+
+	memcpy(f->coef, v->coef, sizeof(f->coef));
+	if (intra)
+		return;
+	if (tx_select) {
+		memcpy(f->tx8, v->tx8, sizeof(f->tx8));
+		memcpy(f->tx16, v->tx16, sizeof(f->tx16));
+		memcpy(f->tx32, v->tx32, sizeof(f->tx32));
+	}
+	if (switchable)
+		memcpy(f->interp_filter, v->interp_filter, sizeof(f->interp_filter));
+	memcpy(f->skip, v->skip, sizeof(f->skip));
+	memcpy(f->inter_mode, v->inter_mode, sizeof(f->inter_mode));
+	memcpy(f->intra_inter, v->is_inter, sizeof(f->intra_inter));
+	memcpy(f->comp_inter, v->comp_mode, sizeof(f->comp_inter));
+	memcpy(f->single_ref, v->single_ref, sizeof(f->single_ref));
+	memcpy(f->comp_ref, v->comp_ref, sizeof(f->comp_ref));
+	memcpy(f->y_mode, v->y_mode, sizeof(f->y_mode));
+	memcpy(f->uv_mode, v->uv_mode, sizeof(f->uv_mode));
+	memcpy(f->partition, v->partition, sizeof(f->partition));
+	memcpy(f->mv_joint, v->mv.joint, sizeof(f->mv_joint));
+	for (i = 0; i < 2; i++) {
+		f->mv[i].sign = v->mv.sign[i];
+		memcpy(f->mv[i].classes, v->mv.classes[i], sizeof(f->mv[i].classes));
+		f->mv[i].class0 = v->mv.class0_bit[i];
+		memcpy(f->mv[i].bits, v->mv.bits[i], sizeof(f->mv[i].bits));
+		memcpy(f->mv[i].class0_fp, v->mv.class0_fr[i], sizeof(f->mv[i].class0_fp));
+		memcpy(f->mv[i].fp, v->mv.fr[i], sizeof(f->mv[i].fp));
+		if (allow_hp) {
+			f->mv[i].class0_hp = v->mv.class0_hp[i];
+			f->mv[i].hp = v->mv.hp[i];
+		}
+	}
+}
+
+static void vp9_adapt_probs(struct vp9_adapt *a, bool after_key)
+{
+	bool intra = a->intra, tx_select = a->tx_select;
+	bool switchable = a->switchable, allow_hp = a->allow_hp;
+	struct vp9_fw_counts *c = &a->cnt;
+	struct v4l2_vp9_frame_symbol_counts *sc = &a->sc;
+	unsigned int t, p, r, b, x;
+
+	for (t = 0; t < 2; t++) {
+		memcpy(a->tx16[t], c->tx16[t], sizeof(c->tx16[t]));
+		a->tx16[t][3] = 0;
+		memcpy(a->sign[t], c->mv[t].sign, sizeof(a->sign[t]));
+		memcpy(a->classes[t], c->mv[t].classes, sizeof(a->classes[t]));
+		memcpy(a->class0[t], c->mv[t].class0, sizeof(a->class0[t]));
+		memcpy(a->bits[t], c->mv[t].bits, sizeof(a->bits[t]));
+		memcpy(a->class0_fp[t], c->mv[t].class0_fp, sizeof(a->class0_fp[t]));
+		memcpy(a->fp[t], c->mv[t].fp, sizeof(a->fp[t]));
+		memcpy(a->class0_hp[t], c->mv[t].class0_hp, sizeof(a->class0_hp[t]));
+		memcpy(a->hp[t], c->mv[t].hp, sizeof(a->hp[t]));
+	}
+	sc->partition = &c->partition;
+	sc->skip = &c->skip;
+	sc->intra_inter = &c->intra_inter;
+	sc->tx32p = &c->tx32;
+	sc->tx16p = &a->tx16;
+	sc->tx8p = &c->tx8;
+	sc->y_mode = &c->y_mode;
+	sc->uv_mode = &c->uv_mode;
+	sc->comp = &c->comp_inter;
+	sc->comp_ref = &c->comp_ref;
+	sc->single_ref = &c->single_ref;
+	sc->mv_mode = &c->inter_mode;
+	sc->filter = &c->interp_filter;
+	sc->mv_joint = &c->mv_joint;
+	sc->sign = &a->sign;
+	sc->classes = &a->classes;
+	sc->class0 = &a->class0;
+	sc->bits = &a->bits;
+	sc->class0_fp = &a->class0_fp;
+	sc->fp = &a->fp;
+	sc->class0_hp = &a->class0_hp;
+	sc->hp = &a->hp;
+	for (t = 0; t < 4; t++)
+		for (p = 0; p < 2; p++)
+			for (r = 0; r < 2; r++)
+				for (b = 0; b < 6; b++)
+					for (x = 0; x < 6; x++) {
+						u32 *e = a->eob[t][p][r][b][x];
+
+						e[0] = c->eob_branch[t][p][r][b][x];
+						e[1] = c->coef[t][p][r][b][x][3];
+						sc->coeff[t][p][r][b][x] = (u32 (*)[3])c->coef[t][p][r][b][x];
+						sc->eob[t][p][r][b][x][0] = &e[0];
+						sc->eob[t][p][r][b][x][1] = &e[1];
+					}
+
+	vp9_fc_to_v4l2(&a->pre, &a->v);
+	v4l2_vp9_adapt_coef_probs(&a->v, sc, after_key, intra);
+	if (!intra)
+		v4l2_vp9_adapt_noncoef_probs(&a->v, sc, V4L2_VP9_REFERENCE_MODE_SELECT,
+					     switchable ? V4L2_VP9_INTERP_FILTER_SWITCHABLE : 0,
+					     tx_select ? V4L2_VP9_TX_MODE_SELECT : 0,
+					     allow_hp ? V4L2_VP9_FRAME_FLAG_ALLOW_HIGH_PREC_MV : 0);
+}
+
+/*
+ * Before DEC_END: decide whether this frame adapts, and if so do it here.
+ * Returns true when the firmware's own pass was turned off for this frame.
+ */
+static bool vp9_ap_adapt_begin(struct vdec_vp9_inst *inst, bool *adapted)
+{
+	struct vp9_adapt *a = inst->adapt;
+	bool intra, refresh;
+
+	*adapted = false;
+	if (!vp9_ap_adapt || !a || vp9_fw_rd(inst, VP9_FW_ERROR_RES) ||
+	    vp9_fw_rd(inst, VP9_FW_FRAME_PARALLEL))
+		return false;
+	refresh = vp9_fw_rd(inst, VP9_FW_REFRESH_CTX);
+	/* An adapted context that is not stored is never used. */
+	if (!refresh && vp9_ap_adapt == 1) {
+		vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 1);
+		return true;
+	}
+
+	intra = !vp9_fw_rd(inst, VP9_FW_FRAME_TYPE) || vp9_fw_rd(inst, VP9_FW_INTRA_ONLY);
+	a->intra = intra;
+	a->tx_select = vp9_fw_rd(inst, VP9_FW_TX_MODE) == V4L2_VP9_TX_MODE_SELECT;
+	a->switchable = vp9_fw_rd(inst, VP9_FW_INTERP_FILTER) == V4L2_VP9_INTERP_FILTER_SWITCHABLE;
+	a->allow_hp = vp9_fw_rd(inst, VP9_FW_ALLOW_HP);
+	vp9_read_counters(inst, a->raw);
+	vp9_unpack_counts(a->raw, &a->cnt);
+	memcpy_fromio(&a->pre, vp9_fw_frame_ctx(inst), sizeof(a->pre));
+	vp9_adapt_probs(a, !intra && !vp9_fw_rd(inst, VP9_FW_LAST_FRAME_TYPE));
+	*adapted = refresh;
+	if (vp9_ap_adapt != 1)
+		return false;
+	vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 1);
+	return true;
+}
+
+/* After DEC_END: store the AP's result, or compare it with the firmware's. */
+static void vp9_ap_adapt_end(struct vdec_vp9_inst *inst, bool fw_off, bool adapted)
+{
+	struct vp9_adapt *a = inst->adapt;
+
+	if (fw_off)
+		vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 0);
+	if (!adapted)
+		return;
+	/* The stored context: unadapted if fw_off, else the firmware's result. */
+	memcpy_fromio(&a->out, vp9_fw_frame_ctx(inst), sizeof(a->out));
+	if (fw_off) {
+		vp9_v4l2_to_fc(&a->v, &a->out, a->intra, a->tx_select, a->switchable,
+			       a->allow_hp);
+		memcpy_toio(vp9_fw_frame_ctx(inst), &a->out, sizeof(a->out));
+		return;
+	}
+
+	a->fw_out = a->out;
+	vp9_v4l2_to_fc(&a->v, &a->out, a->intra, a->tx_select, a->switchable, a->allow_hp);
+	memcpy_fromio(&a->fw_cnt, (void __iomem *)inst->vsi + VP9_FW_COUNTS, sizeof(a->fw_cnt));
+	if (memcmp(&a->fw_cnt, &a->cnt, sizeof(a->cnt)))
+		pr_warn_ratelimited("vp9: AP symbol counts differ from the firmware's\n");
+	if (memcmp(&a->fw_out, &a->out, sizeof(a->out)))
+		pr_warn_ratelimited("vp9: AP-adapted context differs from the firmware's\n");
+}
+
 static bool vp9_wait_dec_end(struct vdec_vp9_inst *inst)
 {
 	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
@@ -575,7 +993,7 @@ static void vp9_free_inst(struct vdec_vp9_inst *inst)
 static bool vp9_decode_end_proc(struct vdec_vp9_inst *inst)
 {
 	struct vdec_vp9_vsi *vsi = inst->vsi;
-	bool ret = false;
+	bool ret = false, fw_off, adapted;
 
 	if (!vsi->show_existing_frame) {
 		ret = vp9_wait_dec_end(inst);
@@ -585,10 +1003,14 @@ static bool vp9_decode_end_proc(struct vdec_vp9_inst *inst)
 			return false;
 		}
 
+		fw_off = vp9_ap_adapt_begin(inst, &adapted);
 		if (vpu_dec_end(&inst->vpu)) {
+			if (fw_off)
+				vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 0);
 			mtk_vdec_err(inst->ctx, "vp9_dec_vpu_end failed");
 			return false;
 		}
+		vp9_ap_adapt_end(inst, fw_off, adapted);
 		mtk_vdec_debug(inst->ctx, "Decode Ok @%d (%d/%d)", vsi->frm_num,
 			       vsi->pic_w, vsi->pic_h);
 	} else {
@@ -770,6 +1192,7 @@ static void vdec_vp9_deinit(void *h_vdec)
 		mtk_vcodec_mem_free(inst->ctx, mem);
 
 	vp9_free_all_sf_ref_fb(inst);
+	kvfree(inst->adapt);
 	vp9_free_inst(inst);
 }
 
@@ -795,6 +1218,8 @@ static int vdec_vp9_init(struct mtk_vcodec_dec_ctx *ctx)
 	inst->vsi = (struct vdec_vp9_vsi *)inst->vpu.vsi;
 
 	inst->vsi->show_frame |= BIT(3);
+	/* Without it the firmware keeps adapting: slower, still correct. */
+	inst->adapt = kvzalloc(sizeof(*inst->adapt), GFP_KERNEL);
 
 	init_all_fb_lists(inst);
 
