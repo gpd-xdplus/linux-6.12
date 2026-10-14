@@ -627,9 +627,9 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	struct mtk_mdp_frame *s = &ctx->s_frame, *t = &ctx->d_frame;
 	struct device *dev = &ctx->mdp_dev->pdev->dev;
 	u64 y = s->addr.addr[0], c = s->addr.addr[1];
-	/* The length tables sit after planes of 64-line multiples. */
-	u32 ysz = s->pitch[0] * ALIGN(s->height, 64);
-	u32 csz = s->pitch[1] * ALIGN(s->height, 64) / 2;
+	/* The length tables sit after planes padded to 64x64 blocks. */
+	u32 ysz = ALIGN(s->pitch[0], 64) * ALIGN(s->height, 64);
+	u32 csz = ALIGN(s->pitch[1], 64) * ALIGN(s->height, 64) / 2;
 	int i, ret;
 
 	if (s->crop.left || s->crop.top || t->crop.left || t->crop.top ||
