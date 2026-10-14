@@ -403,7 +403,7 @@ static void free_working_buf(struct vdec_vp8_inst *inst)
  * MT21C output every other decoder of this SoC writes. The hardware parses the
  * entropy-coded header itself; the AP reads it out field by field.
  */
-static bool vp8_dec_ap;
+static bool vp8_dec_ap = true;
 module_param(vp8_dec_ap, bool, 0644);
 MODULE_PARM_DESC(vp8_dec_ap, "VP8 decode: AP drives the hardware (1) or the VPU firmware (0)");
 
