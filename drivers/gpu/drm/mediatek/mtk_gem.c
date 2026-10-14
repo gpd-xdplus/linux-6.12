@@ -17,9 +17,24 @@
 
 static int mtk_gem_object_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma);
 
+/* CPU mappings are filled a page at a time, as the pages are touched. */
+static vm_fault_t mtk_gem_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct drm_gem_object *obj = vma->vm_private_data;
+	struct mtk_gem_obj *mtk_gem = to_mtk_gem_obj(obj);
+	pgoff_t off = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
+
+	if (!mtk_gem->mmap_pages || off >= obj->size >> PAGE_SHIFT)
+		return VM_FAULT_SIGBUS;
+
+	return vmf_insert_page(vma, vmf->address, mtk_gem->mmap_pages[off]);
+}
+
 static const struct vm_operations_struct vm_ops = {
 	.open = drm_gem_vm_open,
 	.close = drm_gem_vm_close,
+	.fault = mtk_gem_fault,
 };
 
 static const struct drm_gem_object_funcs mtk_gem_object_funcs = {
@@ -106,6 +121,7 @@ void mtk_gem_free_object(struct drm_gem_object *obj)
 	struct mtk_gem_obj *mtk_gem = to_mtk_gem_obj(obj);
 	struct mtk_drm_private *priv = obj->dev->dev_private;
 
+	kvfree(mtk_gem->mmap_pages);
 	if (mtk_gem->sg)
 		drm_prime_gem_destroy(obj, mtk_gem->sg);
 	else
@@ -177,6 +193,32 @@ static int mtk_gem_object_mmap(struct drm_gem_object *obj,
 	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 	vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
+
+	/*
+	 * Our own allocations are mapped on fault: mapping every page up front
+	 * cost a 2 MB codec bitstream buffer 512 PTEs per frame for a few KB read.
+	 */
+	if (!mtk_gem->sg && !mtk_gem->mmap_pages) {
+		unsigned int npages = obj->size >> PAGE_SHIFT;
+		struct sg_table sgt;
+		struct page **pages;
+
+		pages = kvcalloc(npages, sizeof(*pages), GFP_KERNEL);
+		if (pages && !dma_get_sgtable_attrs(priv->dma_dev, &sgt, mtk_gem->cookie,
+						    mtk_gem->dma_addr, obj->size,
+						    mtk_gem->dma_attrs)) {
+			ret = drm_prime_sg_to_page_array(&sgt, pages, npages);
+			sg_free_table(&sgt);
+			if (!ret && cmpxchg(&mtk_gem->mmap_pages, NULL, pages) == NULL)
+				pages = NULL;
+		}
+		kvfree(pages);
+	}
+	if (!mtk_gem->sg && mtk_gem->mmap_pages) {
+		/* vm_insert_page() from the fault handler needs it set up front. */
+		vm_flags_set(vma, VM_MIXEDMAP);
+		return 0;
+	}
 
 	ret = dma_mmap_attrs(priv->dma_dev, vma, mtk_gem->cookie,
 			     mtk_gem->dma_addr, obj->size, mtk_gem->dma_attrs);

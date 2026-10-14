@@ -30,6 +30,7 @@ struct mtk_gem_obj {
 	unsigned long		dma_attrs;
 	struct sg_table		*sg;
 	struct page		**pages;
+	struct page		**mmap_pages;
 };
 
 #define to_mtk_gem_obj(x) container_of(x, struct mtk_gem_obj, base)
