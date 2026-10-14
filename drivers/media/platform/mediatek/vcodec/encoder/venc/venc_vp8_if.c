@@ -129,11 +129,345 @@ struct venc_vp8_inst {
 	struct venc_vpu_inst vpu_inst;
 	struct venc_vp8_vsi *vsi;
 	struct mtk_vcodec_enc_ctx *ctx;
+	bool ap;
+	u32 *st;
 };
 
 static inline u32 vp8_enc_read_reg(struct venc_vp8_inst *inst, u32 addr)
 {
 	return readl(inst->hw_base + addr);
+}
+
+/*
+ * AP-driven VP8 encode: the work the VPU firmware does for IPI_VENC_VP8,
+ * done here so the encoder runs without the VPU.
+ *
+ * The firmware keeps one 0x10c-byte instance per session. Its first 0xc0
+ * bytes are struct venc_vp8_vsi (config, then the work buffer table); the
+ * words after it are private. st[] is that instance, indexed as the firmware
+ * indexes it, so each line below can be checked against the firmware's
+ * set_param (PMEM 0xa894) and encode (PMEM 0xa298).
+ *
+ * The rate-control engine inside the encoder still runs the microcode the
+ * firmware carries (RC_CODE, copied from VPU data memory as before).
+ */
+static bool vp8_enc_ap;
+module_param(vp8_enc_ap, bool, 0644);
+MODULE_PARM_DESC(vp8_enc_ap, "Encode VP8 from the AP instead of the VPU (new sessions)");
+
+static bool vp8_enc_regdump;
+module_param(vp8_enc_regdump, bool, 0644);
+MODULE_PARM_DESC(vp8_enc_regdump, "Log VENC_LT 0x000-0x0fc once a frame is programmed");
+
+static void vp8_enc_dump_regs(struct venc_vp8_inst *inst)
+{
+	int i;
+
+	for (i = 0; i < 0x100; i += 0x20)
+		pr_info("vp8regs %s %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			inst->ap ? "ap " : "vpu", i,
+			readl(inst->hw_base + i), readl(inst->hw_base + i + 4),
+			readl(inst->hw_base + i + 8), readl(inst->hw_base + i + 12),
+			readl(inst->hw_base + i + 16), readl(inst->hw_base + i + 20),
+			readl(inst->hw_base + i + 24), readl(inst->hw_base + i + 28));
+}
+
+#define VP8_AP_ST_WORDS		67
+/* config: VSI words 0..8 */
+#define ST_FOURCC		0
+#define ST_BITRATE		1
+#define ST_PIC_W		2
+#define ST_PIC_H		3
+#define ST_BUF_W		4
+#define ST_GOP			6
+#define ST_FPS			7
+#define ST_TS_MODE		8
+/* work_bufs[n]: VSI words 9 + 3n (iova), +1 (vpua), +2 (size) */
+#define ST_WB_IOVA(n)		(9 + 3 * (n))
+#define ST_WB_VPUA(n)		(10 + 3 * (n))
+#define ST_WB_SIZE(n)		(11 + 3 * (n))
+/* private */
+#define ST_W			0x36
+#define ST_H			0x37
+#define ST_FMT			0x38
+#define ST_STRIDE		0x39
+#define ST_GOP_RUN		0x3a
+#define ST_KBPS			0x3b
+#define ST_FPS_RUN		0x3c
+#define ST_KEY_PERIOD		0x3d
+#define ST_FRAME		0x3e
+#define ST_REF_LAST		0x3f
+#define ST_REF_GOLD		0x40
+#define ST_TS_A			0x41
+#define ST_TS_B			0x42
+
+static inline void vp8_ap_write(struct venc_vp8_inst *inst, u32 reg, u32 val)
+{
+	writel(val, inst->hw_base + reg);
+}
+
+/* MD32 divide: a zero divisor leaves the dividend as the remainder. */
+static inline u32 vp8_ap_mod(u32 a, u32 b)
+{
+	return b ? a % b : a;
+}
+
+static inline u32 vp8_ap_div(u32 a, u32 b)
+{
+	return b ? a / b : 0xffffffff;
+}
+
+static int vp8_ap_set_param(struct venc_vp8_inst *inst, u32 type, u32 data)
+{
+	u32 *s = inst->st;
+	u32 mbs, fmt;
+	int i;
+
+	switch (type) {
+	case VENC_SET_PARAM_ENC:
+		break;
+	case VENC_SET_PARAM_FORCE_INTRA:
+		s[ST_FRAME] = 0xffffffff;
+		return 0;
+	case VENC_SET_PARAM_ADJUST_BITRATE:
+		s[ST_KBPS] = clamp_t(u32, data / 1000, 0x40, 9000);
+		return 0;
+	case VENC_SET_PARAM_ADJUST_FRAMERATE:
+		s[ST_FPS_RUN] = data;
+		return 0;
+	case VENC_SET_PARAM_GOP_SIZE:
+		s[ST_FRAME] = 0xffffffff;
+		if (s[ST_TS_MODE] == 1)
+			data = (data + 3) & ~3u;
+		s[ST_GOP_RUN] = data;
+		s[ST_KEY_PERIOD] = data;
+		s[ST_GOP] = data;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+
+	switch (s[ST_FOURCC]) {
+	case 3:
+	case 5:
+		fmt = 3;
+		break;
+	case 6:
+		fmt = 0;
+		break;
+	case 7:
+		fmt = 4;
+		break;
+	case 8:
+		fmt = 1;
+		break;
+	case 9:
+		fmt = 2;
+		break;
+	default:
+		fmt = 0xffffffff;
+		break;
+	}
+	s[ST_FMT] = fmt;
+	s[ST_H] = s[ST_PIC_H];
+	s[ST_STRIDE] = s[ST_BUF_W];
+	s[ST_W] = s[ST_PIC_W];
+	if (s[ST_TS_MODE] == 1)
+		s[ST_GOP] = (s[ST_GOP] + 3) & ~3u;
+	s[ST_KBPS] = s[ST_BITRATE] / 1000;
+	s[ST_FPS_RUN] = s[ST_FPS];
+	s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_RC_INFO)] = 0x400;
+	s[ST_GOP_RUN] = s[ST_GOP];
+	s[ST_KEY_PERIOD] = s[ST_GOP];
+	s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_RC_CODE)] = 0x4040;
+	s[ST_WB_VPUA(VENC_VP8_VPU_WORK_BUF_RC_CODE)] = s[ST_TS_MODE] == 1 ? 0x45000 : 0x40000;
+	if (s[ST_TS_MODE] == 1) {
+		s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_RC_CODE3)] = 0x4040;
+		s[ST_WB_VPUA(VENC_VP8_VPU_WORK_BUF_RC_CODE2)] = 0x4a000;
+		s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_RC_CODE2)] = 0x4040;
+		s[ST_WB_VPUA(VENC_VP8_VPU_WORK_BUF_RC_CODE3)] = 0x4f000;
+	}
+	mbs = ((s[ST_W] + 0xf) >> 4) * ((s[ST_H] + 0x1f) >> 5) * 2;
+	for (i = 0; i < 3; i++) {
+		s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_LUMA + i)] = mbs * 0x100;
+		s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_CHROMA + i)] = (mbs & 0xffffff) << 7;
+	}
+	s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_MV_INFO)] =
+		((s[ST_W] + 0x7f) >> 7) * 8 * ((s[ST_H] + 0xf) >> 4) * 4;
+	s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_BS_HEADER)] = 0x64000;
+	s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_PROB_BUF)] = 0x64000;
+	return 0;
+}
+
+/* data[0] of the set_param message the VPU path would send. */
+static u32 vp8_ap_param_value(enum venc_set_param_type type, struct venc_enc_param *p)
+{
+	switch (type) {
+	case VENC_SET_PARAM_ADJUST_BITRATE:
+		return p->bitrate;
+	case VENC_SET_PARAM_ADJUST_FRAMERATE:
+		return p->frm_rate;
+	case VENC_SET_PARAM_GOP_SIZE:
+		return p->gop_size;
+	default:
+		return 0;
+	}
+}
+
+/* The firmware's encode: program one frame and start the engine. */
+static void vp8_ap_encode(struct venc_vp8_inst *inst, struct venc_frm_buf *frm_buf,
+			  struct mtk_vcodec_mem *bs_buf)
+{
+	u32 *s = inst->st;
+	u32 in[3], bs_addr, bs_size;
+	u32 frame, phase, wmb, hmb, fmt, smb, cmb, pad, r40, rc;
+	bool key;
+	u32 b16 = 0, b18 = 0, b20 = 0, b22 = 0, b23 = 0;
+	int i;
+
+	for (i = 0; i < 3; i++)
+		in[i] = frm_buf->fb_addr[i].dma_addr;
+	bs_addr = bs_buf->dma_addr;
+	bs_size = bs_buf->size;
+
+	s[ST_FRAME] = s[ST_FRAME] == 0xffffffff ? 0 : s[ST_FRAME] + 1;
+	frame = s[ST_FRAME];
+
+	vp8_ap_write(inst, 0x0a8, 0);
+	vp8_ap_write(inst, 0x0a8, 0);
+	vp8_ap_write(inst, 0x0a8, 1);
+	vp8_ap_write(inst, 0x0ec, 1);
+	vp8_ap_write(inst, 0x004, s[ST_KEY_PERIOD] + s[ST_GOP_RUN] * 0x4000 - 0x4000000);
+	vp8_ap_write(inst, 0x008, 0x8bae9bae);
+	vp8_ap_write(inst, 0x00c, 0x105c0000);
+
+	wmb = (s[ST_W] + 0xf) >> 4;
+	hmb = (s[ST_H] + 0xf) >> 4;
+	vp8_ap_write(inst, 0x024, hmb * 0x100 + wmb * hmb * 0x10000 + wmb);
+
+	/* Luma and chroma strides in macroblocks. */
+	fmt = s[ST_FMT];
+	cmb = wmb;
+	smb = 0xe9002024;	/* what the firmware leaves for formats it does not set */
+	if (fmt == 0 || fmt == 4 || fmt == 3) {
+		smb = (s[ST_STRIDE] + 0xf) >> 4;
+		cmb = smb;
+		if (fmt == 3 && s[ST_FOURCC] == 5)
+			cmb = (((s[ST_STRIDE] >> 1) + 0xf) & ~0xfu) >> 3;
+		else if (fmt == 3 && s[ST_FOURCC] == 10)
+			cmb = s[ST_STRIDE] >> 4;
+	}
+	pad = s[ST_STRIDE] - s[ST_W];
+	if (pad == 0x10)
+		pad = 0;
+	else if (pad > 0x10)
+		pad -= 0x10;
+	vp8_ap_write(inst, 0x028, pad * 0x20 + cmb * 0x800 + smb * 0x200000 + fmt * 0x20000000 +
+		     (((s[ST_H] + 0xf) & ~0xfu) - s[ST_H]));
+
+	phase = vp8_ap_mod(frame, s[ST_GOP_RUN]);
+	/* A key frame: the first one without a key period, or phase 0 of the GOP. */
+	key = (!s[ST_KEY_PERIOD] && !frame) || (s[ST_GOP_RUN] && !phase);
+	vp8_ap_write(inst, 0x010, (phase > 1 ? 0x100 : 0) + 0x8000 + (key ? 4 : 0) +
+		     (!phase ? 2 : 0));
+	vp8_ap_write(inst, 0x014, frame);
+	vp8_ap_write(inst, 0x018, frame);
+	vp8_ap_write(inst, 0x01c, s[ST_KEY_PERIOD] ?
+		     s[ST_KEY_PERIOD] * (frame / s[ST_KEY_PERIOD]) : 0);
+	vp8_ap_write(inst, 0x020, 1);
+
+	r40 = key ? 0x8250007f : 0x8210007f;
+
+	if (s[ST_TS_MODE] == 1) {
+		if (vp8_ap_mod(frame, s[ST_GOP_RUN]) == 0) {
+			s[ST_TS_A] = 1;
+			s[ST_REF_GOLD] = 1;
+			s[ST_TS_B] = 0xffffffff;
+			s[ST_REF_LAST] = 0;
+			b22 = 1;
+		} else if ((frame & 3) == 0 || (frame & 1) == 0) {
+			u32 next = 1 - s[ST_TS_A];
+
+			s[ST_REF_LAST] = s[ST_TS_A];
+			s[ST_REF_GOLD] = next;
+			if ((frame & 3) == 0) {
+				s[ST_TS_A] = next;
+				s[ST_TS_B] = 0xffffffff;
+				b22 = 1;
+			} else {
+				s[ST_TS_B] = next;
+				b20 = 1;
+				b16 = 1;
+			}
+			b23 = 1;
+		} else {
+			s[ST_REF_LAST] = (frame & 3) == 1 ? s[ST_TS_A] : s[ST_TS_B];
+			s[ST_REF_GOLD] = 2;
+			b16 = 1;
+			if ((frame & 3) == 1) {
+				b18 = 1;
+				b23 = 1;
+			}
+		}
+		r40 = b18 << 18 | b20 << 20 | b22 << 22 | b23 << 23 | (r40 & 0xfe0affff) | b16 << 16;
+	} else if ((frame & 1) == 0) {
+		s[ST_REF_GOLD] = 1;
+		s[ST_REF_LAST] = 0;
+	} else {
+		s[ST_REF_LAST] = 1;
+		s[ST_REF_GOLD] = 0;
+	}
+	vp8_ap_write(inst, 0x040, r40);
+	vp8_ap_write(inst, 0x048, s[ST_KBPS]);
+	vp8_ap_write(inst, 0x04c, s[ST_FPS_RUN] << 16);
+	if (s[ST_TS_MODE] == 1) {
+		u32 layer = (frame & 3) == 0 ? 0 : (frame & 3) == 2 ? 1 : 2;
+
+		vp8_ap_write(inst, 0x050, 0x7f00);
+		vp8_ap_write(inst, 0x054, layer << 16 | 0x2300724);
+	}
+
+	vp8_ap_write(inst, 0x068, bs_size >> 7);
+	vp8_ap_write(inst, 0x0e4, s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_BS_HEADER)] >> 7);
+	vp8_ap_write(inst, 0x064, bs_addr >> 4);
+	vp8_ap_write(inst, 0x0e0, s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_BS_HEADER)] >> 4);
+	vp8_ap_write(inst, 0x0f0, s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_PROB_BUF)] >> 4);
+	vp8_ap_write(inst, 0x06c, in[0] >> 4);
+	if (s[ST_FOURCC] == 3) {
+		vp8_ap_write(inst, 0x070, in[1] >> 4);
+		vp8_ap_write(inst, 0x094, in[2] >> 4);
+	} else if (s[ST_FOURCC] == 5) {
+		vp8_ap_write(inst, 0x094, in[1] >> 4);
+		vp8_ap_write(inst, 0x070, in[2] >> 4);
+	} else {
+		vp8_ap_write(inst, 0x070, in[1] >> 4);
+	}
+
+	vp8_ap_write(inst, 0x074,
+		     s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_LUMA + s[ST_REF_LAST])] >> 4);
+	vp8_ap_write(inst, 0x078,
+		     s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_CHROMA + s[ST_REF_LAST])] >> 4);
+	vp8_ap_write(inst, 0x084, s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_MV_INFO)] >> 4);
+	vp8_ap_write(inst, 0x07c,
+		     s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_LUMA + s[ST_REF_GOLD])] >> 4);
+	vp8_ap_write(inst, 0x080,
+		     s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_CHROMA + s[ST_REF_GOLD])] >> 4);
+	vp8_ap_write(inst, 0x088, s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_MV_INFO)] >> 4);
+
+	if (s[ST_TS_MODE] == 1 && (frame & 3) == 2)
+		rc = s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_RC_CODE2)];
+	else if (s[ST_TS_MODE] == 1 && (frame & 3))
+		rc = s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_RC_CODE3)];
+	else
+		rc = s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_RC_CODE)];
+	vp8_ap_write(inst, 0x08c, rc >> 4);
+	vp8_ap_write(inst, 0x090, s[ST_WB_IOVA(VENC_VP8_VPU_WORK_BUF_RC_INFO)] >> 4);
+	vp8_ap_write(inst, 0x0a4, 0x1f);
+	vp8_ap_write(inst, 0x000, (frame ? 0x800000 : 0) + 0xf609916);
+	vp8_ap_write(inst, 0x058, 4);
+
+	inst->vpu_inst.is_key_frm = !frame ||
+		(s[ST_KEY_PERIOD] && frame % s[ST_KEY_PERIOD] == 0);
 }
 
 static void vp8_enc_free_work_buf(struct venc_vp8_inst *inst)
@@ -290,9 +624,15 @@ static int vp8_enc_encode_frame(struct venc_vp8_inst *inst,
 
 	mtk_venc_debug(inst->ctx, "->frm_cnt=%d", inst->frm_cnt);
 
-	ret = vpu_enc_encode(&inst->vpu_inst, 0, frm_buf, bs_buf, NULL);
-	if (ret)
-		return ret;
+	if (inst->ap) {
+		vp8_ap_encode(inst, frm_buf, bs_buf);
+	} else {
+		ret = vpu_enc_encode(&inst->vpu_inst, 0, frm_buf, bs_buf, NULL);
+		if (ret)
+			return ret;
+	}
+	if (vp8_enc_regdump)
+		vp8_enc_dump_regs(inst);
 
 	irq_status = vp8_enc_wait_venc_done(inst);
 	if (irq_status != MTK_VENC_IRQ_STATUS_FRM) {
@@ -324,10 +664,19 @@ static int vp8_enc_init(struct mtk_vcodec_enc_ctx *ctx)
 	inst->vpu_inst.ctx = ctx;
 	inst->vpu_inst.id = IPI_VENC_VP8;
 	inst->hw_base = mtk_vcodec_get_reg_addr(inst->ctx->dev->reg_base, VENC_LT_SYS);
+	inst->ap = vp8_enc_ap;
 
-	ret = vpu_enc_init(&inst->vpu_inst);
-
-	inst->vsi = (struct venc_vp8_vsi *)inst->vpu_inst.vsi;
+	if (inst->ap) {
+		inst->st = kcalloc(VP8_AP_ST_WORDS, sizeof(u32), GFP_KERNEL);
+		if (inst->st)
+			inst->st[ST_FRAME] = 0xffffffff;
+		ret = inst->st ? 0 : -ENOMEM;
+		inst->vsi = (struct venc_vp8_vsi *)inst->st;
+		mtk_venc_debug(ctx, "vp8 encode from the AP");
+	} else {
+		ret = vpu_enc_init(&inst->vpu_inst);
+		inst->vsi = (struct venc_vp8_vsi *)inst->vpu_inst.vsi;
+	}
 
 	if (ret)
 		kfree(inst);
@@ -390,7 +739,10 @@ static int vp8_enc_set_param(void *handle,
 		inst->vsi->config.gop_size = enc_prm->gop_size;
 		inst->vsi->config.framerate = enc_prm->frm_rate;
 		inst->vsi->config.ts_mode = inst->ts_mode;
-		ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
+		if (inst->ap)
+			ret = vp8_ap_set_param(inst, type, 0);
+		else
+			ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
 		if (ret)
 			break;
 		if (inst->work_buf_allocated) {
@@ -412,7 +764,10 @@ static int vp8_enc_set_param(void *handle,
 		break;
 
 	default:
-		ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
+		if (inst->ap)
+			ret = vp8_ap_set_param(inst, type, vp8_ap_param_value(type, enc_prm));
+		else
+			ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
 		break;
 	}
 
@@ -424,11 +779,13 @@ static int vp8_enc_deinit(void *handle)
 	int ret = 0;
 	struct venc_vp8_inst *inst = (struct venc_vp8_inst *)handle;
 
-	ret = vpu_enc_deinit(&inst->vpu_inst);
+	if (!inst->ap)
+		ret = vpu_enc_deinit(&inst->vpu_inst);
 
 	if (inst->work_buf_allocated)
 		vp8_enc_free_work_buf(inst);
 
+	kfree(inst->st);
 	kfree(inst);
 	return ret;
 }
