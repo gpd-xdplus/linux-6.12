@@ -221,6 +221,9 @@ struct venc_h264_inst {
 	struct venc_h264_vsi *vsi;
 	struct venc_h264_vsi_34 *vsi_34;
 	struct mtk_vcodec_enc_ctx *ctx;
+	bool ap;
+	bool first_sps;
+	u32 *st;
 };
 
 static bool h264_enc_dump;
@@ -244,6 +247,408 @@ static void h264_enc_dump_state(struct venc_h264_inst *inst, int mode)
 	for (i = 0; i < H264_DUMP_INST_WORDS; i += 8)
 		pr_info("h264inst m%d %02x: %08x %08x %08x %08x %08x %08x %08x %08x\n", mode, i,
 			v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7]);
+}
+
+/*
+ * AP-driven H.264 encode: the work the VPU firmware does for IPI_VENC_H264,
+ * done here so the encoder runs without the VPU.
+ *
+ * st[] is the firmware's 0x114-byte instance, indexed as the firmware indexes
+ * it: struct venc_h264_vsi (config, then the work buffer table) followed by
+ * private words. The functions below follow the firmware's set_param (PMEM
+ * 0x9df0), sequence setup (0x94f4), job start (0x96ec) and encode (0x978c).
+ *
+ * The rate-control engine still runs the microcode the firmware carries
+ * (RC_CODE, copied from VPU data memory as before).
+ */
+static bool h264_enc_ap = true;
+module_param(h264_enc_ap, bool, 0644);
+MODULE_PARM_DESC(h264_enc_ap, "Encode H.264 from the AP; 0 uses the VPU (new sessions)");
+
+#define H264_AP_ST_WORDS	69
+/* config: VSI words 0..11 */
+#define H_FOURCC		0
+#define H_BITRATE		1
+#define H_PIC_W			2
+#define H_PIC_H			3
+#define H_BUF_W			4
+#define H_BUF_H			5
+#define H_GOP			6
+#define H_IPERIOD		7
+#define H_FPS			8
+#define H_PROFILE		9
+#define H_LEVEL			10
+/* work_bufs[n]: VSI words 12 + 3n (iova), +1 (vpua), +2 (size) */
+#define H_WB_IOVA(n)		(12 + 3 * (n))
+#define H_WB_VPUA(n)		(13 + 3 * (n))
+#define H_WB_SIZE(n)		(14 + 3 * (n))
+/* private */
+#define H_W			0x2a
+#define H_H			0x2b
+#define H_FMT			0x2c
+#define H_STRIDE		0x2d
+#define H_STRIDE_H		0x2e
+#define H_IPERIOD_RUN		0x2f
+#define H_R30			0x30
+#define H_R31			0x31
+#define H_R32			0x32
+#define H_KBPS			0x33
+#define H_FPS_RUN		0x34
+#define H_R35			0x35
+#define H_PROFILE_RUN		0x36
+#define H_LEVEL_RUN		0x37
+#define H_GOP_RUN		0x38
+#define H_R39			0x39
+#define H_HD30			0x3a
+#define H_FRAME			0x3b
+#define H_FRAME_BASE		0x3c
+#define H_PARITY		0x3d
+#define H_TOGGLE		0x3e
+#define H_SKIP			0x40
+#define H_SKIP_BUF		0x41
+
+static inline void h264_ap_write(struct venc_h264_inst *inst, u32 reg, u32 val)
+{
+	writel(val, inst->hw_base + reg);
+}
+
+/* MD32 divide: a zero divisor leaves the dividend as the remainder. */
+static inline u32 h264_ap_mod(u32 a, u32 b)
+{
+	return b ? a % b : a;
+}
+
+/* Phase in an intra period or GOP; 0 means "every 32768 frames". */
+static inline u32 h264_ap_phase(u32 cnt, u32 period)
+{
+	return period ? cnt % period : cnt & 0x7fff;
+}
+
+static u32 h264_ap_param_value(enum venc_set_param_type type, struct venc_enc_param *p)
+{
+	switch (type) {
+	case VENC_SET_PARAM_ADJUST_BITRATE:
+		return p->bitrate;
+	case VENC_SET_PARAM_ADJUST_FRAMERATE:
+		return p->frm_rate;
+	case VENC_SET_PARAM_GOP_SIZE:
+		return p->gop_size;
+	case VENC_SET_PARAM_INTRA_PERIOD:
+		return p->intra_period;
+	default:
+		return 0;
+	}
+}
+
+static int h264_ap_set_param(struct venc_h264_inst *inst, u32 type, u32 data)
+{
+	u32 *s = inst->st;
+	u32 fmt, mbw, mbs2, mv;
+
+	switch (type) {
+	case VENC_SET_PARAM_ENC:
+		break;
+	case VENC_SET_PARAM_FORCE_INTRA:
+		s[H_FRAME] = 0xffffffff;
+		s[H_FRAME_BASE] = 0;
+		return 0;
+	case VENC_SET_PARAM_ADJUST_BITRATE:
+		s[H_KBPS] = clamp_t(u32, data / 1000, 0x40, 60000);
+		return 0;
+	case VENC_SET_PARAM_ADJUST_FRAMERATE:
+		s[H_FPS_RUN] = data;
+		return 0;
+	case VENC_SET_PARAM_GOP_SIZE:
+		s[H_FRAME] = 0xffffffff;
+		s[H_GOP] = data;
+		s[H_GOP_RUN] = data;
+		s[H_FRAME_BASE] = 0;
+		return 0;
+	case VENC_SET_PARAM_INTRA_PERIOD:
+		s[H_FRAME] = 0xffffffff;
+		s[H_IPERIOD] = data;
+		s[H_IPERIOD_RUN] = data;
+		s[H_FRAME_BASE] = 0;
+		return 0;
+	default:
+		/* Skip frames: the firmware composes them from its own tables. */
+		return -EINVAL;
+	}
+
+	s[H_W] = s[H_PIC_W];
+	s[H_H] = s[H_PIC_H];
+	switch (s[H_FOURCC]) {
+	case 3:
+	case 5:
+	case 10:
+		fmt = 3;
+		break;
+	case 6:
+		fmt = 0;
+		break;
+	case 7:
+		fmt = 4;
+		break;
+	case 8:
+		fmt = 1;
+		break;
+	case 9:
+		fmt = 2;
+		break;
+	default:
+		fmt = 0xffffffff;
+		break;
+	}
+	s[H_FMT] = fmt;
+	s[H_KBPS] = s[H_BITRATE] / 1000;
+	s[H_STRIDE_H] = s[H_BUF_H];
+	s[H_STRIDE] = s[H_BUF_W];
+	s[H_IPERIOD_RUN] = s[H_IPERIOD];
+	s[H_R32] = 1;
+	s[H_R35] = 1;
+	s[H_R39] = 1;
+	s[H_R30] = 3;
+	s[H_R31] = 4;
+	s[H_GOP_RUN] = s[H_GOP];
+	s[H_LEVEL_RUN] = s[H_LEVEL];
+	s[H_PROFILE_RUN] = s[H_PROFILE];
+	s[H_FPS_RUN] = s[H_FPS];
+	/* Profile adjustments (PMEM 0xa060). */
+	if (s[H_PROFILE_RUN] == 66) {
+		s[H_R35] = 0;
+		s[H_R32] = 0;
+	}
+	if (s[H_PROFILE_RUN] != 100 || !s[H_R32]) {
+		s[H_R30] = 0;
+		s[H_R31] = 0;
+		s[H_R39] = 0;
+	}
+	s[H_HD30] = s[H_FPS_RUN] == 30 && s[H_W] == 1920 && s[H_H] <= 1088;
+
+	mbw = (s[H_W] + 0xf) >> 4;
+	mbs2 = mbw * ((s[H_H] + 0x1f) >> 5) * 2;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_RC_CODE)] = 0x3b000;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_RC_INFO)] = 0x400;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_REC_LUMA)] = mbs2 * 0x100;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_RC_CODE)] = 0x4040;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_RC_INFO)] = 0;
+	if (s[H_HD30])
+		s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_REC_LUMA)] =
+			((((((mbw * 0x309 + 0x3ff) >> 10) + ((mbw * 0x91b + 0x3ff) >> 10)) * 0x80 *
+			   ((s[H_H] + 0xf) >> 4)) >> 4) + 0x20) * 0x10;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_REC_LUMA)] = 0;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_REC_CHROMA)] = mbs2 * 0x80;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_REC_CHROMA)] = 0;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_REF_LUMA)] =
+		s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_REC_LUMA)];
+	mv = ((((s[H_W] + 0x7f) >> 7) * 8 * ((s[H_H] + 0xf) >> 4) * 4 + 0x3f) & ~0x3fu) << 1;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_REF_LUMA)] = 0;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_REF_CHROMA)] = mbs2 * 0x80;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_REF_CHROMA)] = 0;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_MV_INFO_1)] = mv;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_MV_INFO_1)] = 0;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_MV_INFO_2)] = mv;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_MV_INFO_2)] = 0;
+	s[H_WB_SIZE(VENC_H264_VPU_WORK_BUF_SKIP_FRAME)] = 0x10;
+	s[H_WB_VPUA(VENC_H264_VPU_WORK_BUF_SKIP_FRAME)] = 0;
+	return 0;
+}
+
+/* Sequence block (PMEM 0x94f4); -EINVAL where the firmware returns -1. */
+static int h264_ap_seq(struct venc_h264_inst *inst)
+{
+	u32 *s = inst->st;
+	u32 fmt = s[H_FMT], ls, cs, pad, prof, kbps, fps, mbw;
+
+	h264_ap_write(inst, 0x004, s[H_GOP_RUN] + s[H_IPERIOD_RUN] * 0x4000 + 0x58000000);
+	h264_ap_write(inst, 0x008, 0x626e5fae);
+	h264_ap_write(inst, 0x00c, s[H_R31] * 0x800000 + s[H_R30] * 0x20000000 + 0xc0e0000);
+	h264_ap_write(inst, 0x024, ((s[H_W] + 0xf) >> 4) + ((s[H_H] + 0xf) >> 4) * 0x10000);
+
+	if (fmt != 0 && fmt != 3 && fmt != 4)
+		return -EINVAL;
+	ls = (s[H_STRIDE] + 0xf) >> 4;
+	cs = ls;
+	if (fmt == 3 && s[H_FOURCC] != 3) {
+		if (s[H_FOURCC] == 5)
+			cs = (((s[H_STRIDE] >> 1) + 0xf) & ~0xfu) >> 3;
+		else if (s[H_FOURCC] == 10)
+			cs = s[H_STRIDE] >> 4;
+		else
+			cs = 0;
+	}
+	pad = s[H_STRIDE] - s[H_W];
+	if (pad == 0x10)
+		pad = 0;
+	else if (pad > 0x10)
+		pad -= 0x10;
+	h264_ap_write(inst, 0x028, pad * 0x20 + ls * 0x800 + cs * 0x100000 + fmt * 0x20000000 +
+		      (((s[H_H] + 0xf) & ~0xfu) - s[H_H]));
+	h264_ap_write(inst, 0x02c, ((s[H_W] + 0xf) >> 4) * ((s[H_H] + 0xf) >> 4));
+
+	switch (s[H_PROFILE_RUN]) {
+	case 66:
+		prof = 0;
+		break;
+	case 77:
+		prof = 1;
+		break;
+	case 100:
+		prof = 2;
+		break;
+	default:
+		return -EINVAL;
+	}
+	h264_ap_write(inst, 0x030, s[H_R39] * 0x200000 + s[H_LEVEL_RUN] * 0x400000 +
+		      prof * 0x20000000 + s[H_R32] * 0x80000000);
+	kbps = s[H_KBPS];
+	fps = s[H_FPS_RUN];
+	if (fps == 120) {
+		kbps >>= 2;
+		fps = 30;
+	}
+	h264_ap_write(inst, 0x048, kbps + 0x40000);
+	h264_ap_write(inst, 0x04c, fps * 0x10000 + 0x503);
+	h264_ap_write(inst, 0x050, 0x3300);
+	h264_ap_write(inst, 0x0f4, 0);
+	h264_ap_write(inst, 0x0fc, 0);
+	if (s[H_HD30]) {
+		mbw = (s[H_W] + 0xf) >> 4;
+		h264_ap_write(inst, 0x1c0, 0x11);
+		h264_ap_write(inst, 0x1c4, ((mbw * 0x309 + 0x3ff) >> 10) * 0x10000 +
+			      ((mbw * 0x91b + 0x3ff) >> 10) * 0x10001);
+	}
+	return 0;
+}
+
+/* Job start (PMEM 0x96ec): the command word for SPS, PPS or a frame. */
+static void h264_ap_start(struct venc_h264_inst *inst, int mode)
+{
+	u32 v = 0x2000000;
+
+	if (mode == H264_BS_MODE_SPS) {
+		v += inst->first_sps ? 0x80000 : 0;
+		inst->first_sps = false;
+	} else if (mode == H264_BS_MODE_FRAME) {
+		v += 0xd200000 + (inst->st[H_FRAME] ? 0x800000 : 0x400000);
+	}
+	h264_ap_write(inst, 0x000, v + 0x10);
+}
+
+/* Encode one SPS, PPS or frame (PMEM 0x978c). */
+static int h264_ap_encode(struct venc_h264_inst *inst, int mode, struct venc_frm_buf *frm_buf,
+			  struct mtk_vcodec_mem *bs_buf)
+{
+	u32 *s = inst->st;
+	u32 cnt, ip, gop, mid, keyb, tog, last, r01c, in1, in2;
+	bool idr, key;
+	int ret, i;
+
+	inst->vpu_inst.state = VEN_IPI_MSG_ENC_STATE_FRAME;
+	inst->vpu_inst.is_key_frm = 0;
+	inst->vpu_inst.bs_size = 0;
+
+	if (mode == H264_BS_MODE_SPS || mode == H264_BS_MODE_PPS) {
+		h264_ap_write(inst, 0x0a8, 0);
+		h264_ap_write(inst, 0x0a8, 0);
+		h264_ap_write(inst, 0x0a8, 1);
+		ret = h264_ap_seq(inst);
+		if (ret)
+			return ret;
+		if (mode == H264_BS_MODE_SPS) {
+			h264_ap_write(inst, 0x180, 0x80000001);
+			for (i = 0x184; i <= 0x1a0; i += 4)
+				h264_ap_write(inst, i, 0);
+			h264_ap_write(inst, 0x1a4, 0x40084022);
+		}
+		h264_ap_write(inst, 0x068, bs_buf->size >> 7);
+		h264_ap_write(inst, 0x064, (u32)bs_buf->dma_addr >> 4);
+		h264_ap_start(inst, mode);
+		h264_ap_write(inst, 0x0a4, 0x1f);
+		h264_ap_write(inst, 0x0ec, 1);
+		h264_ap_write(inst, 0x058, mode == H264_BS_MODE_SPS ? 1 : 2);
+		return 0;
+	}
+
+	s[H_FRAME] = s[H_FRAME] == 0xffffffff ? 0 : s[H_FRAME] + 1;
+	if (s[H_SKIP])
+		return -EINVAL;
+	h264_ap_write(inst, 0x0a8, 0);
+	h264_ap_write(inst, 0x0a8, 0);
+	h264_ap_write(inst, 0x0a8, 1);
+	ret = h264_ap_seq(inst);
+	if (ret)
+		return ret;
+
+	cnt = s[H_FRAME];
+	ip = s[H_IPERIOD_RUN];
+	gop = s[H_GOP_RUN];
+	/* An IDR starts each intra period; a key frame each GOP. */
+	idr = h264_ap_phase(cnt, ip) == 0;
+	if (ip)
+		mid = h264_ap_phase(cnt, ip) > 1;
+	else
+		mid = !idr && cnt != 1;
+	key = h264_ap_phase(cnt, gop) == 0;
+	keyb = 0;
+	tog = 0;
+	if (key) {
+		tog = s[H_TOGGLE];
+		keyb = 1;
+		s[H_TOGGLE] ^= 1;
+	}
+	h264_ap_write(inst, 0x010, (idr ? 6 : 0) * 0x800 + 0x8400 + mid * 0x100 + tog * 8 +
+		      keyb * 4 + (idr ? 2 : 0));
+	h264_ap_write(inst, 0x014, cnt);
+	h264_ap_write(inst, 0x018, cnt);
+	r01c = gop ? gop * (cnt / gop) : (cnt & 0xffff8000);
+	h264_ap_write(inst, 0x01c, r01c);
+	h264_ap_write(inst, 0x124, 0);
+	h264_ap_write(inst, 0x128, s[H_R35] << 16);
+	h264_ap_write(inst, 0x068, bs_buf->size >> 7);
+	h264_ap_write(inst, 0x064, (u32)bs_buf->dma_addr >> 4);
+	h264_ap_write(inst, 0x06c, (u32)frm_buf->fb_addr[0].dma_addr >> 4);
+	in1 = frm_buf->fb_addr[1].dma_addr;
+	in2 = frm_buf->fb_addr[2].dma_addr;
+	if (s[H_FOURCC] == 3) {
+		h264_ap_write(inst, 0x070, in1 >> 4);
+		h264_ap_write(inst, 0x094, in2 >> 4);
+	} else if (s[H_FOURCC] == 5 || s[H_FOURCC] == 10) {
+		h264_ap_write(inst, 0x070, in2 >> 4);
+		h264_ap_write(inst, 0x094, in1 >> 4);
+	} else {
+		h264_ap_write(inst, 0x070, in1 >> 4);
+	}
+	if (cnt < s[H_FRAME_BASE])
+		return -EINVAL;
+
+	/* Reconstruction and reference swap every frame. */
+	last = (cnt - s[H_FRAME_BASE]) & 1;
+	s[H_PARITY] = last;
+	if (!last) {
+		h264_ap_write(inst, 0x074, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REF_LUMA)] >> 4);
+		h264_ap_write(inst, 0x078, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REF_CHROMA)] >> 4);
+		h264_ap_write(inst, 0x07c, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REC_LUMA)] >> 4);
+		h264_ap_write(inst, 0x080, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REC_CHROMA)] >> 4);
+		h264_ap_write(inst, 0x084, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_MV_INFO_1)] >> 4);
+		h264_ap_write(inst, 0x088, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_MV_INFO_2)] >> 4);
+	} else {
+		h264_ap_write(inst, 0x074, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REC_LUMA)] >> 4);
+		h264_ap_write(inst, 0x078, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REC_CHROMA)] >> 4);
+		h264_ap_write(inst, 0x07c, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REF_LUMA)] >> 4);
+		h264_ap_write(inst, 0x080, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_REF_CHROMA)] >> 4);
+		h264_ap_write(inst, 0x084, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_MV_INFO_2)] >> 4);
+		h264_ap_write(inst, 0x088, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_MV_INFO_1)] >> 4);
+	}
+	h264_ap_write(inst, 0x08c, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_RC_CODE)] >> 4);
+	h264_ap_write(inst, 0x090, s[H_WB_IOVA(VENC_H264_VPU_WORK_BUF_RC_INFO)] >> 4);
+	h264_ap_write(inst, 0x0a4, 0x3f);
+	h264_ap_start(inst, mode);
+	h264_ap_write(inst, 0x0ec, 1);
+	h264_ap_write(inst, 0x058, 4);
+
+	inst->vpu_inst.is_key_frm = !cnt || h264_ap_phase(cnt, gop) == 0;
+	return 0;
 }
 
 static inline u32 h264_read_reg(struct venc_h264_inst *inst, u32 addr)
@@ -376,8 +781,11 @@ static int h264_enc_alloc_work_buf(struct venc_h264_inst *inst, bool is_34bit)
 			struct mtk_vcodec_fw *handler;
 
 			handler = inst->vpu_inst.ctx->dev->fw_handler;
-			inst->work_bufs[i].va =
-				mtk_vcodec_fw_map_dm_addr(handler, vpua);
+			if (inst->ap)
+				inst->work_bufs[i].va = &inst->st[H_SKIP_BUF];
+			else
+				inst->work_bufs[i].va =
+					mtk_vcodec_fw_map_dm_addr(handler, vpua);
 			inst->work_bufs[i].dma_addr = 0;
 		} else {
 			ret = mtk_vcodec_mem_alloc(inst->ctx,
@@ -465,7 +873,10 @@ static int h264_encode_sps(struct venc_h264_inst *inst,
 	int ret = 0;
 	unsigned int irq_status;
 
-	ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_SPS, NULL, bs_buf, NULL);
+	if (inst->ap)
+		ret = h264_ap_encode(inst, H264_BS_MODE_SPS, NULL, bs_buf);
+	else
+		ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_SPS, NULL, bs_buf, NULL);
 	if (ret)
 		return ret;
 	if (h264_enc_dump)
@@ -490,7 +901,10 @@ static int h264_encode_pps(struct venc_h264_inst *inst,
 	int ret = 0;
 	unsigned int irq_status;
 
-	ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_PPS, NULL, bs_buf, NULL);
+	if (inst->ap)
+		ret = h264_ap_encode(inst, H264_BS_MODE_PPS, NULL, bs_buf);
+	else
+		ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_PPS, NULL, bs_buf, NULL);
 	if (ret)
 		return ret;
 	if (h264_enc_dump)
@@ -559,8 +973,11 @@ static int h264_encode_frame(struct venc_h264_inst *inst,
 		       frame_info.frm_count, frame_info.skip_frm_count,
 		       frame_info.frm_type);
 
-	ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_FRAME,
-			     frm_buf, bs_buf, &frame_info);
+	if (inst->ap)
+		ret = h264_ap_encode(inst, H264_BS_MODE_FRAME, frm_buf, bs_buf);
+	else
+		ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_FRAME,
+				     frm_buf, bs_buf, &frame_info);
 	if (ret)
 		return ret;
 	if (h264_enc_dump)
@@ -629,6 +1046,21 @@ static int h264_enc_init(struct mtk_vcodec_enc_ctx *ctx)
 		inst->vpu_inst.id = IPI_VENC_H264;
 
 	inst->hw_base = mtk_vcodec_get_reg_addr(inst->ctx->dev->reg_base, VENC_SYS);
+	inst->ap = h264_enc_ap && !is_ext && !MTK_ENC_IOVA_IS_34BIT(ctx);
+
+	if (inst->ap) {
+		inst->st = kcalloc(H264_AP_ST_WORDS, sizeof(u32), GFP_KERNEL);
+		ret = inst->st ? 0 : -ENOMEM;
+		if (inst->st)
+			inst->st[H_FRAME] = 0xffffffff;
+		inst->first_sps = true;
+		inst->vsi = (struct venc_h264_vsi *)inst->st;
+		if (ret)
+			kfree(inst);
+		else
+			ctx->drv_handle = inst;
+		return ret;
+	}
 
 	ret = vpu_enc_init(&inst->vpu_inst);
 
@@ -794,7 +1226,10 @@ static int h264_enc_set_param(void *handle,
 			h264_enc_set_vsi_34_configs(inst, enc_prm);
 		else
 			h264_enc_set_vsi_configs(inst, enc_prm);
-		ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
+		if (inst->ap)
+			ret = h264_ap_set_param(inst, type, 0);
+		else
+			ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
 		if (ret)
 			break;
 		if (inst->work_buf_allocated) {
@@ -818,7 +1253,10 @@ static int h264_enc_set_param(void *handle,
 		inst->skip_frm_cnt = 0;
 		fallthrough;
 	default:
-		ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
+		if (inst->ap)
+			ret = h264_ap_set_param(inst, type, h264_ap_param_value(type, enc_prm));
+		else
+			ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
 		break;
 	}
 
@@ -830,11 +1268,13 @@ static int h264_enc_deinit(void *handle)
 	int ret = 0;
 	struct venc_h264_inst *inst = (struct venc_h264_inst *)handle;
 
-	ret = vpu_enc_deinit(&inst->vpu_inst);
+	if (!inst->ap)
+		ret = vpu_enc_deinit(&inst->vpu_inst);
 
 	if (inst->work_buf_allocated)
 		h264_enc_free_work_buf(inst);
 
+	kfree(inst->st);
 	kfree(inst);
 
 	return ret;
