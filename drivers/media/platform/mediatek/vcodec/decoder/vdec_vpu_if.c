@@ -14,6 +14,8 @@
 /* Decode calls left to dump the VDEC registers of; the A/B instrument. */
 static int vdec_regdump;
 module_param(vdec_regdump, int, 0644);
+static uint vdec_regdump_mask = ~0U;
+module_param(vdec_regdump_mask, uint, 0644);
 
 /* Window, length, and the leading bytes that are bitstream ports. */
 static const struct {
@@ -40,6 +42,12 @@ bool vdec_regdump_due(void)
 
 void vdec_regdump_all(struct mtk_vcodec_dec_ctx *ctx, const char *tag)
 {
+	vdec_regdump_some(ctx, tag, ~0U);
+}
+
+/* Windows by bit, in table order; a block in another codec's mode can hang the bus. */
+void vdec_regdump_some(struct mtk_vcodec_dec_ctx *ctx, const char *tag, u32 mask)
+{
 	unsigned int w, off, i;
 	u32 v[8];
 
@@ -49,7 +57,7 @@ void vdec_regdump_all(struct mtk_vcodec_dec_ctx *ctx, const char *tag)
 	for (w = 0; w < ARRAY_SIZE(vdec_dump_win); w++) {
 		void __iomem *b = ctx->dev->reg_base[vdec_dump_win[w].idx];
 
-		if (!b)
+		if (!b || !(mask & vdec_regdump_mask & BIT(w)))
 			continue;
 		for (off = vdec_dump_win[w].skip; off < vdec_dump_win[w].len; off += 32) {
 			bool any = false;
