@@ -144,7 +144,8 @@ static unsigned int direct_tile_us;
 module_param(direct_tile_us, uint, 0644);
 MODULE_PARM_DESC(direct_tile_us, "Fixed wait per tile instead of polling RDMA idle");
 
-static unsigned int direct_drain_us = 20;
+/* WROT has no CPU-visible done; reprogramming it mid-drain wedges the path. */
+static unsigned int direct_drain_us = 500;
 module_param(direct_drain_us, uint, 0644);
 MODULE_PARM_DESC(direct_drain_us, "Wait after RDMA idle for WROT to finish");
 
