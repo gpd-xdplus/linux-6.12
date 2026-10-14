@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MT8173 MDP driven from the CPU for RGB formats.
+ * MT8173 MDP driven from the CPU for RGB formats, and for NV12 into RGB.
  *
  * The VPU firmware behind mtk-mdp programs the MDP for video formats only.
  * This path programs RDMA1 -> RSZ2 -> WROT1 itself, the same engines and
@@ -13,6 +13,9 @@
  * The scaler runs between 2x down and any upscale. Rotation and flips are
  * done by WROT. Colour passes through untouched unless direct_csc is set,
  * in which case RDMA converts to BT.601 YUV and WROT converts back.
+ *
+ * An NV12M source (video for a display plane) is read as two planes and
+ * converted to RGB by WROT with the source's BT.601/BT.709 matrix.
  */
 
 #include <linux/delay.h>
@@ -115,6 +118,14 @@
 /* MediaTek colour code for 32-bit RGBA: packed, one plane, 32 bpp */
 #define DP_COLOR_RGBA8888		0x1002002
 #define DP_COLOR_FMT(c)			((c) & 0x1f)
+/* RDMA source control for linear NV12: format 12, 4:2:0 read mode */
+#define RDMA_SRC_CON_NV12		(0x80000 | 0x400 | 0xc)
+/* WROT YUV-to-RGB matrices, by source profile */
+#define WROT_MAT_BT601			6
+#define WROT_MAT_BT709			7
+#define WROT_MAT_JPEG			4
+/* RDMA input tile limit for a 4:2:0 source, with the scaler's below it */
+#define RDMA_TILE_IN_NV12		512
 
 #define RSZ_UNIT			0x8000
 #define WROT_TILE_W			480
@@ -158,6 +169,11 @@ struct mdp_direct_job {
 	u32 src;		/* IOVA of the first source pixel */
 	u32 src_end;
 	u32 src_pitch;
+	bool nv12;		/* NV12 source: chroma plane below, WROT matrix */
+	u32 src_uv;
+	u32 src_uv_end;
+	u32 uv_pitch;
+	u32 mat;
 	u32 in_w, in_h;
 	u32 dst;		/* IOVA of the destination rectangle */
 	u32 dst_pitch;
@@ -282,21 +298,23 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	u32 fmt = DP_COLOR_FMT(DP_COLOR_RGBA8888);
 	u32 rot_enc = (j->rot / 90) << 20;
 
-	/* RDMA1: linear 32-bit source, no UFO, no block mode. */
+	/* RDMA1: linear source, no UFO, no block mode. */
 	mdp_wr(d->rdma, RDMA_DMABUF_CON_2, 0, 0x7);
 	mdp_wr(d->rdma, RDMA_GMCIF_CON, 0x10071, 0x30071);
-	mdp_wr(d->rdma, RDMA_SRC_CON, 0x80000 | 0x600 | fmt, 0x3c8fe0f);
+	mdp_wr(d->rdma, RDMA_SRC_CON,
+	       j->nv12 ? RDMA_SRC_CON_NV12 : 0x80000 | 0x600 | fmt, 0x3c8fe0f);
 	writel(j->src, d->rdma + RDMA_SRC_BASE_0);
-	writel(0, d->rdma + RDMA_SRC_BASE_1);
+	writel(j->nv12 ? j->src_uv : 0, d->rdma + RDMA_SRC_BASE_1);
 	writel(0, d->rdma + RDMA_SRC_BASE_2);
 	writel(j->src_end, d->rdma + RDMA_SRC_END_0);
-	writel(0, d->rdma + RDMA_SRC_END_1);
+	writel(j->nv12 ? j->src_uv_end : 0, d->rdma + RDMA_SRC_END_1);
 	writel(0, d->rdma + RDMA_SRC_END_2);
 	mdp_wr(d->rdma, RDMA_MF_BKGD_SIZE_IN_BYTE, j->src_pitch, 0x1fffff);
-	mdp_wr(d->rdma, RDMA_SF_BKGD_SIZE_IN_BYTE, 0, 0x1fffff);
-	/* RGB to BT.601 YUV is table 2 with the transform bit. */
+	mdp_wr(d->rdma, RDMA_SF_BKGD_SIZE_IN_BYTE, j->nv12 ? j->uv_pitch : 0,
+	       0x1fffff);
+	/* RGB to BT.601 YUV is table 2 with the transform bit; YUV reads raw. */
 	mdp_wr(d->rdma, RDMA_TRANSFORM_0,
-	       direct_csc ? (BIT(16) | (2 << 24)) : 0, 0xf110000);
+	       direct_csc && !j->nv12 ? (BIT(16) | (2 << 24)) : 0, 0xf110000);
 	writel(0x8080808, d->rdma + RDMA_ULTRA_TH_HIGH_CON_0);
 	writel(0x4040404, d->rdma + RDMA_DMABUF_CON_1);
 	writel(0x4040404, d->rdma + RDMA_ULTRA_TH_LOW_CON_1);
@@ -309,17 +327,22 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	mdp_wr(d->rsz, RSZ_VERT_STEP, j->step_y, 0x7fffff);
 	mdp_wr(d->rsz, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
 
-	/* WROT1: 32-bit RGB out, rotation and flip in CTRL. */
+	/*
+	 * WROT1: 32-bit RGB out, rotation and flip in CTRL. Its converter
+	 * writes B, G, R; the swap bit restores R, G, B for a YUV source.
+	 */
 	mdp_wr(d->wrot, VIDO_CTRL,
 	       0x4000 | rot_enc | (j->flip ? BIT(24) : 0) | BIT(31) |
-	       BIT(29) | 0x1000 | fmt, 0xf131510f);
+	       BIT(29) | 0x1000 | (j->nv12 ? BIT(8) : 0) | fmt, 0xf131510f);
 	mdp_wr(d->wrot, VIDO_DMA_PREULTRA, 0x6005c, 0xffffff);
 	mdp_wr(d->wrot, VIDO_STRIDE, j->dst_pitch, 0xffff);
 	mdp_wr(d->wrot, VIDO_STRIDE_C, 0, 0xffff);
 	mdp_wr(d->wrot, VIDO_STRIDE_V, 0, 0xffff);
 	mdp_wr(d->wrot, VIDO_DMA_PERF, 0x7000000, 0x1f000000);
-	/* YUV to RGB is matrix 6 for a BT.601 source; bit 0 enables it. */
-	mdp_wr(d->wrot, VIDO_MAT_CTRL, direct_csc ? (1 | (6 << 4)) : 0, 0xf3);
+	/* YUV to RGB: matrix by source profile; bit 0 enables it. */
+	mdp_wr(d->wrot, VIDO_MAT_CTRL,
+	       j->nv12 ? (1 | (j->mat << 4)) :
+	       direct_csc ? (1 | (WROT_MAT_BT601 << 4)) : 0, 0xf3);
 	mdp_wr(d->wrot, VIDO_DITHER, 0xff000000, 0xff000000);
 	mdp_wr(d->wrot, VIDO_RSV_1, BIT(31), BIT(31));
 	writel(j->dst, d->wrot + VIDO_BASE_ADDR);
@@ -338,6 +361,11 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	pos1 += 3 * RSZ_UNIT;
 	i1 = pos1 <= (u64)(j->in_w - 1) * RSZ_UNIT ?
 		div_u64(pos1, RSZ_UNIT) : j->in_w - 1;
+	/* 4:2:0 chroma: an input tile starts on an even column, even wide. */
+	if (j->nv12) {
+		i0 &= ~1U;
+		i1 = min(i1 | 1, j->in_w - 1);
+	}
 	ofs = pos0 - (u64)i0 * RSZ_UNIT;
 	xint = ofs / RSZ_UNIT;
 	xsub = ofs % RSZ_UNIT;
@@ -374,9 +402,10 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	/* RDMA1 */
 	mdp_wr(d->rdma, RDMA_EN, 1, 1);
 	mdp_wr(d->rdma, RDMA_CON, 0x1010, 0x1110);
-	writel(i0 * 4, d->rdma + RDMA_SRC_OFFSET_0);
-	writel(0, d->rdma + RDMA_SRC_OFFSET_1);
-	writel(0, d->rdma + RDMA_SRC_OFFSET_2);
+	/* NV12: one byte of luma and one CbCr byte per column. */
+	writel(j->nv12 ? i0 : i0 * 4, d->rdma + RDMA_SRC_OFFSET_0);
+	writel(j->nv12 ? i0 : 0, d->rdma + RDMA_SRC_OFFSET_1);
+	writel(j->nv12 ? i0 : 0, d->rdma + RDMA_SRC_OFFSET_2);
 	mdp_wr(d->rdma, RDMA_MF_SRC_SIZE, iw | j->in_h << 16, 0x1fff1fff);
 	mdp_wr(d->rdma, RDMA_MF_CLIP_SIZE, iw | j->in_h << 16, 0x1fff1fff);
 	mdp_wr(d->rdma, RDMA_MF_OFFSET_1, 0, 0x3f001f);
@@ -441,8 +470,11 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	dma_addr_t src, dst;
 	int ret;
 
-	if (!mtk_mdp_direct_fmt(s->fmt) || !mtk_mdp_direct_fmt(t->fmt)) {
-		dev_err(dev, "direct path needs RGB on both queues\n");
+	j->nv12 = s->fmt->pixelformat == V4L2_PIX_FMT_NV12M &&
+		  mtk_mdp_direct_fmt(t->fmt);
+	if ((!mtk_mdp_direct_fmt(s->fmt) && !j->nv12) ||
+	    !mtk_mdp_direct_fmt(t->fmt)) {
+		dev_err(dev, "direct path needs RGB, or NV12 into RGB\n");
 		return -EINVAL;
 	}
 
@@ -456,7 +488,38 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	j->in_w = s->crop.width;
 	j->in_h = s->crop.height;
 	j->src_pitch = s->pitch[0];
-	src = s->addr.addr[0] + s->crop.top * s->pitch[0] + s->crop.left * 4;
+	if (j->nv12) {
+		dma_addr_t uv;
+
+		if ((s->crop.left | s->crop.top | s->crop.width |
+		     s->crop.height) & 1) {
+			dev_err(dev, "direct path needs an even NV12 crop\n");
+			return -EINVAL;
+		}
+		src = s->addr.addr[0] + s->crop.top * s->pitch[0] + s->crop.left;
+		uv = s->addr.addr[1] + (s->crop.top / 2) * s->pitch[1] +
+		     s->crop.left;
+		if (upper_32_bits(uv) ||
+		    upper_32_bits(s->addr.addr[1] + s->pitch[1] * s->height / 2)) {
+			dev_err(dev, "direct path needs 32-bit IOVAs\n");
+			return -EINVAL;
+		}
+		j->src_uv = lower_32_bits(uv);
+		j->src_uv_end = lower_32_bits(s->addr.addr[1] +
+					      s->pitch[1] * s->height / 2);
+		j->uv_pitch = s->pitch[1];
+		/* No full-range BT.709 matrix exists: limited BT.709 stands in. */
+		if (ctx->colorspace == V4L2_COLORSPACE_REC709 ||
+		    ctx->ycbcr_enc == V4L2_YCBCR_ENC_709)
+			j->mat = WROT_MAT_BT709;
+		else if (ctx->quant == V4L2_QUANTIZATION_FULL_RANGE)
+			j->mat = WROT_MAT_JPEG;
+		else
+			j->mat = WROT_MAT_BT601;
+	} else {
+		src = s->addr.addr[0] + s->crop.top * s->pitch[0] +
+		      s->crop.left * 4;
+	}
 	j->src_end = s->addr.addr[0] + s->pitch[0] * s->height;
 
 	j->dst_pitch = t->pitch[0];
@@ -480,7 +543,7 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	if (!j->in_w || !j->in_h || j->in_w > MDP_MAX_DIM ||
 	    j->in_h > MDP_MAX_DIM || j->w > MDP_MAX_DIM || j->h > MDP_MAX_DIM ||
 	    j->dst_pitch > 0xffff || j->src_pitch > 0x1fffff ||
-	    (j->src_pitch | j->dst_pitch) & 3) {
+	    j->dst_pitch & 3 || (!j->nv12 && j->src_pitch & 3)) {
 		dev_err(dev, "direct path geometry out of range\n");
 		return -EINVAL;
 	}
@@ -543,6 +606,9 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	/* Tile edges on 16-pixel boundaries, each within the WROT limit. */
 	limit = (j.rot == 90 || j.rot == 270) ? WROT_TILE_W_ROT : WROT_TILE_W;
 	n = DIV_ROUND_UP(j.w, limit - 16);
+	/* NV12 also caps each tile's input width (plus the filter's margin). */
+	if (j.nv12)
+		n = max(n, DIV_ROUND_UP(j.in_w, RDMA_TILE_IN_NV12 - 32));
 	for (k = 0; k < n && !ret; k++) {
 		x0 = round_down(k * j.w / n, 16);
 		x1 = (k + 1 == n) ? j.w - 1 : round_down((k + 1) * j.w / n, 16) - 1;
