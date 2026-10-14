@@ -14,8 +14,9 @@
  * Rate control runs in the engine's RC processing unit, which needs the
  * vendor's microcode (firmware venc_hevc_rc.bin, carved from libvcodecdrv.so)
  * at +0x08c and a state buffer at +0x090; the AP only moves the max-QP bound
- * against the target bitrate. Without the firmware, or with frame RC off,
- * the frame is coded at the fixed QP in +0x004.
+ * against the target bitrate. Without the firmware the AP runs frame-level
+ * rate control itself, choosing the fixed QP in +0x004 for each frame; with
+ * frame RC off that QP stays the requested one.
  *
  * The source pitch is whole 32-pixel CTBs; other sizes are cropped by the
  * SPS conformance window. The reference is kept compressed (UFO) as the
@@ -113,6 +114,7 @@
 
 /* HEVC_BitRateAdjustment defaults (mtk.venc.hevc.* properties). */
 #define HEVCE_GOV_START		15
+#define HEVCE_RC_MIN_QP		10
 #define HEVCE_GOV_QP_UPPER	51
 #define HEVCE_GOV_QP_LOWER	22
 
@@ -171,6 +173,7 @@ struct venc_hevc_inst {
 	bool preultra;
 	u32 alt_ref;
 	bool rc_hw;
+	bool rc_sw;
 	bool ufo;
 	u32 ufo_luma, ufo_total;
 
@@ -196,6 +199,10 @@ struct venc_hevc_inst {
 	/* max-QP governor */
 	u32 rc_frame;
 	u32 avg_bits;
+
+	/* AP rate control: complexity = bits * 2^(QP/6), x1000, per slice type */
+	u64 cplx_i, cplx_p;
+	s64 rc_debt;		/* bits spent beyond the budget so far */
 };
 
 static void hevce_w(struct venc_hevc_inst *inst, u32 reg, u32 val)
@@ -616,6 +623,72 @@ static void hevce_governor(struct venc_hevc_inst *inst, u32 bytes)
 	inst->max_qp = clamp(qp, max_t(int, HEVCE_GOV_QP_LOWER, inst->min_qp), HEVCE_GOV_QP_UPPER);
 }
 
+/* 2^(k/6) x1000: QP steps of 6 halve the bits. */
+static const u16 hevce_pow6[6] = { 1000, 1122, 1260, 1414, 1587, 1782 };
+
+static u64 hevce_qscale(u32 qp)
+{
+	return (u64)hevce_pow6[qp % 6] << (qp / 6);
+}
+
+/*
+ * AP rate control: the lowest QP whose predicted GOP fits the budget, the
+ * debt repaid over two seconds. Bits are modelled as complexity / 2^(QP/6).
+ */
+static void hevce_rc_pick(struct venc_hevc_inst *inst)
+{
+	u64 frame_bits = (u64)inst->bitrate_kbps * 1000 / inst->fps;
+	u32 n = inst->intra_period, left = n - inst->frame % n;
+	u64 cplx, budget;
+	s64 b;
+	int qp, lo, hi;
+
+	if (!inst->cplx_i)
+		return;
+	if (!inst->cplx_p)
+		inst->cplx_p = inst->cplx_i / 4;
+	/* the rest of this GOP, then a whole one at the same QP */
+	cplx = (inst->key ? inst->cplx_i : inst->cplx_p) +
+	       (u64)(left - 1 + n - 1) * inst->cplx_p + inst->cplx_i;
+	b = (s64)frame_bits * (left + n);
+	b -= div_s64(inst->rc_debt * (left + n), 2 * inst->fps);
+	budget = max_t(s64, b, frame_bits * (left + n) / 4);
+
+	lo = max_t(int, (int)inst->qp - 4, inst->min_qp);
+	hi = min_t(int, (int)inst->qp + 4, 51);
+	for (qp = lo; qp < hi; qp++)
+		if (div64_u64(cplx * 1000, hevce_qscale(qp)) <= budget)
+			break;
+	inst->qp = qp;
+}
+
+/* First frame: QP 30 codes about 0.072 bits per pixel, 2^(1/6) per step. */
+static u32 hevce_rc_start_qp(struct venc_hevc_inst *inst)
+{
+	u64 mbpp = div64_u64((u64)inst->bitrate_kbps * 1000000,
+			     (u64)inst->fps * inst->width * inst->height);
+	u32 qp;
+
+	for (qp = HEVCE_RC_MIN_QP; qp < 51; qp++)
+		if (hevce_qscale(qp) * mbpp >= hevce_qscale(30) * 72)
+			break;
+	return qp;
+}
+
+static void hevce_rc_update(struct venc_hevc_inst *inst, u32 bytes)
+{
+	u64 bits = (u64)bytes * 8, c = div64_u64(bits * hevce_qscale(inst->qp), 1000);
+
+	inst->rc_debt += bits - (u64)inst->bitrate_kbps * 1000 / inst->fps;
+	if (hevce_trace)
+		pr_info("XDHEVCE rc frame %u %c qp %u bits %llu debt %lld\n", inst->frame,
+			inst->key ? 'I' : 'P', inst->qp, bits, inst->rc_debt);
+	if (inst->key)
+		inst->cplx_i = inst->cplx_i ? (inst->cplx_i + c) / 2 : c;
+	else
+		inst->cplx_p = inst->cplx_p ? (inst->cplx_p * 3 + c) / 4 : c;
+}
+
 /* HEVC_EncodeVPS / HEVC_EncodePPS: returns the NAL length in bytes. */
 static int hevce_header_job(struct venc_hevc_inst *inst, u32 start, u32 irq,
 			    dma_addr_t iova, u32 size)
@@ -749,6 +822,8 @@ static int hevce_encode_frame(struct venc_hevc_inst *inst,
 	}
 	if (inst->rc_hw)
 		hevce_governor(inst, *bytes);
+	else if (inst->rc_sw)
+		hevce_rc_update(inst, *bytes);
 	inst->frame++;
 	return 0;
 }
@@ -765,6 +840,8 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 	int ret;
 
 	hevce_plan_frame(inst);
+	if (inst->rc_sw)
+		hevce_rc_pick(inst);
 	with_hdr = inst->prepend_hdr || (inst->idr && inst->frame);
 	hdr = with_hdr ? inst->hdr_len : 0;
 	/*
@@ -921,7 +998,7 @@ static bool hevce_rc_available(struct venc_hevc_inst *inst)
 		inst->rc_fw = NULL;
 	}
 	if (!inst->rc_fw)
-		dev_warn_once(dev, "no %s: HEVC encodes at fixed QP\n", HEVCE_RC_FW);
+		dev_info_once(dev, "no %s: HEVC rate control runs on the AP\n", HEVCE_RC_FW);
 	return inst->rc_fw;
 }
 
@@ -981,15 +1058,26 @@ static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
 	inst->idr_period = inst->intra_period;
 	inst->qp = clamp(p->hevc_qp, 1U, 51U);
 	inst->rc_hw = p->rc_frame && inst->bitrate_kbps && hevce_rc_available(inst);
+	inst->rc_sw = p->rc_frame && inst->bitrate_kbps && !inst->rc_hw;
 	if (inst->rc_hw) {
 		inst->max_qp = HEVCE_GOV_QP_UPPER;
 		inst->min_qp = HEVCE_DEFAULT_MIN_QP;
+	} else if (inst->rc_sw) {
+		inst->max_qp = 51;
+		inst->min_qp = HEVCE_RC_MIN_QP;
+		inst->qp = hevce_rc_start_qp(inst);
+		if (hevce_trace)
+			pr_info("XDHEVCE rc %u kbit/s %u fps period %u start qp %u\n",
+				inst->bitrate_kbps, inst->fps, inst->intra_period, inst->qp);
 	} else {
 		inst->max_qp = max_t(u32, inst->qp, HEVCE_DEFAULT_MAX_QP);
 		inst->min_qp = min_t(u32, inst->qp, HEVCE_DEFAULT_MIN_QP);
 	}
 	inst->rc_frame = 0;
 	inst->avg_bits = 0;
+	inst->cplx_i = 0;
+	inst->cplx_p = 0;
+	inst->rc_debt = 0;
 	inst->level = p->hevc_level;
 	inst->config = hevce_config(inst->buf_w, inst->buf_h, inst->fps);
 	inst->preultra = true;
@@ -1025,10 +1113,14 @@ static int hevc_enc_set_param(void *handle, enum venc_set_param_type type,
 		return 0;
 	case VENC_SET_PARAM_ADJUST_BITRATE:
 		inst->bitrate_kbps = p->bitrate / 1000;
+		if (hevce_trace)
+			pr_info("XDHEVCE rc adjust %u kbit/s\n", inst->bitrate_kbps);
 		return 0;
 	case VENC_SET_PARAM_ADJUST_FRAMERATE:
 		if (p->frm_rate)
 			inst->fps = p->frm_rate;
+		if (hevce_trace)
+			pr_info("XDHEVCE rc adjust %u fps\n", p->frm_rate);
 		return 0;
 	case VENC_SET_PARAM_GOP_SIZE:
 	case VENC_SET_PARAM_INTRA_PERIOD:
