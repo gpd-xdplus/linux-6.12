@@ -12,6 +12,7 @@ struct mtk_mdp_ctx;
 struct mtk_mdp_fmt;
 
 int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp);
+void mtk_mdp_direct_snapshot(struct mtk_mdp_dev *mdp);
 bool mtk_mdp_direct_fmt(const struct mtk_mdp_fmt *fmt);
 bool mtk_mdp_direct_job(struct mtk_mdp_ctx *ctx);
 int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx);

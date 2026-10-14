@@ -16,6 +16,11 @@
  *
  * An NV12M source (video for a display plane) is read as two planes and
  * converted to RGB by WROT with the source's BT.601/BT.709 matrix.
+ *
+ * A decoder's UFO-compressed MT21C frame is read in block mode, with the
+ * per-block length tables that follow each plane, and written out as NV12M
+ * or YUV420M: the conversion the VPU firmware otherwise does. The register
+ * program is the firmware's, read back from the engines after its jobs.
  */
 
 #include <linux/clk.h>
@@ -128,10 +133,35 @@
 /* RDMA input tile limit for a 4:2:0 source, with the scaler's below it */
 #define RDMA_TILE_IN_NV12		512
 
+/* RDMA block mode for UFO MT21C: 16x32 blocks, 4:2:0 */
+#define RDMA_SRC_CON_MT21C		0x000a8e0c
+#define RDMA_BLK_LINE_0			0x088
+#define RDMA_BLK_LINE_1			0x0b8
+#define RDMA_BLK_C0			0x0c0
+#define RDMA_BLK_BUF_0			0x0d0
+#define RDMA_BLK_C1			0x0d8
+#define RDMA_BLK_E0			0x0e0
+#define RDMA_BLK_BUF_1			0x0e8
+#define RDMA_UFO_OFFSET			0x148
+#define RDMA_BLK_208			0x208
+#define RDMA_BLK_218			0x218
+#define RDMA_BLK_228			0x228
+#define RDMA_BLK_238			0x238
+#define RDMA_UFO_LEN_0			0xf20
+#define RDMA_UFO_LEN_1			0xf28
+/* WROT YUV outputs, and the firmware's tile width for them */
+#define WROT_FMT_NV12			0xc
+#define WROT_FMT_I420			0x8
+#define WROT_TILE_W_YUV			320
+
 #define RSZ_UNIT			0x8000
 #define WROT_TILE_W			480
 #define WROT_TILE_W_ROT			256
 #define MDP_MAX_DIM			8191
+
+static bool direct_blk = true;
+module_param(direct_blk, bool, 0644);
+MODULE_PARM_DESC(direct_blk, "Convert decoder MT21C frames here instead of in the VPU firmware");
 
 static int direct_mutex = 7;
 module_param(direct_mutex, int, 0644);
@@ -158,6 +188,7 @@ MODULE_PARM_DESC(direct_drain_us, "Wait after RDMA idle for WROT to finish, with
 
 static bool direct_gce = true;
 module_param(direct_gce, bool, 0644);
+
 MODULE_PARM_DESC(direct_gce, "End each tile on the WROT1 write-done GCE event");
 
 static unsigned int direct_timeout_us = 50000;
@@ -184,6 +215,10 @@ struct mdp_direct_job {
 	u32 src_end;
 	u32 src_pitch;
 	bool nv12;		/* NV12 source: chroma plane below, WROT matrix */
+	bool blk;		/* UFO MT21C source, block mode */
+	u32 src_len, src_uv_len;	/* UFO length tables */
+	u32 yuv;		/* WROT YUV format code; 0 writes RGB */
+	u32 dst_c, dst_v, dst_pitch_c;
 	u32 src_uv;
 	u32 src_uv_end;
 	u32 uv_pitch;
@@ -210,10 +245,29 @@ bool mtk_mdp_direct_fmt(const struct mtk_mdp_fmt *fmt)
 	return fmt && (fmt->flags & MTK_MDP_FMT_FLAG_DIRECT);
 }
 
+static u32 mdp_direct_yuv_out(const struct mtk_mdp_fmt *fmt)
+{
+	switch (fmt->pixelformat) {
+	case V4L2_PIX_FMT_NV12M:
+		return WROT_FMT_NV12;
+	case V4L2_PIX_FMT_YUV420M:
+	case V4L2_PIX_FMT_YVU420M:
+		return WROT_FMT_I420;
+	default:
+		return 0;
+	}
+}
+
+static bool mdp_direct_blk_job(struct mtk_mdp_ctx *ctx)
+{
+	return direct_blk && ctx->s_frame.fmt->pixelformat == V4L2_PIX_FMT_MT21C &&
+	       mdp_direct_yuv_out(ctx->d_frame.fmt);
+}
+
 bool mtk_mdp_direct_job(struct mtk_mdp_ctx *ctx)
 {
 	return mtk_mdp_direct_fmt(ctx->s_frame.fmt) ||
-	       mtk_mdp_direct_fmt(ctx->d_frame.fmt);
+	       mtk_mdp_direct_fmt(ctx->d_frame.fmt) || mdp_direct_blk_job(ctx);
 }
 
 /* 6-tap scaler step and filter table index for one axis. */
@@ -306,11 +360,65 @@ static void mdp_direct_reset(struct mtk_mdp_direct *d)
 		dev_warn(d->dev, "WROT1 reset stuck: %08x\n", v);
 }
 
+/* The firmware's frame program for UFO MT21C into NV12M/YUV420M. */
+static void mdp_direct_frame_blk(struct mtk_mdp_direct *d,
+				 const struct mdp_direct_job *j)
+{
+	mdp_wr(d->rdma, RDMA_DMABUF_CON_2, 0, 0x7);
+	writel(0x370, d->rdma + RDMA_GMCIF_CON);
+	writel(RDMA_SRC_CON_MT21C, d->rdma + RDMA_SRC_CON);
+	writel(j->src, d->rdma + RDMA_SRC_BASE_0);
+	writel(j->src_uv, d->rdma + RDMA_SRC_BASE_1);
+	writel(0, d->rdma + RDMA_SRC_BASE_2);
+	writel(j->src_end, d->rdma + RDMA_SRC_END_0);
+	writel(j->src_uv_end, d->rdma + RDMA_SRC_END_1);
+	writel(0, d->rdma + RDMA_SRC_END_2);
+	writel(j->src_len, d->rdma + RDMA_UFO_LEN_0);
+	writel(j->src_uv_len, d->rdma + RDMA_UFO_LEN_1);
+	writel(j->src_pitch, d->rdma + RDMA_MF_BKGD_SIZE_IN_BYTE);
+	writel(j->uv_pitch, d->rdma + RDMA_SF_BKGD_SIZE_IN_BYTE);
+	writel(8, d->rdma + RDMA_BLK_C0);
+	writel(8, d->rdma + RDMA_BLK_C1);
+	writel(0x1200, d->rdma + RDMA_BLK_E0);
+	writel(0x20000660, d->rdma + RDMA_TRANSFORM_0);
+	writel(0x18060000, d->rdma + RDMA_BLK_208);
+	writel(0x400, d->rdma + RDMA_BLK_218);
+	writel(0x400, d->rdma + RDMA_BLK_228);
+	writel(0x400, d->rdma + RDMA_BLK_238);
+	writel(0x3000000, d->rdma + RDMA_DMABUF_CON_0);
+	writel(0x3000000, d->rdma + RDMA_ULTRA_TH_LOW_CON_0);
+	writel(0x3000000, d->rdma + RDMA_ULTRA_TH_HIGH_CON_1);
+	writel(0, d->rdma + RDMA_ULTRA_TH_HIGH_CON_0);
+	writel(0, d->rdma + RDMA_DMABUF_CON_1);
+	writel(0, d->rdma + RDMA_ULTRA_TH_LOW_CON_1);
+
+	mdp_wr(d->rsz, RSZ_HORI_STEP, j->step_x, 0x7fffff);
+	mdp_wr(d->rsz, RSZ_VERT_STEP, j->step_y, 0x7fffff);
+	mdp_wr(d->rsz, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
+
+	writel(0x1000 | j->yuv, d->wrot + VIDO_CTRL);
+	writel(0x7000000, d->wrot + VIDO_DMA_PERF);
+	writel(j->dst_pitch, d->wrot + VIDO_STRIDE);
+	writel(j->dst_pitch_c, d->wrot + VIDO_STRIDE_C);
+	writel(j->dst_pitch_c, d->wrot + VIDO_STRIDE_V);
+	writel(0, d->wrot + VIDO_MAT_CTRL);
+	writel(0xff000000, d->wrot + VIDO_DITHER);
+	writel(BIT(31), d->wrot + VIDO_RSV_1);
+	writel(j->dst, d->wrot + VIDO_BASE_ADDR);
+	writel(j->dst_c, d->wrot + VIDO_BASE_ADDR_C);
+	writel(j->yuv == WROT_FMT_NV12 ? 0 : j->dst_v, d->wrot + VIDO_BASE_ADDR_V);
+}
+
 static void mdp_direct_frame(struct mtk_mdp_direct *d,
 			     const struct mdp_direct_job *j)
 {
 	u32 fmt = DP_COLOR_FMT(DP_COLOR_RGBA8888);
 	u32 rot_enc = (j->rot / 90) << 20;
+
+	if (j->blk) {
+		mdp_direct_frame_blk(d, j);
+		return;
+	}
 
 	/* RDMA1: linear source, no UFO, no block mode. */
 	mdp_wr(d->rdma, RDMA_DMABUF_CON_2, 0, 0x7);
@@ -376,10 +484,13 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	i1 = pos1 <= (u64)(j->in_w - 1) * RSZ_UNIT ?
 		div_u64(pos1, RSZ_UNIT) : j->in_w - 1;
 	/* 4:2:0 chroma: an input tile starts on an even column, even wide. */
-	if (j->nv12) {
+	if (j->nv12 || j->blk) {
 		i0 &= ~1U;
 		i1 = min(i1 | 1, j->in_w - 1);
 	}
+	/* Block mode crops only on the left: the clip runs to a block edge. */
+	if (j->blk)
+		i1 = min(ALIGN(i1 + 1, 16), j->in_w) - 1;
 	ofs = pos0 - (u64)i0 * RSZ_UNIT;
 	xint = ofs / RSZ_UNIT;
 	xsub = ofs % RSZ_UNIT;
@@ -390,13 +501,20 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 			 o0, o1, i0, i1, xint, xsub);
 
 	/* WROT1 */
-	mdp_wr(d->wrot, VIDO_OFST_ADDR, mdp_wrot_tile_addr(j, o0), 0xfffffff);
-	mdp_wr(d->wrot, VIDO_OFST_ADDR_C, 0, 0xfffffff);
-	mdp_wr(d->wrot, VIDO_OFST_ADDR_V, 0, 0xfffffff);
+	if (j->yuv) {
+		writel(o0, d->wrot + VIDO_OFST_ADDR);
+		writel(j->yuv == WROT_FMT_NV12 ? o0 : o0 / 2, d->wrot + VIDO_OFST_ADDR_C);
+		writel(j->yuv == WROT_FMT_NV12 ? o0 : o0 / 2, d->wrot + VIDO_OFST_ADDR_V);
+		writel((tw << 16) | 0x3000, d->wrot + VIDO_MAIN_BUF_SIZE);
+	} else {
+		mdp_wr(d->wrot, VIDO_OFST_ADDR, mdp_wrot_tile_addr(j, o0), 0xfffffff);
+		mdp_wr(d->wrot, VIDO_OFST_ADDR_C, 0, 0xfffffff);
+		mdp_wr(d->wrot, VIDO_OFST_ADDR_V, 0, 0xfffffff);
+		mdp_wr(d->wrot, VIDO_MAIN_BUF_SIZE, mdp_wrot_main_buf(tw), 0x1fff7f00);
+	}
 	mdp_wr(d->wrot, VIDO_IN_SIZE, tw | j->h << 16, 0x1fff1fff);
 	mdp_wr(d->wrot, VIDO_TAR_SIZE, tw | j->h << 16, 0x1fff1fff);
 	mdp_wr(d->wrot, VIDO_CROP_OFST, 0, 0x1fff1fff);
-	mdp_wr(d->wrot, VIDO_MAIN_BUF_SIZE, mdp_wrot_main_buf(tw), 0x1fff7f00);
 	mdp_wr(d->wrot, VIDO_ROT_EN, 1, 1);
 
 	/* RSZ2: bit 31 of the input word mirrors the last input column. */
@@ -414,6 +532,25 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	       tw | j->h << 16 | (o1 < j->w - 1 ? BIT(31) : 0), 0x9fff1fff);
 
 	/* RDMA1 */
+	if (j->blk) {
+		/* Block columns: start on a 16-wide block, crop the rest. */
+		u32 xa = i0 & ~15U, bw = ALIGN(i1 + 1, 16) - xa, lw = ALIGN(bw, 64);
+
+		mdp_wr(d->rdma, RDMA_EN, 1, 1);
+		writel(0x10, d->rdma + RDMA_CON);
+		writel(xa * 32, d->rdma + RDMA_SRC_OFFSET_0);
+		writel(xa * 16, d->rdma + RDMA_SRC_OFFSET_1);
+		writel(xa * 16, d->rdma + RDMA_SRC_OFFSET_2);
+		writel(xa * 32, d->rdma + RDMA_UFO_OFFSET);
+		writel(bw | ALIGN(j->in_h, 32) << 16, d->rdma + RDMA_MF_SRC_SIZE);
+		writel(iw | j->in_h << 16, d->rdma + RDMA_MF_CLIP_SIZE);
+		writel(i0 - xa, d->rdma + RDMA_MF_OFFSET_1);
+		writel((bw / 2) << 16 | 0x200, d->rdma + RDMA_BLK_LINE_0);
+		writel((bw / 2) << 16 | 0x100, d->rdma + RDMA_BLK_LINE_1);
+		writel(lw << 16 | lw / 8, d->rdma + RDMA_BLK_BUF_0);
+		writel((lw / 2) << 16 | lw / 16, d->rdma + RDMA_BLK_BUF_1);
+		return;
+	}
 	mdp_wr(d->rdma, RDMA_EN, 1, 1);
 	mdp_wr(d->rdma, RDMA_CON, 0x1010, 0x1110);
 	/* NV12: one byte of luma and one CbCr byte per column. */
@@ -450,12 +587,13 @@ static void mdp_direct_dump(struct mtk_mdp_direct *d, int id)
 }
 
 /* The mutex raises no EOF for MDP mods here; RDMA idle marks the tile. */
-static int mdp_direct_kick(struct mtk_mdp_direct *d, int id)
+/* The write-done event fires before a multi-plane YUV write has drained. */
+static int mdp_direct_kick(struct mtk_mdp_direct *d, int id, bool use_gce)
 {
 	u32 v;
 	int ret = 0;
 
-	if (d->gce && direct_gce) {
+	if (use_gce) {
 		writel(GCE_EVENT_MDP_WROT1_W_EOF, d->gce + GCE_SYNC_TOKEN_UPD);
 		writel(1, d->mutex + MUTEX_EN(id));
 		writel(GCE_EVENT_MDP_WROT1_W_EOF, d->gce + GCE_SYNC_TOKEN_ID);
@@ -483,6 +621,63 @@ static int mdp_direct_kick(struct mtk_mdp_direct *d, int id)
 	return ret;
 }
 
+/* A decoder frame: whole MT21C planes in, same-size NV12M/YUV420M out. */
+static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
+{
+	struct mtk_mdp_frame *s = &ctx->s_frame, *t = &ctx->d_frame;
+	struct device *dev = &ctx->mdp_dev->pdev->dev;
+	u64 y = s->addr.addr[0], c = s->addr.addr[1];
+	/* The length tables sit after planes of 64-line multiples. */
+	u32 ysz = s->pitch[0] * ALIGN(s->height, 64);
+	u32 csz = s->pitch[1] * ALIGN(s->height, 64) / 2;
+	int i, ret;
+
+	if (s->crop.left || s->crop.top || t->crop.left || t->crop.top ||
+	    ctx->rotation || ctx->hflip || ctx->vflip ||
+	    (s->crop.width | s->crop.height | t->crop.width | t->crop.height) & 1) {
+		dev_err(dev, "direct MT21C needs whole frames, no rotation\n");
+		return -EINVAL;
+	}
+	for (i = 0; i < 3; i++)
+		if (upper_32_bits(t->addr.addr[i]))
+			return -EINVAL;
+	if (upper_32_bits(y + ysz) || upper_32_bits(c + csz))
+		return -EINVAL;
+
+	j->blk = true;
+	j->yuv = mdp_direct_yuv_out(t->fmt);
+	j->src = lower_32_bits(y);
+	j->src_uv = lower_32_bits(c);
+	j->src_len = lower_32_bits(y + ysz);
+	j->src_uv_len = lower_32_bits(c + csz);
+	j->src_end = j->src_len;
+	j->src_uv_end = j->src_uv_len;
+	j->src_pitch = s->pitch[0] * 32;
+	j->uv_pitch = s->pitch[1] * 16;
+	j->in_w = s->crop.width;
+	j->in_h = s->crop.height;
+	j->w = t->crop.width;
+	j->h = t->crop.height;
+	j->dst = lower_32_bits(t->addr.addr[0]);
+	j->dst_pitch = t->pitch[0];
+	j->dst_pitch_c = t->pitch[1];
+	if (t->fmt->pixelformat == V4L2_PIX_FMT_YVU420M) {
+		j->dst_c = lower_32_bits(t->addr.addr[2]);
+		j->dst_v = lower_32_bits(t->addr.addr[1]);
+	} else {
+		j->dst_c = lower_32_bits(t->addr.addr[1]);
+		j->dst_v = lower_32_bits(t->addr.addr[2]);
+	}
+
+	j->rsz_ctrl = BIT(0) | BIT(1);
+	ret = mdp_rsz_axis(j->in_w, j->w, false, &j->step_x, &j->rsz_ctrl);
+	if (!ret)
+		ret = mdp_rsz_axis(j->in_h, j->h, true, &j->step_y, &j->rsz_ctrl);
+	if (ret)
+		dev_err(dev, "direct path scales at most 2x down\n");
+	return ret;
+}
+
 static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 {
 	struct mtk_mdp_frame *s = &ctx->s_frame, *t = &ctx->d_frame;
@@ -492,6 +687,8 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 
 	j->nv12 = s->fmt->pixelformat == V4L2_PIX_FMT_NV12M &&
 		  mtk_mdp_direct_fmt(t->fmt);
+	if (mdp_direct_blk_job(ctx))
+		return mdp_direct_setup_blk(ctx, j);
 	if ((!mtk_mdp_direct_fmt(s->fmt) && !j->nv12) ||
 	    !mtk_mdp_direct_fmt(t->fmt)) {
 		dev_err(dev, "direct path needs RGB, or NV12 into RGB\n");
@@ -592,6 +789,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	struct mdp_direct_job j = { };
 	u32 mout, sel_rsz, sel_wrot, mod, sof, limit, n, k, x0, x1;
 	int id = direct_mutex, ret, i;
+	bool use_gce;
 
 	if (!d)
 		return -ENODEV;
@@ -602,7 +800,8 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	if (ret)
 		return ret;
 	/* The GCE clock runs only while the mailbox is busy. */
-	if (d->gce && direct_gce && clk_prepare_enable(d->gce_clk))
+	use_gce = d->gce && direct_gce && !j.yuv;
+	if (use_gce && clk_prepare_enable(d->gce_clk))
 		return -EIO;
 
 	for (i = 0; i < MUTEX_NUM; i++) {
@@ -628,6 +827,8 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 
 	/* Tile edges on 16-pixel boundaries, each within the WROT limit. */
 	limit = (j.rot == 90 || j.rot == 270) ? WROT_TILE_W_ROT : WROT_TILE_W;
+	if (j.yuv)
+		limit = WROT_TILE_W_YUV + 16;
 	n = DIV_ROUND_UP(j.w, limit - 16);
 	/* NV12 also caps each tile's input width (plus the filter's margin). */
 	if (j.nv12)
@@ -636,7 +837,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 		x0 = round_down(k * j.w / n, 16);
 		x1 = (k + 1 == n) ? j.w - 1 : round_down((k + 1) * j.w / n, 16) - 1;
 		mdp_direct_tile(d, &j, x0, x1);
-		ret = mdp_direct_kick(d, id);
+		ret = mdp_direct_kick(d, id, use_gce);
 	}
 
 	mdp_wr(d->rsz, RSZ_ENABLE, 0, 1);
@@ -648,7 +849,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 
 	if (ret)
 		mdp_direct_reset(d);
-	if (d->gce && direct_gce)
+	if (use_gce)
 		clk_disable_unprepare(d->gce_clk);
 	return ret;
 }
@@ -669,6 +870,50 @@ static void __iomem *mdp_direct_map_compat(struct device *dev,
 		return NULL;
 	/* Owned by mmsys/mutex drivers; only MDP-private registers are used. */
 	return devm_ioremap(dev, res.start, resource_size(&res));
+}
+
+static int direct_snap;
+module_param(direct_snap, int, 0644);
+MODULE_PARM_DESC(direct_snap, "Log the MDP registers after this many firmware jobs");
+
+/* Debug: the firmware's register program, read back after its job. */
+void mtk_mdp_direct_snapshot(struct mtk_mdp_dev *mdp)
+{
+	struct mtk_mdp_comp *comp;
+	struct resource res;
+
+	if (direct_snap <= 0)
+		return;
+	direct_snap--;
+	list_for_each_entry(comp, &mdp->comp_list, node) {
+		void __iomem *b;
+		u32 o, v;
+
+		if (of_address_to_resource(comp->dev_node, 0, &res))
+			continue;
+		b = ioremap(res.start, 0x1000);
+		if (!b)
+			continue;
+		for (o = 0; o < 0x1000; o += 4) {
+			if (o >= 0x400 && o < 0xf00)
+				continue;
+			v = readl(b + o);
+			if (v)
+				pr_info("XDMDPSNAP %08llx %08x\n", (u64)res.start + o, v);
+		}
+		iounmap(b);
+	}
+	if (mdp->direct) {
+		struct mtk_mdp_direct *d = mdp->direct;
+		u32 o;
+
+		for (o = 0x020; o < 0x0c0; o += 4)
+			if (readl(d->mmsys + o))
+				pr_info("XDMDPSNAP mmsys+%03x %08x\n", o, readl(d->mmsys + o));
+		for (o = 0; o < 0x160; o += 4)
+			if (readl(d->mutex + o))
+				pr_info("XDMDPSNAP mutex+%03x %08x\n", o, readl(d->mutex + o));
+	}
 }
 
 int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
