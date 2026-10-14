@@ -151,9 +151,9 @@ static inline u32 vp8_enc_read_reg(struct venc_vp8_inst *inst, u32 addr)
  * The rate-control engine inside the encoder still runs the microcode the
  * firmware carries (RC_CODE, copied from VPU data memory as before).
  */
-static bool vp8_enc_ap;
+static bool vp8_enc_ap = true;
 module_param(vp8_enc_ap, bool, 0644);
-MODULE_PARM_DESC(vp8_enc_ap, "Encode VP8 from the AP instead of the VPU (new sessions)");
+MODULE_PARM_DESC(vp8_enc_ap, "Encode VP8 from the AP; 0 uses the VPU (new sessions)");
 
 static bool vp8_enc_regdump;
 module_param(vp8_enc_regdump, bool, 0644);
