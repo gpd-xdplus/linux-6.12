@@ -223,6 +223,29 @@ struct venc_h264_inst {
 	struct mtk_vcodec_enc_ctx *ctx;
 };
 
+static bool h264_enc_dump;
+module_param(h264_enc_dump, bool, 0644);
+MODULE_PARM_DESC(h264_enc_dump, "Log VENC 0x000-0x1fc and the VPU instance after each VPU encode call");
+
+/* The VPU-side instance: the VSI, then the firmware's private words. */
+#define H264_DUMP_INST_WORDS	0x60
+
+static void h264_enc_dump_state(struct venc_h264_inst *inst, int mode)
+{
+	u32 *v = (u32 *)inst->vsi;
+	int i;
+
+	for (i = 0; i < 0x200; i += 0x20)
+		pr_info("h264regs m%d %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", mode, i,
+			readl(inst->hw_base + i), readl(inst->hw_base + i + 4),
+			readl(inst->hw_base + i + 8), readl(inst->hw_base + i + 12),
+			readl(inst->hw_base + i + 16), readl(inst->hw_base + i + 20),
+			readl(inst->hw_base + i + 24), readl(inst->hw_base + i + 28));
+	for (i = 0; i < H264_DUMP_INST_WORDS; i += 8)
+		pr_info("h264inst m%d %02x: %08x %08x %08x %08x %08x %08x %08x %08x\n", mode, i,
+			v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4], v[i + 5], v[i + 6], v[i + 7]);
+}
+
 static inline u32 h264_read_reg(struct venc_h264_inst *inst, u32 addr)
 {
 	return readl(inst->hw_base + addr);
@@ -445,6 +468,8 @@ static int h264_encode_sps(struct venc_h264_inst *inst,
 	ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_SPS, NULL, bs_buf, NULL);
 	if (ret)
 		return ret;
+	if (h264_enc_dump)
+		h264_enc_dump_state(inst, H264_BS_MODE_SPS);
 
 	irq_status = h264_enc_wait_venc_done(inst);
 	if (irq_status != MTK_VENC_IRQ_STATUS_SPS) {
@@ -468,6 +493,8 @@ static int h264_encode_pps(struct venc_h264_inst *inst,
 	ret = vpu_enc_encode(&inst->vpu_inst, H264_BS_MODE_PPS, NULL, bs_buf, NULL);
 	if (ret)
 		return ret;
+	if (h264_enc_dump)
+		h264_enc_dump_state(inst, H264_BS_MODE_PPS);
 
 	irq_status = h264_enc_wait_venc_done(inst);
 	if (irq_status != MTK_VENC_IRQ_STATUS_PPS) {
@@ -536,6 +563,8 @@ static int h264_encode_frame(struct venc_h264_inst *inst,
 			     frm_buf, bs_buf, &frame_info);
 	if (ret)
 		return ret;
+	if (h264_enc_dump)
+		h264_enc_dump_state(inst, H264_BS_MODE_FRAME);
 
 	/*
 	 * skip frame case: The skip frame buffer is composed by vpu side only,
