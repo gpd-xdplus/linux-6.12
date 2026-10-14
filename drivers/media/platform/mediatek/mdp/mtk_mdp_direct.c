@@ -18,6 +18,7 @@
  * converted to RGB by WROT with the source's BT.601/BT.709 matrix.
  */
 
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -144,10 +145,20 @@ static unsigned int direct_tile_us;
 module_param(direct_tile_us, uint, 0644);
 MODULE_PARM_DESC(direct_tile_us, "Fixed wait per tile instead of polling RDMA idle");
 
-/* WROT has no CPU-visible done; reprogramming it mid-drain wedges the path. */
+/* Fallback without the GCE event: reprogramming WROT mid-drain wedges the path. */
 static unsigned int direct_drain_us = 500;
 module_param(direct_drain_us, uint, 0644);
-MODULE_PARM_DESC(direct_drain_us, "Wait after RDMA idle for WROT to finish");
+MODULE_PARM_DESC(direct_drain_us, "Wait after RDMA idle for WROT to finish, without the GCE event");
+
+/* GCE sync tokens latch hardware events; the CPU reads and clears them by id. */
+#define GCE_SYNC_TOKEN_ID		0x060
+#define GCE_SYNC_TOKEN_VAL		0x064
+#define GCE_SYNC_TOKEN_UPD		0x068
+#define GCE_EVENT_MDP_WROT1_W_EOF	36
+
+static bool direct_gce = true;
+module_param(direct_gce, bool, 0644);
+MODULE_PARM_DESC(direct_gce, "End each tile on the WROT1 write-done GCE event");
 
 static unsigned int direct_timeout_us = 50000;
 module_param(direct_timeout_us, uint, 0644);
@@ -164,6 +175,8 @@ struct mtk_mdp_direct {
 	void __iomem	*wrot;
 	void __iomem	*mmsys;
 	void __iomem	*mutex;
+	void __iomem	*gce;
+	struct clk	*gce_clk;
 };
 
 struct mdp_direct_job {
@@ -442,11 +455,17 @@ static int mdp_direct_kick(struct mtk_mdp_direct *d, int id)
 	u32 v;
 	int ret = 0;
 
-	writel(1, d->mutex + MUTEX_EN(id));
-
-	if (direct_tile_us) {
+	if (d->gce && direct_gce) {
+		writel(GCE_EVENT_MDP_WROT1_W_EOF, d->gce + GCE_SYNC_TOKEN_UPD);
+		writel(1, d->mutex + MUTEX_EN(id));
+		writel(GCE_EVENT_MDP_WROT1_W_EOF, d->gce + GCE_SYNC_TOKEN_ID);
+		ret = readl_poll_timeout(d->gce + GCE_SYNC_TOKEN_VAL, v, v & 1,
+					 10, direct_timeout_us);
+	} else if (direct_tile_us) {
+		writel(1, d->mutex + MUTEX_EN(id));
 		usleep_range(direct_tile_us, direct_tile_us + 50);
 	} else {
+		writel(1, d->mutex + MUTEX_EN(id));
 		readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, !(v & BIT(8)),
 				   0, 200);
 		ret = readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v,
@@ -582,6 +601,9 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	ret = mdp_direct_setup(ctx, &j);
 	if (ret)
 		return ret;
+	/* The GCE clock runs only while the mailbox is busy. */
+	if (d->gce && direct_gce && clk_prepare_enable(d->gce_clk))
+		return -EIO;
 
 	for (i = 0; i < MUTEX_NUM; i++) {
 		if (i != id && (readl(d->mutex + MUTEX_MOD(i)) & MUTEX_MOD_MDP))
@@ -626,6 +648,8 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 
 	if (ret)
 		mdp_direct_reset(d);
+	if (d->gce && direct_gce)
+		clk_disable_unprepare(d->gce_clk);
 	return ret;
 }
 
@@ -682,6 +706,16 @@ int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
 
 	d->mmsys = mdp_direct_map_compat(dev, "mediatek,mt8173-mmsys");
 	d->mutex = mdp_direct_map_compat(dev, "mediatek,mt8173-disp-mutex");
+	d->gce = mdp_direct_map_compat(dev, "mediatek,mt8173-gce");
+	if (d->gce) {
+		struct device_node *np = of_find_compatible_node(NULL, NULL,
+								 "mediatek,mt8173-gce");
+
+		d->gce_clk = np ? of_clk_get(np, 0) : ERR_PTR(-ENODEV);
+		of_node_put(np);
+		if (IS_ERR(d->gce_clk))
+			d->gce = NULL;
+	}
 
 	if (!d->rdma || !d->rsz || !d->wrot || !d->mmsys || !d->mutex) {
 		dev_warn(dev, "direct RGB path unavailable\n");
