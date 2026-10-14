@@ -9,6 +9,63 @@
 #include "vdec_ipi_msg.h"
 #include "vdec_vpu_if.h"
 
+#include <linux/moduleparam.h>
+
+/* Decode calls left to dump the VDEC registers of; the A/B instrument. */
+static int vdec_regdump;
+module_param(vdec_regdump, int, 0644);
+
+/* Window, length, and the leading bytes that are bitstream ports. */
+static const struct {
+	const char *name;
+	unsigned int idx, len, skip;
+} vdec_dump_win[] = {
+	{ "MISC", VDEC_MISC, 0x200, 0 },
+	{ "LD", VDEC_LD, 0x800, 0x100 },
+	{ "TOP", VDEC_TOP, 0x800, 0 },
+	{ "CM", VDEC_CM, 0x1000, 0 },
+	{ "AD", VDEC_AD, 0x1000, 0x100 },
+	{ "AV", VDEC_AV, 0x1000, 0 },
+	{ "PP", VDEC_PP, 0x1000, 0 },
+	{ "HWD", VDEC_HWD, 0x800, 0x100 },
+	{ "HWQ", VDEC_HWQ, 0x800, 0 },
+	{ "HWB", VDEC_HWB, 0x800, 0x100 },
+	{ "HWG", VDEC_HWG, 0x400, 0x100 },
+};
+
+bool vdec_regdump_due(void)
+{
+	return READ_ONCE(vdec_regdump) > 0;
+}
+
+void vdec_regdump_all(struct mtk_vcodec_dec_ctx *ctx, const char *tag)
+{
+	unsigned int w, off, i;
+	u32 v[8];
+
+	if (READ_ONCE(vdec_regdump) <= 0)
+		return;
+	vdec_regdump--;
+	for (w = 0; w < ARRAY_SIZE(vdec_dump_win); w++) {
+		void __iomem *b = ctx->dev->reg_base[vdec_dump_win[w].idx];
+
+		if (!b)
+			continue;
+		for (off = vdec_dump_win[w].skip; off < vdec_dump_win[w].len; off += 32) {
+			bool any = false;
+
+			for (i = 0; i < 8; i++) {
+				v[i] = readl(b + off + i * 4);
+				any |= v[i] != 0;
+			}
+			if (any)
+				pr_info("vdecdump %s %s %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+					tag, vdec_dump_win[w].name, off,
+					v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+		}
+	}
+}
+
 static void handle_init_ack_msg(const struct vdec_vpu_ipi_init_ack *msg)
 {
 	struct vdec_vpu_inst *vpu = (struct vdec_vpu_inst *)
