@@ -1443,18 +1443,32 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 	}
 }
 
-/* H264_HAL_WriteScalingList, for lists 0..5 (4x4) and 6, 7 (8x8). */
+/* Zig-zag position -> raster position, 4x4 and 8x8 (frame scan). */
+static const u8 h264_zz4[16] = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 };
+static const u8 h264_zz8[64] = {
+	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+	12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+/* H264_HAL_WriteScalingList, lists 0..5 (4x4) and 6, 7 (8x8), in raster order. */
 static void h264_set_scaling(struct vdec_h264_ap_inst *inst)
 {
 	const struct h264_pps *pps = inst->act_pps;
 	u32 i, k, n, base;
-	const u8 *l;
+	u8 l[64];
 
 	for (i = 0; i < 8; i++) {
-		l = i < 6 ? pps->sl4[i] : pps->sl8[i - 6];
-		n = i < 6 ? 4 : 16;
-		base = i < 6 ? i * 16 : i == 6 ? 0x60 : 0xa0;
+		n = i < 6 ? 16 : 64;
 		for (k = 0; k < n; k++) {
+			if (i < 6)
+				l[h264_zz4[k]] = pps->sl4[i][k];
+			else
+				l[h264_zz8[k]] = pps->sl8[i - 6][k];
+		}
+		base = i < 6 ? i * 16 : i == 6 ? 0x60 : 0xa0;
+		for (k = 0; k < n / 4; k++) {
 			W(ld, 0x260, 0x200 + base + 4 * k);
 			W(ld, 0x264, l[4 * k] << 24 | l[4 * k + 1] << 16 | l[4 * k + 2] << 8 |
 				     l[4 * k + 3]);
