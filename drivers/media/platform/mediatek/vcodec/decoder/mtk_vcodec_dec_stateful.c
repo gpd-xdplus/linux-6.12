@@ -605,11 +605,12 @@ static int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_dec_ctx *ctx)
 			       V4L2_MPEG_VIDEO_VP9_PROFILE_0, 0,
 			       V4L2_MPEG_VIDEO_VP9_PROFILE_0);
 	/*
-	 * H264. Baseline / Extended decoding is not supported.
+	 * H264. Extended is not supported; Baseline is on the AP path, which
+	 * refuses only its slice groups (FMO).
 	 */
 	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
-			       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE) |
+			       (h264_dec_ap ? 0 : BIT(V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE)) |
 			       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
 			       V4L2_MPEG_VIDEO_H264_PROFILE_MAIN);
 
