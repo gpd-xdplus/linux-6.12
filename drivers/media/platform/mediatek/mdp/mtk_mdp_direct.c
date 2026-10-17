@@ -104,6 +104,10 @@
 #define VIDO_MAIN_BUF_SIZE		0x008
 #define VIDO_SOFT_RST			0x010
 #define VIDO_SOFT_RST_STAT		0x014
+/* Debug words: select (n << 8), read back at DBG_OUT. */
+#define VIDO_DBG_SEL			0x018
+#define VIDO_DBG_OUT			0x0d0
+#define WROT_DBG_DONE			3	/* bit 5: tile written */
 #define VIDO_CROP_OFST			0x020
 #define VIDO_TAR_SIZE			0x024
 #define VIDO_OFST_ADDR			0x02c
@@ -180,6 +184,16 @@ MODULE_PARM_DESC(direct_tile_us, "Fixed wait per tile instead of polling RDMA id
 static unsigned int direct_drain_us = 500;
 module_param(direct_drain_us, uint, 0644);
 MODULE_PARM_DESC(direct_drain_us, "Wait after RDMA idle for WROT to finish, without the GCE event");
+
+static bool direct_wrot_poll = true;
+module_param(direct_wrot_poll, bool, 0644);
+MODULE_PARM_DESC(direct_wrot_poll, "End the drain on WROT's tile-done debug bit, capped at direct_drain_us");
+
+static unsigned int direct_drain_waits, direct_drain_max_us;
+module_param(direct_drain_waits, uint, 0444);
+MODULE_PARM_DESC(direct_drain_waits, "Tiles WROT was still writing at RDMA idle");
+module_param(direct_drain_max_us, uint, 0444);
+MODULE_PARM_DESC(direct_drain_max_us, "Longest wait for WROT after RDMA idle");
 
 /* GCE sync tokens latch hardware events; the CPU reads and clears them by id. */
 #define GCE_SYNC_TOKEN_ID		0x060
@@ -596,6 +610,34 @@ static void mdp_direct_dump(struct mtk_mdp_direct *d, int id)
 		readl(d->mmsys + MMSYS_MDP_WROT1_SEL_IN));
 }
 
+static u32 wrot_dbg(struct mtk_mdp_direct *d, u32 n)
+{
+	writel(n << 8, d->wrot + VIDO_DBG_SEL);
+	return readl(d->wrot + VIDO_DBG_OUT);
+}
+
+/* WROT can still be writing after RDMA idle; reprogramming it then wedges the path. */
+static void mdp_direct_drain(struct mtk_mdp_direct *d)
+{
+	u32 sel = readl(d->wrot + VIDO_DBG_SEL), us;
+	ktime_t t0 = ktime_get(), end = ktime_add_us(t0, direct_drain_us);
+	bool done = wrot_dbg(d, WROT_DBG_DONE) & BIT(5);
+
+	if (!done) {
+		direct_drain_waits++;
+		do {
+			udelay(2);
+			done = wrot_dbg(d, WROT_DBG_DONE) & BIT(5);
+		} while (!done && ktime_before(ktime_get(), end));
+		us = ktime_us_delta(ktime_get(), t0);
+		direct_drain_max_us = max(direct_drain_max_us, us);
+	}
+	writel(sel, d->wrot + VIDO_DBG_SEL);
+	if (!done)
+		dev_warn_ratelimited(d->dev, "WROT still busy after %u us drain\n",
+				     direct_drain_us);
+}
+
 /* The mutex raises no EOF for MDP mods here; RDMA idle marks the tile. */
 /* The write-done event fires before a multi-plane YUV write has drained. */
 static int mdp_direct_kick(struct mtk_mdp_direct *d, int id, bool use_gce)
@@ -619,7 +661,9 @@ static int mdp_direct_kick(struct mtk_mdp_direct *d, int id, bool use_gce)
 		ret = readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v,
 					 v & BIT(8), 20, direct_timeout_us);
 		/* WROT drains the last few scaled lines after RDMA stops. */
-		if (!ret)
+		if (!ret && direct_wrot_poll)
+			mdp_direct_drain(d);
+		else if (!ret)
 			udelay(direct_drain_us);
 	}
 	if (ret)
