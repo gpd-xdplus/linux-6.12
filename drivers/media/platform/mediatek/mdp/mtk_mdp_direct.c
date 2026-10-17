@@ -221,6 +221,7 @@ struct mdp_direct_job {
 	u32 yuv;		/* WROT YUV format code; 0 writes RGB */
 	u32 dst_c, dst_v, dst_pitch_c;
 	u32 src_uv;
+	u32 crop_x, crop_y;	/* block mode: the visible rectangle's left/top */
 	u32 src_uv_end;
 	u32 uv_pitch;
 	u32 mat;
@@ -495,7 +496,7 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	}
 	/* Block mode crops only on the left: the clip runs to a block edge. */
 	if (j->blk)
-		i1 = min(ALIGN(i1 + 1, 16), j->in_w) - 1;
+		i1 = min(ALIGN(j->crop_x + i1 + 1, 16) - j->crop_x, j->in_w) - 1;
 	ofs = pos0 - (u64)i0 * RSZ_UNIT;
 	xint = ofs / RSZ_UNIT;
 	xsub = ofs % RSZ_UNIT;
@@ -538,18 +539,22 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 
 	/* RDMA1 */
 	if (j->blk) {
-		/* Block columns: start on a 16-wide block, crop the rest. */
-		u32 xa = i0 & ~15U, bw = ALIGN(i1 + 1, 16) - xa, lw = ALIGN(bw, 64);
+		/* Block columns: start on a 16-wide block, crop the rest; rows
+		 * start on a 32-line block row, the remainder is cropped. */
+		u32 x0 = j->crop_x + i0, xa = x0 & ~15U;
+		u32 bw = ALIGN(j->crop_x + i1 + 1, 16) - xa, lw = ALIGN(bw, 64);
+		u32 rows = j->crop_y / 32, yo = j->crop_y % 32;
+		u32 ofs = xa * 32 + rows * j->src_pitch, ofs_c = xa * 16 + rows * j->uv_pitch;
 
 		mdp_wr(d->rdma, RDMA_EN, 1, 1);
 		writel(0x10, d->rdma + RDMA_CON);
-		writel(xa * 32, d->rdma + RDMA_SRC_OFFSET_0);
-		writel(xa * 16, d->rdma + RDMA_SRC_OFFSET_1);
-		writel(xa * 16, d->rdma + RDMA_SRC_OFFSET_2);
-		writel(xa * 32, d->rdma + RDMA_UFO_OFFSET);
-		writel(bw | ALIGN(j->in_h, 32) << 16, d->rdma + RDMA_MF_SRC_SIZE);
+		writel(ofs, d->rdma + RDMA_SRC_OFFSET_0);
+		writel(ofs_c, d->rdma + RDMA_SRC_OFFSET_1);
+		writel(ofs_c, d->rdma + RDMA_SRC_OFFSET_2);
+		writel(ofs, d->rdma + RDMA_UFO_OFFSET);
+		writel(bw | ALIGN(j->in_h + yo, 32) << 16, d->rdma + RDMA_MF_SRC_SIZE);
 		writel(iw | j->in_h << 16, d->rdma + RDMA_MF_CLIP_SIZE);
-		writel(i0 - xa, d->rdma + RDMA_MF_OFFSET_1);
+		writel(yo << 16 | (x0 - xa), d->rdma + RDMA_MF_OFFSET_1);
 		writel((bw / 2) << 16 | 0x200, d->rdma + RDMA_BLK_LINE_0);
 		writel((bw / 2) << 16 | 0x100, d->rdma + RDMA_BLK_LINE_1);
 		writel(lw << 16 | lw / 8, d->rdma + RDMA_BLK_BUF_0);
@@ -637,10 +642,10 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	u32 csz = ALIGN(s->pitch[1], 64) * ALIGN(s->height, 64) / 2;
 	int i, ret;
 
-	if (s->crop.left || s->crop.top || t->crop.left || t->crop.top ||
-	    ctx->rotation || ctx->hflip || ctx->vflip ||
-	    (s->crop.width | s->crop.height | t->crop.width | t->crop.height) & 1) {
-		dev_err(dev, "direct MT21C needs whole frames, no rotation\n");
+	if (t->crop.left || t->crop.top || ctx->rotation || ctx->hflip || ctx->vflip ||
+	    (s->crop.left | s->crop.top | s->crop.width | s->crop.height |
+	     t->crop.width | t->crop.height) & 1) {
+		dev_err(dev, "direct MT21C needs an even crop, no rotation\n");
 		return -EINVAL;
 	}
 	for (i = 0; i < 3; i++)
@@ -661,6 +666,8 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	j->uv_pitch = s->pitch[1] * 16;
 	j->in_w = s->crop.width;
 	j->in_h = s->crop.height;
+	j->crop_x = s->crop.left;
+	j->crop_y = s->crop.top;
 	j->w = t->crop.width;
 	j->h = t->crop.height;
 	j->dst = lower_32_bits(t->addr.addr[0]);
