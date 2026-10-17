@@ -28,7 +28,7 @@
 #include "../vdec_drv_base.h"
 #include "../vdec_vpu_if.h"
 
-bool h264_dec_ap;
+bool h264_dec_ap = true;
 module_param(h264_dec_ap, bool, 0644);
 MODULE_PARM_DESC(h264_dec_ap, "H.264 decode: AP drives the hardware (1) or the VPU firmware (0), new sessions");
 
