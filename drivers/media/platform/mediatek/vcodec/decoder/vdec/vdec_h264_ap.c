@@ -22,6 +22,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/sort.h>
 #include <linux/vmalloc.h>
 
@@ -231,6 +232,8 @@ struct vdec_h264_ap_inst {
 	u32 frm_cnt;
 	u32 t_prog;
 	u32 t_hw;
+	u8 *scan;		/* cached copy of the source the parser reads */
+	size_t scan_size;
 };
 
 /* Registers by window. */
@@ -2341,8 +2344,20 @@ static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_f
 		return 0;
 	}
 
-	p = bs->va;
 	n = bs->size;
+	/* The source buffer is mapped uncached: byte reads would each go to DRAM. */
+	if (n > inst->scan_size) {
+		kvfree(inst->scan);
+		inst->scan_size = ALIGN(n, SZ_64K);
+		inst->scan = kvmalloc(inst->scan_size, GFP_KERNEL);
+		if (!inst->scan) {
+			inst->scan_size = 0;
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	memcpy(inst->scan, bs->va, n);
+	p = inst->scan;
 	for (i = 0; i + 3 <= n; ) {
 		u8 type;
 
@@ -2475,6 +2490,7 @@ static void vdec_h264_ap_deinit(void *h)
 		mtk_vcodec_mem_free(inst->ctx, &inst->pred);
 	if (inst->bs.va)
 		mtk_vcodec_mem_free(inst->ctx, &inst->bs);
+	kvfree(inst->scan);
 	kvfree(inst->sps);
 	kvfree(inst->pps);
 	kfree(inst);
