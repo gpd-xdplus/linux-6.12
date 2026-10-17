@@ -642,9 +642,36 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	u32 csz = ALIGN(s->pitch[1], 64) * ALIGN(s->height, 64) / 2;
 	int i, ret;
 
+	u32 sw = s->crop.width, sh = s->crop.height, w = t->crop.width, h = t->crop.height;
+
+	/* Odd sizes: the decoder's padding is converted too while the planes have room. */
+	if ((w | h) & 1) {
+		u32 cw = ALIGN(w, 2), ch = ALIGN(h, 2);
+
+		if (t->pitch[0] < cw || t->payload[0] < (unsigned long)t->pitch[0] * ch ||
+		    (t->fmt->num_planes > 1 &&
+		     t->payload[1] < (unsigned long)t->pitch[1] * ch / 2)) {
+			cw = w & ~1U;
+			ch = h & ~1U;
+		}
+		if (sw == w)
+			sw = cw;
+		if (sh == h)
+			sh = ch;
+		w = cw;
+		h = ch;
+	}
+	if (sw & 1 && sw + 1 == w)
+		sw = w;
+	if (sh & 1 && sh + 1 == h)
+		sh = h;
+	if ((sw | sh | w | h) & 1) {
+		dev_err(dev, "direct MT21C scales even sizes only: %ux%u -> %ux%u\n",
+			sw, sh, w, h);
+		return -EINVAL;
+	}
 	if (t->crop.left || t->crop.top || ctx->rotation || ctx->hflip || ctx->vflip ||
-	    (s->crop.left | s->crop.top | s->crop.width | s->crop.height |
-	     t->crop.width | t->crop.height) & 1) {
+	    (s->crop.left | s->crop.top) & 1) {
 		dev_err(dev, "direct MT21C needs an even crop, no rotation\n");
 		return -EINVAL;
 	}
@@ -664,12 +691,12 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	j->src_uv_end = j->src_uv_len;
 	j->src_pitch = s->pitch[0] * 32;
 	j->uv_pitch = s->pitch[1] * 16;
-	j->in_w = s->crop.width;
-	j->in_h = s->crop.height;
+	j->in_w = sw;
+	j->in_h = sh;
 	j->crop_x = s->crop.left;
 	j->crop_y = s->crop.top;
-	j->w = t->crop.width;
-	j->h = t->crop.height;
+	j->w = w;
+	j->h = h;
 	j->dst = lower_32_bits(t->addr.addr[0]);
 	j->dst_pitch = t->pitch[0];
 	j->dst_pitch_c = t->pitch[1];

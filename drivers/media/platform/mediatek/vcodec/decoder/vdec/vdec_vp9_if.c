@@ -1207,6 +1207,11 @@ static int validate_vsi_array_indexes(struct vdec_vp9_inst *inst,
  * and the symbol counts back after the frame for libvpx's adaptation. Output
  * is the compressed (UFO) MT21C every decoder of this SoC writes.
  */
+/* Uncompressed frames: references of any size, so frame sizes may change. */
+static bool vp9_ap_raw = true;
+module_param(vp9_ap_raw, bool, 0644);
+MODULE_PARM_DESC(vp9_ap_raw, "VP9 AP decode writes and reads frames uncompressed (new sessions)");
+
 static bool vp9_dec_ap = true;
 module_param(vp9_dec_ap, bool, 0644);
 MODULE_PARM_DESC(vp9_dec_ap, "VP9 decode: AP drives the hardware (1) or the VPU firmware (0)");
@@ -1426,6 +1431,7 @@ struct vp9_ap {
 	u32 last_h;
 	u32 last_show;
 	bool have_key;
+	bool keep_refs;		/* a size change: the references outlive its drain */
 	u32 dq[8][4];
 	/* bitstream of the frame being decoded, as DMA addresses */
 	u32 bs_base;
@@ -1572,6 +1578,10 @@ struct vp9_peek {
 	bool show_existing;
 	bool key;
 	bool intra_only;
+	bool show;
+	u8 refresh;
+	u8 ref_idx[3];
+	s8 size_ref;		/* the reference whose size the frame takes, or -1 */
 	u32 w;
 	u32 h;
 };
@@ -1615,8 +1625,11 @@ static int vp9_cpu_peek(const u8 *p, u32 n, struct vp9_peek *pk)
 	}
 	pk->key = !vp9_cpu_rd(&b, 1);
 	show = vp9_cpu_rd(&b, 1);
+	pk->show = show;
+	pk->size_ref = -1;
 	err_res = vp9_cpu_rd(&b, 1);
 	if (pk->key) {
+		pk->refresh = 0xff;
 		if (vp9_cpu_rd(&b, 24) != 0x498342)
 			return -EINVAL;
 		cs = vp9_cpu_rd(&b, 3);
@@ -1629,14 +1642,30 @@ static int vp9_cpu_peek(const u8 *p, u32 n, struct vp9_peek *pk)
 	}
 	if (!show)
 		pk->intra_only = vp9_cpu_rd(&b, 1);
-	if (!pk->intra_only)
-		return 0;
-	/* profile 0: sync code, refresh flags, then the frame size */
 	if (!err_res)
 		vp9_cpu_rd(&b, 2);
+	if (!pk->intra_only) {
+		u32 i;
+
+		/* frame_size_with_refs() */
+		pk->refresh = vp9_cpu_rd(&b, 8);
+		for (i = 0; i < 3; i++) {
+			pk->ref_idx[i] = vp9_cpu_rd(&b, 3);
+			vp9_cpu_rd(&b, 1);
+		}
+		for (i = 0; i < 3; i++)
+			if (vp9_cpu_rd(&b, 1)) {
+				pk->size_ref = i;
+				return 0;
+			}
+		pk->w = vp9_cpu_rd(&b, 16) + 1;
+		pk->h = vp9_cpu_rd(&b, 16) + 1;
+		return 0;
+	}
+	/* profile 0: sync code, refresh flags, then the frame size */
 	if (vp9_cpu_rd(&b, 24) != 0x498342)
 		return -EINVAL;
-	vp9_cpu_rd(&b, 8);
+	pk->refresh = vp9_cpu_rd(&b, 8);
 	pk->w = vp9_cpu_rd(&b, 16) + 1;
 	pk->h = vp9_cpu_rd(&b, 16) + 1;
 	return 0;
@@ -2386,6 +2415,11 @@ static void vp9_ap_set_pic(struct vdec_vp9_inst *inst)
 	}
 	VP9W(VDEC_PP, VP9_PP_SQT, 0);
 
+	if (vp9_ap_raw) {
+		VP9W(VDEC_CM, VP9_CM_UFO_MODE, 0);
+		VP9W(VDEC_CM, VP9_CM_UFO_ON, 0);
+		goto ufo_done;
+	}
 	/* Compressed MT21C: each plane's block-length table follows it. */
 	VP9W(VDEC_CM, VP9_CM_UFO_MB, ((ALIGN(h->width, 64) >> 4) - 1) << 16 |
 	     ((ALIGN(h->height, 64) >> 4) - 1));
@@ -2395,6 +2429,7 @@ static void vp9_ap_set_pic(struct vdec_vp9_inst *inst)
 	VP9W(VDEC_CM, VP9_CM_UFO_Y_SZ, ysz);
 	VP9W(VDEC_CM, VP9_CM_UFO_C_SZ, ysz / 2);
 	VP9W(VDEC_CM, VP9_CM_UFO_ON, 1);
+ufo_done:
 	VP9W(VDEC_MISC, VP9_MISC_FUNC_CON, VP9R(VDEC_MISC, VP9_MISC_FUNC_CON) & ~BIT(30));
 	VP9W(VDEC_MISC, VP9_MISC_IRQ_CON, VP9R(VDEC_MISC, VP9_MISC_IRQ_CON) & ~BIT(6));
 
@@ -2537,6 +2572,14 @@ static int vp9_ap_new_buf(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
 	}
 
 	vp9_ap_pic(inst, &pic);
+	if (ap->h.width > pic.pic_w || ap->h.height > pic.pic_h) {
+		u32 y = ALIGN(max(ap->h.width, pic.pic_w), 64) *
+			ALIGN(max(ap->h.height, pic.pic_h), 64);
+		u32 ytab = (((y + 0xff) >> 8) + 0xbf) & ~0x3fU;
+
+		pic.fb_sz[0] = y + ytab;
+		pic.fb_sz[1] = y / 2 + ((((ytab >> 1) | 0xf) + 0x80) & ~0x1fU);
+	}
 	if (ap->buf[i].own.base_y.size < pic.fb_sz[0] ||
 	    ap->buf[i].own.base_c.size < pic.fb_sz[1]) {
 		if (ap->buf[i].own.base_y.va)
@@ -2553,6 +2596,52 @@ static int vp9_ap_new_buf(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
 	}
 	ap->buf[i].fb = &ap->buf[i].own;
 	return i;
+}
+
+/* A shown frame changes size: V4L2 reallocates CAPTURE, so the references
+ * move into driver memory first and their buffers go back. */
+static int vp9_ap_keep_refs(struct vdec_vp9_inst *inst)
+{
+	struct vp9_ap *ap = inst->ap;
+	struct vdec_fb_node *node;
+	unsigned int i;
+
+	for (i = 0; i < 8; i++) {
+		int idx = ap->ref_map[i];
+		struct vp9_ap_buf *b;
+		struct vdec_fb *src;
+
+		if (idx < 0)
+			continue;
+		b = &ap->buf[idx];
+		src = b->fb;
+		if (!src || b->internal)
+			continue;
+		if (b->own.base_y.size < src->base_y.size ||
+		    b->own.base_c.size < src->base_c.size) {
+			if (b->own.base_y.va)
+				mtk_vcodec_mem_free(inst->ctx, &b->own.base_y);
+			if (b->own.base_c.va)
+				mtk_vcodec_mem_free(inst->ctx, &b->own.base_c);
+			b->own.base_y.size = src->base_y.size;
+			b->own.base_c.size = src->base_c.size;
+			if (mtk_vcodec_mem_alloc(inst->ctx, &b->own.base_y) ||
+			    mtk_vcodec_mem_alloc(inst->ctx, &b->own.base_c))
+				return -ENOMEM;
+		}
+		memcpy(b->own.base_y.va, src->base_y.va, src->base_y.size);
+		memcpy(b->own.base_c.va, src->base_c.va, src->base_c.size);
+		list_for_each_entry(node, &inst->fb_use_list, list) {
+			if (node->fb == src) {
+				list_move_tail(&node->list, &inst->fb_free_list);
+				break;
+			}
+		}
+		b->fb = &b->own;
+		b->internal = true;
+	}
+	ap->keep_refs = true;
+	return 0;
 }
 
 static void vp9_ap_display(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
@@ -2579,6 +2668,18 @@ static void vp9_ap_drop(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
 		return;
 	node->fb = fb;
 	list_move_tail(&node->list, &inst->fb_free_list);
+}
+
+/* Uncompressed frames: the length tables after each plane mark every block raw. */
+static void vp9_ap_raw_tables(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
+{
+	struct mtk_vcodec_mem *m[2] = { &fb->base_y, &fb->base_c };
+	u32 ysz = vp9_ap_ysize(inst->ap), off[2] = { ysz, ysz / 2 }, p;
+
+	for (p = 0; p < 2; p++)
+		if (m[p]->va && m[p]->size > off[p])
+			memset(m[p]->va + off[p], 0xff, m[p]->size - off[p]);
+	wmb();
 }
 
 /* Probability readback, libvpx's adaptation, then swap_frame_buffers(). */
@@ -2614,6 +2715,8 @@ static void vp9_ap_end(struct vdec_vp9_inst *inst)
 		ap->ref_map[i] = ap->cur;
 		ap->buf[ap->cur].ref++;
 	}
+	if (vp9_ap_raw && !ap->buf[ap->cur].internal)
+		vp9_ap_raw_tables(inst, ap->buf[ap->cur].fb);
 	if (h->show_frame && !ap->buf[ap->cur].internal)
 		vp9_ap_display(inst, ap->buf[ap->cur].fb);
 	vp9_ap_release(inst, ap->cur);
@@ -2635,6 +2738,8 @@ static int vp9_ap_show_existing(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
 		return -EINVAL;
 	memcpy(fb->base_y.va, src->base_y.va, src->base_y.size);
 	memcpy(fb->base_c.va, src->base_c.va, src->base_c.size);
+	if (vp9_ap_raw)
+		vp9_ap_raw_tables(inst, fb);
 	vp9_ap_display(inst, fb);
 	vp9_ap_drop(inst, fb);
 	return 0;
@@ -2663,8 +2768,8 @@ static int vp9_ap_frame(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 		return vp9_ap_show_existing(inst, fb);
 	if (ret)
 		return ret;
-	if (ALIGN(h->width, 64) > ALIGN(ap->pic_w, 64) ||
-	    ALIGN(h->height, 64) > ALIGN(ap->pic_h, 64))
+	if (fb && (ALIGN(h->width, 64) > ALIGN(ap->pic_w, 64) ||
+		   ALIGN(h->height, 64) > ALIGN(ap->pic_h, 64)))
 		return -EINVAL;
 
 	cur = vp9_ap_new_buf(inst, fb);
@@ -2749,6 +2854,9 @@ static void vp9_ap_flush(struct vdec_vp9_inst *inst)
 	struct vp9_ap *ap = inst->ap;
 	unsigned int i;
 
+	if (ap->keep_refs)
+		return;
+
 	for (i = 0; i < 8; i++) {
 		if (ap->ref_map[i] >= 0)
 			vp9_ap_release(inst, ap->ref_map[i]);
@@ -2784,11 +2892,58 @@ single:
 	return 1;
 }
 
+/* The size the superframe shows, tracking the reference sizes its frames
+ * refresh; start: it begins the stream (key or intra-only). */
+static int vp9_ap_sizes(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs, unsigned int n,
+			const u32 *off, const u32 *size, u32 *sw, u32 *sh, bool *start)
+{
+	struct vp9_ap *ap = inst->ap;
+	u32 rw[8], rh[8], w, h;
+	struct vp9_peek pk;
+	unsigned int i, k;
+
+	*sw = *sh = 0;
+	*start = false;
+	for (k = 0; k < 8; k++) {
+		int idx = ap->ref_map[k];
+
+		rw[k] = idx >= 0 ? ap->buf[idx].w : 0;
+		rh[k] = idx >= 0 ? ap->buf[idx].h : 0;
+	}
+	for (i = 0; i < n; i++) {
+		if (vp9_cpu_peek(bs->va + off[i], size[i], &pk) || pk.show_existing)
+			continue;
+		/* A stream may also start on an intra-only frame. */
+		if (pk.key || (pk.intra_only && !ap->have_key))
+			*start = true;
+		else if (!ap->have_key && !*start)
+			continue;
+		w = pk.w;
+		h = pk.h;
+		if (pk.size_ref >= 0) {
+			w = rw[pk.ref_idx[pk.size_ref]];
+			h = rh[pk.ref_idx[pk.size_ref]];
+		}
+		if (!w || !h)
+			return -EINVAL;
+		for (k = 0; k < 8; k++)
+			if (pk.refresh & BIT(k)) {
+				rw[k] = w;
+				rh[k] = h;
+			}
+		if (pk.show) {
+			*sw = w;
+			*sh = h;
+		}
+	}
+	return 0;
+}
+
 static int vp9_ap_decode(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 			 struct vdec_fb *fb, bool *res_chg)
 {
 	struct vp9_ap *ap = inst->ap;
-	u32 off[8], size[8];
+	u32 off[8], size[8], w, h;
 	unsigned int n, i;
 	struct vp9_peek pk;
 	bool start;
@@ -2799,21 +2954,20 @@ static int vp9_ap_decode(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 		vp9_ap_flush(inst);
 		return 0;
 	}
+	ap->keep_refs = false;
 	n = vp9_ap_superframe(bs->va, bs->size, off, size);
-	for (i = 0; i < n; i++) {
-		if (vp9_cpu_peek(bs->va + off[i], size[i], &pk))
-			continue;
-		/* A stream may also start on an intra-only frame. */
-		start = pk.key || (pk.intra_only && !ap->have_key);
-		if (start && (pk.w != ap->pic_w || pk.h != ap->pic_h)) {
-			vp9_ap_set_pic_size(inst, pk.w, pk.h);
-			*res_chg = true;
-			vp9_ap_drop(inst, fb);
-			return 0;
-		}
-		if (start)
-			break;
+	ret = vp9_ap_sizes(inst, bs, n, off, size, &w, &h, &start);
+	if (!ret && (start || (ap->have_key && vp9_ap_raw)) && w &&
+	    (w != ap->pic_w || h != ap->pic_h)) {
+		/* the CAPTURE buffers follow the shown frame's size */
+		if (!start && vp9_ap_keep_refs(inst))
+			goto skip_resize;
+		vp9_ap_set_pic_size(inst, w, h);
+		*res_chg = true;
+		vp9_ap_drop(inst, fb);
+		return 0;
 	}
+skip_resize:
 	if (!fb)
 		return 0;
 
