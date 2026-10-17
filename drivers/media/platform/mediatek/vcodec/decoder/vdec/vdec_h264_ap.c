@@ -283,7 +283,16 @@ struct vdec_h264_ap_inst {
 #define AV_MV_OUT		0x20c
 #define AV_DIRECT		0x220
 
-#define W(base, off, v)		writel(v, inst->base + (off))
+static int h264_ap_wlog = -1;
+module_param(h264_ap_wlog, int, 0644);
+MODULE_PARM_DESC(h264_ap_wlog, "Log every register write while picture N is programmed");
+
+#define W(base, off, v)		do {						\
+	u32 __v = (v);								\
+	if (h264_ap_wlog >= 0 && inst->frm_cnt == h264_ap_wlog)		\
+		pr_info("XDW %s %03x %08x\n", #base, (u32)(off), __v);	\
+	writel(__v, inst->base + (off));					\
+} while (0)
 #define R(base, off)		readl(inst->base + (off))
 
 /* Bit reader over an RBSP held in memory: SPS and PPS. */
