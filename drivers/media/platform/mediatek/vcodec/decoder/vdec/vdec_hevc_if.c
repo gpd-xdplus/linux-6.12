@@ -938,13 +938,25 @@ static bool hevc_is_complete(struct vdec_hevc_inst *inst)
  * not that its reconstruction has reached memory. Waiting for the block to go
  * idle as well is what keeps the last CTB rows from coming back stale.
  */
+static bool hevc_irq_wait = true;
+module_param(hevc_irq_wait, bool, 0644);
+MODULE_PARM_DESC(hevc_irq_wait, "End a picture on the decode-done interrupt, then the CTB counter (0: counter only)");
+
+#define HEVC_IRQ_TIMEOUT_MS		200
+
 static bool hevc_wait_complete(struct vdec_hevc_inst *inst)
 {
-	unsigned int i, settle;
+	unsigned int i = 0, settle;
 	bool done = false;
 
+	/* The CTB counter reaches the last CTB before decode-done fires. */
+	if (hevc_irq_wait &&
+	    !mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
+					  HEVC_IRQ_TIMEOUT_MS, MTK_VDEC_CORE))
+		done = hevc_is_complete(inst);
+
 	/* Sleep in short steps: a busy wait here holds a core for the whole picture. */
-	for (i = 0; i < 1000; i++) {
+	for (; !done && i < 1000; i++) {
 		if (hevc_is_complete(inst)) {
 			done = true;
 			break;
@@ -2702,6 +2714,8 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	hevc_set_param_regs(inst);
 
 	readl(hev + HEVC_HEV_BS_WIN);
+	/* Pictures decoded without the wait leave the flag set. */
+	WRITE_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE], 0);
 	hevc_w(hev, HEVC_HEV_START, 0x00000001);
 
 	/*
