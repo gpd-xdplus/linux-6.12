@@ -106,10 +106,7 @@ static int stateful_decoder_cmd(struct file *file, void *priv, struct v4l2_decod
 			mtk_v4l2_vdec_dbg(1, ctx, "Output stream is off. No need to flush.");
 			return 0;
 		}
-		if (!vb2_is_streaming(dst_vq)) {
-			mtk_v4l2_vdec_dbg(1, ctx, "Capture stream is off. No need to flush.");
-			return 0;
-		}
+		/* the drain waits behind the bitstream until CAPTURE streams */
 		v4l2_m2m_buf_queue(ctx->m2m_ctx, &ctx->empty_flush_buf.vb);
 		v4l2_m2m_try_schedule(ctx->m2m_ctx);
 		break;
