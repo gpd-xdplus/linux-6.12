@@ -167,7 +167,7 @@ MODULE_PARM_DESC(vp8_enc_ap, "Encode VP8 from the AP; 0 uses the VPU (new sessio
  * vendor microcode: each frame it hands the q index the AP leaves in VENC
  * 0x050[6:0] to the core (port 27) and acknowledges the four events.
  */
-static int vp8_enc_rcprog = 1;
+static int vp8_enc_rcprog = 2;
 module_param(vp8_enc_rcprog, int, 0644);
 MODULE_PARM_DESC(vp8_enc_rcprog, "VP8 rate-control engine program: 2 ours with RD ports, 1 ours q only, 0 the vendor microcode");
 
