@@ -348,6 +348,26 @@ static bool vp8_enc_regdump;
 module_param(vp8_enc_regdump, bool, 0644);
 MODULE_PARM_DESC(vp8_enc_regdump, "Log VENC_LT 0x000-0x0fc once a frame is programmed");
 
+static int vp8_enc_probdump = -1;
+module_param(vp8_enc_probdump, int, 0644);
+MODULE_PARM_DESC(vp8_enc_probdump, "Log the non-zero rows of the probability buffer after frame N");
+
+static void vp8_enc_dump_prob(struct venc_vp8_inst *inst)
+{
+	const u8 *b = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_PROB_BUF].va;
+	size_t sz = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_PROB_BUF].size, o;
+	int n = 0;
+
+	if (!b)
+		return;
+	for (o = 0; o + 32 <= sz && n < 400; o += 32) {
+		if (!memchr_inv(b + o, 0, 32))
+			continue;
+		pr_info("XDVP8P f%u %05zx: %32phN\n", inst->frm_cnt, o, b + o);
+		n++;
+	}
+}
+
 static void vp8_enc_dump_regs(struct venc_vp8_inst *inst)
 {
 	int i;
@@ -908,6 +928,8 @@ static int vp8_enc_encode_frame(struct venc_vp8_inst *inst,
 		return -EIO;
 	}
 
+	if (vp8_enc_probdump == inst->frm_cnt)
+		vp8_enc_dump_prob(inst);
 	if (vp8_enc_compose_one_frame(inst, bs_buf, bs_size)) {
 		mtk_venc_err(inst->ctx, "vp8_enc_compose_one_frame failed");
 		return -EINVAL;
