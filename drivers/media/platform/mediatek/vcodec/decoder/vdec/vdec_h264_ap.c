@@ -993,9 +993,12 @@ static int h264_free_slot(struct vdec_h264_ap_inst *inst)
 {
 	int i;
 
-	for (i = 0; i < H264_DPB; i++)
-		if (!inst->dpb[i].used)
-			return i;
+	do {
+		for (i = 0; i < H264_DPB; i++)
+			if (!inst->dpb[i].used)
+				return i;
+		/* C.4.5.3: no empty frame buffer, so output frames until one frees */
+	} while (h264_bump(inst));
 	/* full of references: lose the oldest short-term one */
 	for (i = 0; i < H264_DPB; i++)
 		if (!inst->dpb[i].output && inst->dpb[i].fref[0] != REF_LONG &&
@@ -1562,21 +1565,22 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 	if (k == 2)
 		W(av, AV_DIRECT, R(av, AV_DIRECT) | 0x20);
 	if (h264_ap_trace) {
-		char buf[3][96];
-
 		for (l = 0; l < 3; l++) {
+			char buf[400];
 			int o = 0;
 
-			buf[l][0] = 0;
-			for (i = 0; i < inst->nlist[l] && i < 8; i++) {
-				int e = inst->list[l][i];
+			buf[0] = 0;
+			for (i = 0; i < inst->nlist[l] && i < 32; i++) {
+				int e = inst->list[l][i], sl = ENT_SLOT(e);
+				struct h264_pic *pp = &inst->dpb[sl];
 
-				o += scnprintf(buf[l] + o, sizeof(buf[l]) - o, " %d%s/%d",
-					       ENT_SLOT(e), field ? (ENT_PAR(e) ? "b" : "t") : "",
-					       h264_sort_poc(inst, ENT_SLOT(e), REF_SHORT));
+				o += scnprintf(buf + o, sizeof(buf) - o, " %d%s:f%u%s%u", sl,
+					       field ? (ENT_PAR(e) ? "b" : "t") : "", pp->frame_num,
+					       pp->fref[ENT_PAR(e)] == REF_LONG ? "L" : "n",
+					       h264_picnum(inst, sl, ENT_PAR(e)) & 0x7ffff);
 			}
+			pr_info("XDH264D list%u cur %d:%s\n", l, inst->cur, buf);
 		}
-		pr_info("XDH264D lists P:%s B0:%s B1:%s\n", buf[0], buf[1], buf[2]);
 	}
 }
 
@@ -1913,10 +1917,10 @@ static void h264_finish(struct vdec_h264_ap_inst *inst)
 	if (!inst->active)
 		return;
 	inst->active = false;
-	if (sh->idr) {
+	if (sh->idr || sh->mmco5) {
 		/* C.4.4: what came before is output first, or dropped */
 		for (i = 0; i < H264_DPB; i++)
-			if (i != inst->cur && sh->no_output_of_prior_pics)
+			if (i != inst->cur && sh->idr && sh->no_output_of_prior_pics)
 				inst->dpb[i].output = false;
 		h264_bump_all(inst);
 	}
