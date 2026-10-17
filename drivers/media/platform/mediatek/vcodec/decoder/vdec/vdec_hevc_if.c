@@ -28,7 +28,9 @@
 #include <linux/delay.h>
 #include <linux/regmap.h>
 #include <linux/module.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 
 #include "../vdec_drv_if.h"
 #include "../mtk_vcodec_dec.h"
@@ -417,6 +419,8 @@ struct vdec_hevc_hdr {
 
 struct vdec_hevc_inst {
 	struct vdec_hevc_hw_reg_base reg_base;
+	u8 *scan;		/* cached copy of the source the parser reads */
+	size_t scan_size;
 	struct vdec_pic_info pic_info;
 	struct mtk_vcodec_dec_ctx *ctx;
 	struct vdec_hevc_hdr hdr;
@@ -1065,6 +1069,9 @@ static void vdec_hevc_free_bufs(struct vdec_hevc_inst *inst)
 	int i;
 
 	mtk_vcodec_mem_free(inst->ctx, &inst->bs_buf);
+	kvfree(inst->scan);
+	inst->scan = NULL;
+	inst->scan_size = 0;
 	for (i = 0; i < HEVC_DPB_CNT; i++)
 		mtk_vcodec_mem_free(inst->ctx, &inst->mv_buf[i]);
 
@@ -1093,7 +1100,18 @@ static int hevc_stage_bitstream(struct vdec_hevc_inst *inst,
 			return ret;
 	}
 
-	memcpy(inst->bs_buf.va, bs->va, bs->size);
+	/* Both buffers are mapped uncached: parse a cached copy. */
+	if (inst->scan_size < bs->size) {
+		kvfree(inst->scan);
+		inst->scan_size = ALIGN(bs->size, SZ_64K);
+		inst->scan = kvmalloc(inst->scan_size, GFP_KERNEL);
+		if (!inst->scan) {
+			inst->scan_size = 0;
+			return -ENOMEM;
+		}
+	}
+	memcpy(inst->scan, bs->va, bs->size);
+	memcpy(inst->bs_buf.va, inst->scan, bs->size);
 	memset(inst->bs_buf.va + bs->size, 0,
 	       inst->bs_buf.size - bs->size);
 
@@ -2034,7 +2052,7 @@ static int hevc_activate(struct vdec_hevc_inst *inst, const u8 *nal, unsigned in
 static int hevc_parse_headers(struct vdec_hevc_inst *inst,
 			      struct mtk_vcodec_mem *bs)
 {
-	const u8 *buf = inst->bs_buf.va;
+	const u8 *buf = inst->scan;
 	unsigned int size = bs->size;
 	unsigned int i, nal_start = 0;
 	int ret;
