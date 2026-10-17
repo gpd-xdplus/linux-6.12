@@ -33,6 +33,8 @@ static const struct {
 	{ "HWQ", VDEC_HWQ, 0x800, 0 },
 	{ "HWB", VDEC_HWB, 0x800, 0x100 },
 	{ "HWG", VDEC_HWG, 0x400, 0x100 },
+	/* AD's H.264 state words; 0x228 and up are trigger and parse ports */
+	{ "ADH", VDEC_AD, 0x228, 0x84 },
 };
 
 bool vdec_regdump_due(void)
@@ -42,7 +44,7 @@ bool vdec_regdump_due(void)
 
 void vdec_regdump_all(struct mtk_vcodec_dec_ctx *ctx, const char *tag)
 {
-	vdec_regdump_some(ctx, tag, ~0U);
+	vdec_regdump_some(ctx, tag, ~0U & ~BIT(11));
 }
 
 /* Windows by bit, in table order; a block in another codec's mode can hang the bus. */
