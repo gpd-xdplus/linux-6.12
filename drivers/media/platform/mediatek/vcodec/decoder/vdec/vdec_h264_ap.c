@@ -142,6 +142,19 @@ struct h264_pic {
 	s32 poc;
 };
 
+/* The fields 7.4.1.2.4 compares to find the first slice of a new picture. */
+struct h264_peek {
+	u32 first_mb;
+	u32 type;
+	u32 pps_id;
+	u32 frame_num;
+	u32 nal_ref_idc;
+	bool idr;
+	u32 idr_pic_id;
+	u32 poc_lsb;
+	s32 delta[3];
+};
+
 struct vdec_h264_ap_inst {
 	struct mtk_vcodec_dec_ctx *ctx;
 	void __iomem *misc, *ld, *top, *cm, *ad, *av, *pp;
@@ -156,6 +169,12 @@ struct vdec_h264_ap_inst {
 	struct mtk_vcodec_mem pred;
 	struct mtk_vcodec_mem bs;
 	bool bufs_valid;
+	/* the picture being gathered: its slices staged in bs, its capture buffer */
+	u32 au_len;
+	u32 au_slices;
+	u32 au_count;
+	struct vdec_fb *au_fb;
+	struct h264_peek au_first;
 	/* the picture being decoded */
 	int cur;
 	bool active;
@@ -1640,84 +1659,133 @@ static int h264_start_picture(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb
 	return 0;
 }
 
-static void h264_stage(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n)
+static int h264_peek(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n, struct h264_peek *pk)
 {
-	u8 *b = inst->bs.va;
+	struct h264_rbsp r = { nal + 1, n - 1, 0, 0 };
+	const struct h264_sps *s;
+	const struct h264_pps *p;
 
-	/* start code, the NAL, an access unit delimiter, then zeros */
-	b[0] = 0;
-	b[1] = 0;
-	b[2] = 1;
-	memcpy(b + 3, nal, n);
-	b[3 + n] = 0;
-	b[4 + n] = 0;
-	b[5 + n] = 1;
-	b[6 + n] = 9;
-	memset(b + 7 + n, 0, min_t(size_t, H264_BS_SLACK, inst->bs.size - 7 - n));
+	memset(pk, 0, sizeof(*pk));
+	pk->nal_ref_idc = (nal[0] >> 5) & 3;
+	pk->idr = (nal[0] & 0x1f) == 5;
+	pk->first_mb = rb_ue(&r);
+	pk->type = rb_ue(&r) % 5;
+	pk->pps_id = rb_ue(&r);
+	if (pk->pps_id >= H264_MAX_PPS || !inst->pps[pk->pps_id].valid)
+		return -EINVAL;
+	p = &inst->pps[pk->pps_id];
+	s = &inst->sps[p->sps_id];
+	if (!s->valid)
+		return -EINVAL;
+	pk->frame_num = rb_u(&r, s->log2_max_frame_num);
+	if (!s->frame_mbs_only && rb_u(&r, 1))
+		return -EOPNOTSUPP;
+	if (pk->idr)
+		pk->idr_pic_id = rb_ue(&r);
+	if (s->poc_type == 0) {
+		pk->poc_lsb = rb_u(&r, s->log2_max_poc_lsb);
+		if (p->bottom_field_pic_order)
+			pk->delta[0] = rb_se(&r);
+	} else if (s->poc_type == 1 && !s->delta_pic_order_always_zero) {
+		pk->delta[1] = rb_se(&r);
+		if (p->bottom_field_pic_order)
+			pk->delta[2] = rb_se(&r);
+	}
+	return 0;
 }
 
-static int h264_slice(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n,
-		      struct vdec_fb **fb)
+static bool h264_new_picture(const struct h264_peek *a, const struct h264_peek *b)
+{
+	return !b->first_mb || a->frame_num != b->frame_num || a->pps_id != b->pps_id ||
+	       !a->nal_ref_idc != !b->nal_ref_idc || a->idr != b->idr ||
+	       (a->idr && a->idr_pic_id != b->idr_pic_id) || a->poc_lsb != b->poc_lsb ||
+	       memcmp(a->delta, b->delta, sizeof(a->delta));
+}
+
+/* Append a slice to the picture being gathered: start code, then the NAL. */
+static int h264_gather(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n)
+{
+	size_t need = inst->au_len + 3 + n + 4 + H264_BS_SLACK;
+
+	if (need > inst->bs.size) {
+		struct mtk_vcodec_mem old = inst->bs;
+		int ret;
+
+		inst->bs.va = NULL;
+		inst->bs.size = max_t(size_t, ALIGN(need * 2, 4096), H264_BS_MIN);
+		ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->bs);
+		if (ret) {
+			inst->bs = old;
+			return ret;
+		}
+		if (old.va) {
+			memcpy(inst->bs.va, old.va, inst->au_len);
+			mtk_vcodec_mem_free(inst->ctx, &old);
+		}
+	}
+	memcpy(inst->bs.va + inst->au_len, "\0\0\1", 3);
+	memcpy(inst->bs.va + inst->au_len + 3, nal, n);
+	inst->au_len += 3 + n;
+	inst->au_slices++;
+	return 0;
+}
+
+/*
+ * One hardware run for the whole picture, as the vendor decodes: the CPU
+ * reads the first slice header, the AVC VLD the ones after it. An access
+ * unit delimiter after the last slice ends the picture.
+ */
+static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 {
 	struct h264_slice *sh = &inst->sh;
-	bool first, done;
-	u32 hdr;
+	struct vdec_fb *fb = inst->au_fb;
+	u32 len = inst->au_len, hdr;
+	bool done;
 	int ret, tries;
 
-	if (n + 7 + H264_BS_SLACK > inst->bs.size) {
-		if (inst->bs.va)
-			mtk_vcodec_mem_free(inst->ctx, &inst->bs);
-		inst->bs.size = max_t(size_t, ALIGN(n + 7 + H264_BS_SLACK, 4096), H264_BS_MIN);
-		ret = mtk_vcodec_mem_alloc(inst->ctx, &inst->bs);
-		if (ret)
-			return ret;
-	}
-	h264_stage(inst, nal, n);
+	if (!inst->au_slices)
+		return 0;
+	inst->au_fb = NULL;
+	inst->au_slices = 0;
+	inst->au_len = 0;
+	memcpy(inst->bs.va + len, "\0\0\1\x09", 4);
+	memset(inst->bs.va + len + 4, 0, H264_BS_SLACK);
 
 	for (tries = 0; tries < 5; tries++) {
 		h264_hw_reset(inst);
-		ret = h264_init_bs(inst, n + 7);
+		ret = h264_init_bs(inst, len + 4);
 		if (!ret)
 			break;
 	}
 	if (ret)
-		return ret;
+		goto drop;
 	hdr = hw_u(inst, 32);
 	if ((hdr & ~0xffU) != 0x100) {
-		mtk_vdec_err(inst->ctx, "H.264 slice: reader at %08x, not a start code (%*ph)",
-			     hdr, 8, nal);
-		return -EINVAL;
+		mtk_vdec_err(inst->ctx, "H.264: reader at %08x, not a start code", hdr);
+		ret = -EINVAL;
+		goto drop;
 	}
 	sh->nal_ref_idc = (hdr >> 5) & 3;
 	sh->idr = (hdr & 0x1f) == 5;
-
 	ret = h264_parse_slice_head(inst);
 	if (ret) {
 		mtk_vdec_err(inst->ctx, "H.264 slice header: %d (mb %u type %u pps %u)", ret,
 			     sh->first_mb, sh->slice_type, sh->pps_id);
-		return ret;
+		goto drop;
 	}
-	if (!inst->bufs_valid)
-		return -EINVAL;
-	first = sh->first_mb == 0 || !inst->active;
-	if (first) {
-		h264_finish(inst);
-		if (!inst->have_start && sh->type != H264_I)
-			return -EAGAIN;		/* wait for an intra picture */
-		inst->have_start = true;
-		if (!*fb)
-			return -ENOBUFS;
-		ret = h264_start_picture(inst, *fb);
-		if (ret)
-			return ret;
-		*fb = NULL;
-		/* ref marking reads the first slice's commands */
-		sh->nmmco = 0;
-		sh->adaptive = false;
-		sh->mmco5 = false;
-		sh->no_output_of_prior_pics = false;
-		sh->long_term_reference = false;
+	if (!inst->have_start && sh->type != H264_I) {
+		ret = 0;	/* wait for an intra picture */
+		goto drop;
 	}
+	inst->have_start = true;
+	sh->nmmco = 0;
+	sh->adaptive = false;
+	sh->mmco5 = false;
+	sh->no_output_of_prior_pics = false;
+	sh->long_term_reference = false;
+	ret = h264_start_picture(inst, fb);
+	if (ret)
+		goto drop;
 	h264_frame_num_wrap(inst, sh->frame_num);
 	h264_init_lists(inst);
 	h264_set_lists(inst);
@@ -1727,42 +1795,44 @@ static int h264_slice(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n,
 	if (inst->act_sps->scaling_present || inst->act_pps->scaling_present)
 		h264_set_scaling(inst);
 	h264_set_headers(inst);
-	ret = h264_parse_slice_tail(inst, first);
-	if (ret)
-		return ret;
+	ret = h264_parse_slice_tail(inst, true);
+	if (ret) {
+		mtk_vdec_err(inst->ctx, "H.264 slice header tail: %d", ret);
+		/* the frame store is taken: decode what we can */
+	}
 	if (h264_ap_trace)
-		pr_info("XDH264D pic %u mb %u type %u ref %u frame_num %u poc %d/%d slot %d qp %d\n",
-			inst->frm_cnt, sh->first_mb, sh->slice_type, sh->nal_ref_idc,
+		pr_info("XDH264D pic %u slices %u type %u ref %u frame_num %u poc %d/%d slot %d qp %d\n",
+			inst->frm_cnt, inst->au_count, sh->slice_type, sh->nal_ref_idc,
 			sh->frame_num, inst->dpb[inst->cur].top, inst->dpb[inst->cur].bot,
 			inst->cur, 26 + inst->act_pps->pic_init_qp_minus26 + sh->qp_delta);
 	h264_dec_start(inst);
 	done = h264_wait(inst);
 	if (vdec_regdump_due()) {
-		struct vdec_fb *o = inst->dpb[inst->cur].fb;
-
-		pr_info("vdecdump h264ap pic %u mb %u y %llx c %llx mv %llx pred %llx\n",
-			inst->frm_cnt, sh->first_mb, (u64)o->base_y.dma_addr,
-			(u64)o->base_c.dma_addr, (u64)inst->mv[inst->cur].dma_addr,
-			(u64)inst->pred.dma_addr);
+		pr_info("vdecdump h264ap pic %u y %llx c %llx mv %llx pred %llx done %u\n",
+			inst->frm_cnt, (u64)fb->base_y.dma_addr, (u64)fb->base_c.dma_addr,
+			(u64)inst->mv[inst->cur].dma_addr, (u64)inst->pred.dma_addr, done);
 		vdec_regdump_some(inst->ctx, "h264ap", 0x6f | BIT(11));
 	}
-	if (done)
-		h264_finish(inst);
+	h264_finish(inst);
 	return 0;
+drop:
+	h264_push_free(inst, fb);
+	return ret;
 }
 
 static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_fb *fb,
 			       bool *res_chg)
 {
 	struct vdec_h264_ap_inst *inst = h;
+	struct h264_peek pk;
 	const u8 *p;
 	u32 n, i, start, end;
 	int ret = 0;
 
 	*res_chg = false;
 	if (!bs) {
-		/* flush: the picture in flight, then everything held */
-		h264_finish(inst);
+		/* flush: the picture gathered, then everything held */
+		h264_decode_au(inst);
 		h264_bump_all(inst);
 		for (i = 0; i < H264_DPB; i++) {
 			inst->dpb[i].ref = REF_NONE;
@@ -1790,25 +1860,49 @@ static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_f
 		if (end + 3 > n)
 			end = n;
 		i = end;
-		if (end <= start)
+		if (end <= start + 1)
 			continue;
 		type = p[start] & 0x1f;
+		if (type == 1 || type == 5) {
+			ret = h264_peek(inst, p + start, end - start, &pk);
+			if (ret) {
+				mtk_vdec_err(inst->ctx, "H.264 slice: %d", ret);
+				continue;
+			}
+			if (inst->au_slices && h264_new_picture(&inst->au_first, &pk))
+				h264_decode_au(inst);
+			if (!inst->au_slices) {
+				if (!fb || !inst->bufs_valid)
+					continue;
+				inst->au_fb = fb;
+				inst->au_first = pk;
+				inst->au_count = 0;
+				fb = NULL;
+			}
+			inst->au_count++;
+			ret = h264_gather(inst, p + start, end - start);
+			if (ret)
+				goto out;
+			continue;
+		}
+		/* any other NAL ends the picture being gathered */
+		if (type >= 6 && type <= 18)
+			h264_decode_au(inst);
 		switch (type) {
 		case 7: {
-			const struct h264_sps *old;
+			const struct h264_sps *s;
 			u32 id;
 
 			ret = h264_parse_sps(inst, p + start + 1, end - start - 1, &id);
 			if (ret)
 				goto out;
 			/* a new size takes new capture buffers */
-			old = &inst->sps[id];
-			if (!inst->bufs_valid || old->mb_w * 16 != inst->pic.buf_w ||
-			    ALIGN(h264_frame_h(old), 32) != inst->pic.buf_h ||
-			    old->mb_w * 16 - old->crop[0] - old->crop[1] != inst->pic.pic_w ||
-			    h264_frame_h(old) - old->crop[2] - old->crop[3] != inst->pic.pic_h) {
-				h264_finish(inst);
-				ret = h264_set_geometry(inst, old);
+			s = &inst->sps[id];
+			if (!inst->bufs_valid || s->mb_w * 16 != inst->pic.buf_w ||
+			    ALIGN(h264_frame_h(s), 32) != inst->pic.buf_h ||
+			    s->mb_w * 16 - s->crop[0] - s->crop[1] != inst->pic.pic_w ||
+			    h264_frame_h(s) - s->crop[2] - s->crop[3] != inst->pic.pic_h) {
+				ret = h264_set_geometry(inst, s);
 				if (ret)
 					goto out;
 				*res_chg = true;
@@ -1821,22 +1915,6 @@ static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_f
 			ret = h264_parse_pps(inst, p + start + 1, end - start - 1);
 			if (ret)
 				goto out;
-			break;
-		case 1:
-		case 5:
-			ret = h264_slice(inst, p + start, end - start, &fb);
-			if (ret == -EAGAIN) {
-				ret = 0;
-				break;
-			}
-			if (ret) {
-				mtk_vdec_err(inst->ctx, "H.264 slice: error %d", ret);
-				goto out;
-			}
-			break;
-		case 10:
-		case 11:
-			h264_finish(inst);
 			break;
 		default:
 			break;
