@@ -12,15 +12,18 @@
  * hardware parses ref_pic_list_modification and pred_weight_table itself.
  *
  * Parameter sets, POC, reference marking, list initialisation and output
- * order are done here, per ITU-T H.264 8.2 and C.4. Frame pictures only
- * (progressive and MBAFF); field pictures are refused.
+ * order are done here, per ITU-T H.264 8.2 and C.4. Frames, MBAFF and field
+ * pictures; FMO and SP/SI are refused.
  */
 
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/scatterlist.h>
 #include <linux/sort.h>
+#include <linux/vmalloc.h>
 
 #include "../vdec_drv_if.h"
 #include "../mtk_vcodec_dec.h"
@@ -37,6 +40,7 @@ module_param(h264_ap_trace, bool, 0644);
 MODULE_PARM_DESC(h264_ap_trace, "Log each AP-decoded H.264 slice and the reference lists");
 
 #define H264_DPB		17	/* 16 references plus the picture being decoded */
+#define H264_FMAP		48
 #define H264_MAX_SPS		32
 #define H264_MAX_PPS		256
 #define H264_MAX_LIST		32
@@ -172,6 +176,20 @@ struct vdec_h264_ap_inst {
 	struct h264_slice sh;
 	struct h264_pic dpb[H264_DPB];
 	struct mtk_vcodec_mem mv[H264_DPB];
+	/*
+	 * Streams that may hold field pictures are decoded raw, and each capture
+	 * buffer's planes are mapped back to back: in field mode the core takes
+	 * every picture's chroma at its luma address plus one offset (MC 0x55c).
+	 */
+	bool raw;
+	struct h264_fmap {
+		struct device *dev;
+		struct page *pg[4];
+		dma_addr_t y, c, base;
+		u32 off;
+		struct sg_table sgt;
+	} fmap[H264_FMAP];
+	u32 nfmap;
 	struct mtk_vcodec_mem pred;
 	struct mtk_vcodec_mem bs;
 	bool bufs_valid;
@@ -684,6 +702,19 @@ static int h264_init_bs(struct vdec_h264_ap_inst *inst, u32 len)
 	return 0;
 }
 
+static void h264_fmap_reset(struct vdec_h264_ap_inst *inst)
+{
+	u32 i;
+
+	for (i = 0; i < inst->nfmap; i++) {
+		struct h264_fmap *f = &inst->fmap[i];
+
+		dma_unmap_sgtable(f->dev, &f->sgt, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+		sg_free_table(&f->sgt);
+	}
+	inst->nfmap = 0;
+}
+
 static void h264_free_bufs(struct vdec_h264_ap_inst *inst)
 {
 	int i;
@@ -691,7 +722,100 @@ static void h264_free_bufs(struct vdec_h264_ap_inst *inst)
 	for (i = 0; i < H264_DPB; i++)
 		if (inst->mv[i].va)
 			mtk_vcodec_mem_free(inst->ctx, &inst->mv[i]);
+	h264_fmap_reset(inst);
 	inst->bufs_valid = false;
+}
+
+static struct page *h264_va_page(void *va)
+{
+	return is_vmalloc_addr(va) ? vmalloc_to_page(va) : virt_to_page(va);
+}
+
+/* One IOVA range over a buffer's luma then chroma pages; false if it cannot be made. */
+static bool h264_fmap_make(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb,
+			   struct h264_fmap *f)
+{
+	struct vb2_buffer *vb = &container_of(fb, struct mtk_video_dec_buf,
+					      frame_buffer)->m2m_buf.vb.vb2_buf;
+	struct mtk_vcodec_mem *m[2] = { &fb->base_y, &fb->base_c };
+	struct sg_table pl[2] = { };
+	struct scatterlist *d, *sg;
+	u32 p, n = 0, i;
+	bool ok = false;
+
+	f->dev = vb->vb2_queue->alloc_devs[0] ?: vb->vb2_queue->dev;
+	for (p = 0; p < 2; p++) {
+		if (dma_get_sgtable(f->dev, &pl[p], m[p]->va, m[p]->dma_addr,
+				    PAGE_ALIGN(m[p]->size)))
+			goto out;
+		n += pl[p].orig_nents;
+	}
+	if (sg_alloc_table(&f->sgt, n, GFP_KERNEL))
+		goto out;
+	d = f->sgt.sgl;
+	f->off = 0;
+	for (p = 0; p < 2; p++)
+		for_each_sgtable_sg(&pl[p], sg, i) {
+			sg_set_page(d, sg_page(sg), sg->length, sg->offset);
+			if (!p)
+				f->off += sg->length;
+			d = sg_next(d);
+		}
+	if (dma_map_sgtable(f->dev, &f->sgt, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC)) {
+		sg_free_table(&f->sgt);
+		goto out;
+	}
+	/* the range must be one stretch for a constant chroma offset */
+	if (f->sgt.nents != 1 || sg_dma_len(f->sgt.sgl) < f->off + PAGE_ALIGN(m[1]->size)) {
+		dma_unmap_sgtable(f->dev, &f->sgt, DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+		sg_free_table(&f->sgt);
+		goto out;
+	}
+	f->base = sg_dma_address(f->sgt.sgl);
+	ok = true;
+out:
+	for (p = 0; p < 2; p++)
+		sg_free_table(&pl[p]);
+	return ok;
+}
+
+/* The luma and chroma addresses the core is given for a frame buffer. */
+static void h264_fb_addr(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb, u32 *y, u32 *c)
+{
+	struct mtk_vcodec_mem *m[2] = { &fb->base_y, &fb->base_c };
+	struct page *pg[4];
+	struct h264_fmap *f;
+	u32 i;
+
+	*y = fb->base_y.dma_addr;
+	*c = fb->base_c.dma_addr;
+	if (!inst->raw || !m[0]->va || !m[1]->va)
+		return;
+	for (i = 0; i < 2; i++) {
+		pg[2 * i] = h264_va_page(m[i]->va);
+		pg[2 * i + 1] = h264_va_page(m[i]->va + PAGE_ALIGN(m[i]->size) - PAGE_SIZE);
+	}
+	for (i = 0; i < inst->nfmap; i++) {
+		f = &inst->fmap[i];
+		if (f->y == *y && f->c == *c && !memcmp(f->pg, pg, sizeof(pg)))
+			goto found;
+	}
+	if (inst->nfmap == H264_FMAP)
+		h264_fmap_reset(inst);
+	f = &inst->fmap[inst->nfmap];
+	if (!h264_fmap_make(inst, fb, f)) {
+		mtk_vdec_err(inst->ctx, "H.264: no combined mapping for a field-capable buffer");
+		return;
+	}
+	f->y = *y;
+	f->c = *c;
+	memcpy(f->pg, pg, sizeof(pg));
+	inst->nfmap++;
+found:
+	if (inst->nfmap > 1 && f->off != inst->fmap[0].off)
+		mtk_vdec_err(inst->ctx, "H.264: luma sizes differ between buffers");
+	*y = f->base;
+	*c = f->base + f->off;
 }
 
 static u32 h264_frame_h(const struct h264_sps *s)
@@ -1363,12 +1487,14 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 	bool field = inst->sh.field;
 	struct vdec_fb *cur = inst->dpb[inst->cur].fb;
 	struct vdec_fb *fill = inst->fill ? inst->fill : cur;
+	u32 fy, fc, ry, rc;
 	u32 mv_cur = inst->mv[inst->cur].dma_addr >> 4, k = inst->act_sps->direct_8x8 ? 2 : 4;
 	u32 max_pic = 1U << inst->act_sps->log2_max_frame_num;
 	u32 ufo[3] = { 0 }, bot[3] = { 0 }, v, i, l;
 
-	W(cm, 0xa60, 0x10);
-	W(cm, 0xb48, 1);
+	/* raw references: the UFO reader stalls the core on them */
+	W(cm, 0xa60, inst->raw ? 0 : 0x10);
+	W(cm, 0xb48, !inst->raw);
 	W(cm, 0x564, 0);
 	W(ad, AD_LIST_RST, 1);
 	readl_poll_timeout_atomic(inst->ad + AD_LIST_RST, v, !(v & 1), 0, 1000);
@@ -1377,10 +1503,11 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 	W(cm, 0x568, 0);
 	W(cm, 0x56c, 0);
 
+	h264_fb_addr(inst, fill, &fy, &fc);
 	for (l = 0; l < 3; l++) {
 		for (i = 0; i < H264_MAX_LIST; i++) {
-			W(cm, y_reg[l] + 4 * i, fill->base_y.dma_addr);
-			W(cm, y_reg[l] + CM_REF_C_OFF + 4 * i, fill->base_c.dma_addr);
+			W(cm, y_reg[l] + 4 * i, fy);
+			W(cm, y_reg[l] + CM_REF_C_OFF + 4 * i, fc);
 			W(ad, pn_reg[l] + 4 * i, H264_NO_REF);
 		}
 		for (i = 0; i < 32; i++)
@@ -1397,8 +1524,9 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 			u32 par = ENT_PAR(e), mv = inst->mv[s].dma_addr >> 4;
 			struct vdec_fb *fb = h264_ref_fb(inst, s);
 
-			W(cm, y_reg[l] + 4 * i, fb->base_y.dma_addr);
-			W(cm, y_reg[l] + CM_REF_C_OFF + 4 * i, fb->base_c.dma_addr);
+			h264_fb_addr(inst, fb, &ry, &rc);
+			W(cm, y_reg[l] + 4 * i, ry);
+			W(cm, y_reg[l] + CM_REF_C_OFF + 4 * i, rc);
 			W(ad, pn_reg[l] + 4 * i, h264_picnum(inst, s, par));
 			if (field) {
 				W(av, av_reg[l] + 4 * i, h264_mv_word(inst, s, par, false, l > 0));
@@ -1414,7 +1542,7 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 				}
 			}
 			/* only pictures written as frames are compressed */
-			if (!inst->dpb[s].field_coded)
+			if (!inst->raw && !inst->dpb[s].field_coded)
 				ufo[l] |= BIT(i);
 		}
 	}
@@ -1536,11 +1664,12 @@ static int h264_parse_slice_head(struct vdec_h264_ap_inst *inst)
 	sh->delta_poc[0] = sh->delta_poc[1] = 0;
 	if (s->poc_type == 0) {
 		sh->poc_lsb = hw_u(inst, s->log2_max_poc_lsb);
-		if (p->bottom_field_pic_order)
+		/* 7.3.3: the bottom deltas are coded for frame pictures only */
+		if (p->bottom_field_pic_order && !sh->field)
 			sh->delta_poc_bottom = hw_se(inst);
 	} else if (s->poc_type == 1 && !s->delta_pic_order_always_zero) {
 		sh->delta_poc[0] = hw_se(inst);
-		if (p->bottom_field_pic_order)
+		if (p->bottom_field_pic_order && !sh->field)
 			sh->delta_poc[1] = hw_se(inst);
 	}
 	if (p->redundant_pic_cnt && hw_ue(inst))
@@ -1647,12 +1776,13 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 	const struct h264_sps *s = inst->act_sps;
 	struct h264_slice *sh = &inst->sh;
 	struct vdec_fb *fb = inst->dpb[inst->cur].fb;
-	u32 y = fb->base_y.dma_addr, c = fb->base_c.dma_addr;
+	u32 y, c;
 	u32 w = s->mb_w * 16, h = h264_frame_h(s), mbw = s->mb_w;
 	u32 mbh = (sh->field ? h / 2 : h) / 16, k = s->direct_8x8 ? 2 : 4;
 	u32 ylen = ALIGN(w, 64) * ALIGN(h, 64), v, i;
 	u32 mv_lo = U32_MAX, mv_hi = 0;
 
+	h264_fb_addr(inst, fb, &y, &c);
 	W(misc, 0x004, 3);
 	W(cm, 0x090, 4);
 	W(top, 0x058, 0xffffffff);
@@ -1664,14 +1794,15 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 	W(cm, 0x220, 1);
 	/* compressed MT21C: each plane's length table after 64x64-padded planes */
 	W(cm, 0xaf0, (mbw - 1) << 16 | (DIV_ROUND_UP(inst->pic.pic_h, 16) - 1));
-	/* frames are written compressed, fields raw */
-	if (!sh->field)
+	if (!inst->raw)
 		W(cm, 0xa60, R(cm, 0xa60) | 1);
 	W(cm, 0xae8, y + ylen);
 	W(cm, 0xaec, c + ylen / 2);
 	W(cm, 0xce4, ylen);
 	W(cm, 0xce8, ylen / 2);
 	W(cm, 0xb5c, !sh->field);
+	if (inst->raw)
+		W(cm, 0x55c, c - y);
 	W(cm, 0x224, y >> 9);
 	W(cm, 0x228, c >> 8);
 	W(cm, 0x250, 1);
@@ -1825,7 +1956,7 @@ static void h264_finish(struct vdec_h264_ap_inst *inst)
 	inst->prev_mmco5 = sh->mmco5;
 	inst->prev_frame_num = sh->mmco5 ? 0 : sh->frame_num;
 	inst->prev_frame_num_offset = sh->mmco5 ? 0 : inst->frame_num_offset;
-	if (cur->field_coded)
+	if (cur->field_coded || inst->raw)
 		h264_ufo_raw(inst, cur->fb);
 	cur->output = true;
 	inst->fill = cur->fb;
@@ -2067,6 +2198,7 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 		goto drop;
 	}
 	inst->have_start = true;
+	inst->raw = !inst->act_sps->frame_mbs_only;
 	sh->nmmco = 0;
 	sh->adaptive = false;
 	sh->mmco5 = false;
@@ -2095,10 +2227,12 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 		/* the frame store is taken: decode what we can */
 	}
 	if (h264_ap_trace)
-		pr_info("XDH264D pic %u slices %u type %u ref %u frame_num %u poc %d/%d slot %d qp %d\n",
+		pr_info("XDH264D pic %u slices %u type %u ref %u frame_num %u poc %d/%d slot %d qp %d y %pad c %pad\n",
 			inst->frm_cnt, inst->au_count, sh->slice_type, sh->nal_ref_idc,
 			sh->frame_num, inst->dpb[inst->cur].top, inst->dpb[inst->cur].bot,
-			inst->cur, 26 + inst->act_pps->pic_init_qp_minus26 + sh->qp_delta);
+			inst->cur, 26 + inst->act_pps->pic_init_qp_minus26 + sh->qp_delta,
+			&inst->dpb[inst->cur].fb->base_y.dma_addr,
+			&inst->dpb[inst->cur].fb->base_c.dma_addr);
 	/*
 	 * Blocks the hardware never writes (a lost slice) keep stale length
 	 * tables, which can wedge the MDP's RDMA: start every table raw.
