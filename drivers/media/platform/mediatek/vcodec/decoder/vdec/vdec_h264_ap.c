@@ -169,6 +169,7 @@ struct vdec_h264_ap_inst {
 	struct mtk_vcodec_dec_ctx *ctx;
 	void __iomem *misc, *ld, *top, *cm, *ad, *av, *pp;
 	struct vdec_pic_info pic;
+	u32 crop_left, crop_top;	/* the visible rectangle's offset, with pic */
 	struct h264_sps *sps;
 	struct h264_pps *pps;
 	const struct h264_sps *act_sps;
@@ -844,6 +845,8 @@ static int h264_set_geometry(struct vdec_h264_ap_inst *inst, const struct h264_s
 
 	pic->pic_w = w - s->crop[0] - s->crop[1];
 	pic->pic_h = h - s->crop[2] - s->crop[3];
+	inst->crop_left = s->crop[0];
+	inst->crop_top = s->crop[2];
 	pic->buf_w = w;
 	pic->buf_h = ALIGN(h, 32);
 	pic->fb_sz[0] = y + ytab;
@@ -2411,10 +2414,9 @@ static int vdec_h264_ap_get_param(void *h, enum vdec_get_param_type type, void *
 		break;
 	case GET_PARAM_CROP_INFO: {
 		struct v4l2_rect *cr = out;
-		const struct h264_sps *s = inst->act_sps;
 
-		cr->left = s ? s->crop[0] : 0;
-		cr->top = s ? s->crop[2] : 0;
+		cr->left = inst->crop_left;
+		cr->top = inst->crop_top;
 		cr->width = inst->pic.pic_w;
 		cr->height = inst->pic.pic_h;
 		break;
