@@ -107,6 +107,8 @@ struct h264_slice {
 	u32 type;		/* slice_type % 5 */
 	u32 pps_id;
 	u32 frame_num;
+	bool field;
+	bool bottom;
 	u32 idr_pic_id;
 	u32 poc_lsb;
 	s32 delta_poc_bottom;
@@ -134,7 +136,9 @@ struct h264_pic {
 	u32 frame_num;
 	s32 frame_num_wrap;
 	u32 lt_idx;
-	u8 ref;
+	u8 fref[2];		/* top, bottom: REF_NONE, REF_SHORT or REF_LONG */
+	u8 decoded;		/* fields written: BIT(0) top, BIT(1) bottom */
+	bool field_coded;	/* written as field pictures, so uncompressed */
 	bool output;		/* still waiting to be output */
 	bool mbaff;
 	s32 top;
@@ -148,6 +152,8 @@ struct h264_peek {
 	u32 type;
 	u32 pps_id;
 	u32 frame_num;
+	bool field;
+	bool bottom;
 	u32 nal_ref_idc;
 	bool idr;
 	u32 idr_pic_id;
@@ -177,6 +183,8 @@ struct vdec_h264_ap_inst {
 	struct h264_peek au_first;
 	/* the picture being decoded */
 	int cur;
+	int pair;		/* a first field waiting for its second, or -1 */
+	bool second;		/* the picture is the second field of a pair */
 	bool active;
 	bool have_start;
 	u32 mbs_done;
@@ -192,14 +200,16 @@ struct vdec_h264_ap_inst {
 	s32 frame_num_offset;
 	int max_lt_idx;		/* -1: no long-term frame indices */
 	/* the lists as initialised, as slot indices */
-	int list[2][H264_MAX_LIST];
-	u32 nlist[2];
+	int list[3][H264_MAX_LIST];	/* P, B0, B1: ENT(slot, parity) */
+	u32 nlist[3];
 	/* output order: decoded frames not yet shown, then the display queue */
 	struct vdec_fb *disp_q[2 * H264_DPB];
 	unsigned int disp_head, disp_tail;
 	struct vdec_fb *free_q[4 * H264_DPB];
 	unsigned int free_head, free_tail;
 	u32 frm_cnt;
+	u32 t_prog;
+	u32 t_hw;
 };
 
 /* Registers by window. */
@@ -745,23 +755,33 @@ static void h264_push_disp(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb)
 	inst->disp_tail = next;
 }
 
+static bool pic_ref(const struct h264_pic *p)
+{
+	return p->fref[0] || p->fref[1];
+}
+
+/* What a frame picture may reference: both fields marked alike. */
+static u8 pic_frame_ref(const struct h264_pic *p)
+{
+	return p->fref[0] == p->fref[1] ? p->fref[0] : REF_NONE;
+}
+
 /* A slot leaves the DPB when it is neither a reference nor waiting for output. */
 static void h264_slot_check(struct vdec_h264_ap_inst *inst, int i)
 {
 	struct h264_pic *p = &inst->dpb[i];
 
-	if (!p->used || p->ref || p->output || i == inst->cur)
+	if (!p->used || pic_ref(p) || p->output || i == inst->cur || i == inst->pair)
 		return;
-	if (p->fb && p->fb != inst->fill)
-		h264_push_free(inst, p->fb);
 	if (p->fb == inst->fill)
 		inst->fill = NULL;
+	h264_push_free(inst, p->fb);
 	memset(p, 0, sizeof(*p));
 }
 
 static void h264_unref(struct vdec_h264_ap_inst *inst, int i)
 {
-	inst->dpb[i].ref = REF_NONE;
+	inst->dpb[i].fref[0] = inst->dpb[i].fref[1] = REF_NONE;
 	h264_slot_check(inst, i);
 }
 
@@ -773,7 +793,7 @@ static bool h264_bump(struct vdec_h264_ap_inst *inst)
 	for (i = 0; i < H264_DPB; i++) {
 		struct h264_pic *p = &inst->dpb[i];
 
-		if (p->used && p->output && i != inst->cur &&
+		if (p->used && p->output && i != inst->cur && i != inst->pair &&
 		    (min < 0 || p->poc < inst->dpb[min].poc))
 			min = i;
 	}
@@ -826,7 +846,7 @@ static void h264_output(struct vdec_h264_ap_inst *inst)
 			if (!inst->dpb[i].used || i == inst->cur)
 				continue;
 			used++;
-			waiting += inst->dpb[i].output;
+			waiting += inst->dpb[i].output && i != inst->pair;
 		}
 		if (waiting <= reorder && used < H264_DPB - 1)
 			break;
@@ -844,18 +864,24 @@ static int h264_free_slot(struct vdec_h264_ap_inst *inst)
 			return i;
 	/* full of references: lose the oldest short-term one */
 	for (i = 0; i < H264_DPB; i++)
-		if (!inst->dpb[i].output && inst->dpb[i].ref != REF_LONG) {
+		if (!inst->dpb[i].output && inst->dpb[i].fref[0] != REF_LONG &&
+		    inst->dpb[i].fref[1] != REF_LONG && i != inst->pair) {
 			mtk_vdec_err(inst->ctx, "H.264 DPB full, dropping frame_num %u",
 				     inst->dpb[i].frame_num);
-			inst->dpb[i].ref = REF_NONE;
-			h264_slot_check(inst, i);
+			h264_unref(inst, i);
 			if (!inst->dpb[i].used)
 				return i;
 		}
 	return -ENOSPC;
 }
 
-/* 8.2.5.3: sliding window. */
+/* The parity of the picture being decoded: 0 top (or frame), 1 bottom. */
+static u32 cur_par(struct vdec_h264_ap_inst *inst)
+{
+	return inst->sh.bottom;
+}
+
+/* 8.2.5.3: sliding window, over frames, pairs and lone fields. */
 static void h264_sliding_window(struct vdec_h264_ap_inst *inst)
 {
 	u32 nref = 0, max = max(inst->act_sps->max_num_ref_frames, 1U);
@@ -864,15 +890,22 @@ static void h264_sliding_window(struct vdec_h264_ap_inst *inst)
 	for (i = 0; i < H264_DPB; i++) {
 		struct h264_pic *p = &inst->dpb[i];
 
-		if (i == inst->cur || !p->ref)
+		if (i == inst->cur || !pic_ref(p))
 			continue;
 		nref++;
-		if (p->ref == REF_SHORT &&
+		if ((p->fref[0] == REF_SHORT || p->fref[1] == REF_SHORT) &&
 		    (old < 0 || p->frame_num_wrap < inst->dpb[old].frame_num_wrap))
 			old = i;
 	}
-	if (nref >= max && old >= 0)
-		h264_unref(inst, old);
+	if (nref >= max && old >= 0) {
+		struct h264_pic *p = &inst->dpb[old];
+
+		if (p->fref[0] == REF_SHORT)
+			p->fref[0] = REF_NONE;
+		if (p->fref[1] == REF_SHORT)
+			p->fref[1] = REF_NONE;
+		h264_slot_check(inst, old);
+	}
 }
 
 static void h264_frame_num_wrap(struct vdec_h264_ap_inst *inst, u32 frame_num)
@@ -883,69 +916,135 @@ static void h264_frame_num_wrap(struct vdec_h264_ap_inst *inst, u32 frame_num)
 	for (i = 0; i < H264_DPB; i++) {
 		struct h264_pic *p = &inst->dpb[i];
 
-		if (p->ref == REF_SHORT)
+		if (p->fref[0] == REF_SHORT || p->fref[1] == REF_SHORT)
 			p->frame_num_wrap = p->frame_num > frame_num ?
 					    (s32)p->frame_num - max : p->frame_num;
 	}
 }
 
-/* 8.2.5.4: memory_management_control_operation for the current frame. */
+/*
+ * The fields an MMCO picture number names: a frame (both fields) when a
+ * frame is decoded, one field when a field is. PicNum and LongTermPicNum
+ * of a field are 2X + 1 for the current parity and 2X for the other.
+ */
+static u32 h264_mmco_fields(struct vdec_h264_ap_inst *inst, int i, s32 num, bool lt)
+{
+	struct h264_pic *p = &inst->dpb[i];
+	u32 kind = lt ? REF_LONG : REF_SHORT, par, mask = 0;
+	s32 x = lt ? (s32)p->lt_idx : p->frame_num_wrap;
+
+	if (!inst->sh.field) {
+		if (i != inst->cur && pic_frame_ref(p) == kind && x == num)
+			mask = 3;
+		return mask;
+	}
+	for (par = 0; par < 2; par++) {
+		if (p->fref[par] != kind || (i == inst->cur && par == cur_par(inst)))
+			continue;
+		if (2 * x + (par == cur_par(inst)) == num)
+			mask |= BIT(par);
+	}
+	return mask;
+}
+
+/* A long-term index given to fields of slot keep: the frame that had it loses it. */
+static void h264_lt_take(struct vdec_h264_ap_inst *inst, u32 idx, int keep)
+{
+	int i;
+
+	for (i = 0; i < H264_DPB; i++) {
+		struct h264_pic *p = &inst->dpb[i];
+
+		if (i == keep || p->lt_idx != idx)
+			continue;
+		if (p->fref[0] == REF_LONG)
+			p->fref[0] = REF_NONE;
+		if (p->fref[1] == REF_LONG)
+			p->fref[1] = REF_NONE;
+		h264_slot_check(inst, i);
+	}
+}
+
+/* 8.2.5.4: memory_management_control_operation for the current picture. */
 static void h264_mmco(struct vdec_h264_ap_inst *inst)
 {
 	struct h264_slice *sh = &inst->sh;
 	struct h264_pic *cur = &inst->dpb[inst->cur];
-	u32 k;
+	s32 cur_num = sh->field ? 2 * sh->frame_num + 1 : sh->frame_num;
+	u32 k, par, m;
 	int i;
 
 	for (k = 0; k < sh->nmmco; k++) {
 		u32 op = sh->mmco[k].op, a = sh->mmco[k].a, b = sh->mmco[k].b;
-		s32 pic_num = (s32)sh->frame_num - (s32)(a + 1);
+		s32 pic_num = cur_num - (s32)(a + 1);
 
-		for (i = 0; i < H264_DPB; i++) {
-			struct h264_pic *p = &inst->dpb[i];
-
-			if (i == inst->cur || !p->ref)
-				continue;
-			switch (op) {
-			case 1:
-				if (p->ref == REF_SHORT && p->frame_num_wrap == pic_num)
-					h264_unref(inst, i);
-				break;
-			case 2:
-				if (p->ref == REF_LONG && p->lt_idx == a)
-					h264_unref(inst, i);
-				break;
-			case 3:
-				if (p->ref == REF_LONG && p->lt_idx == b)
-					h264_unref(inst, i);
-				break;
-			case 4:
-				if (p->ref == REF_LONG && (int)p->lt_idx >= (int)a)
-					h264_unref(inst, i);
-				break;
-			case 5:
-				h264_unref(inst, i);
-				break;
-			case 6:
-				if (p->ref == REF_LONG && p->lt_idx == a)
-					h264_unref(inst, i);
+		switch (op) {
+		case 1:
+			for (i = 0; i < H264_DPB; i++) {
+				m = h264_mmco_fields(inst, i, pic_num, false);
+				for (par = 0; par < 2; par++)
+					if (m & BIT(par))
+						inst->dpb[i].fref[par] = REF_NONE;
+				if (m)
+					h264_slot_check(inst, i);
+			}
+			break;
+		case 2:
+			for (i = 0; i < H264_DPB; i++) {
+				m = h264_mmco_fields(inst, i, a, true);
+				for (par = 0; par < 2; par++)
+					if (m & BIT(par))
+						inst->dpb[i].fref[par] = REF_NONE;
+				if (m)
+					h264_slot_check(inst, i);
+			}
+			break;
+		case 3:
+			for (i = 0; i < H264_DPB; i++) {
+				m = h264_mmco_fields(inst, i, pic_num, false);
+				if (!m)
+					continue;
+				h264_lt_take(inst, b, i);
+				/* a sibling field long-term under another index loses it */
+				for (par = 0; par < 2; par++)
+					if (!(m & BIT(par)) && inst->dpb[i].fref[par] == REF_LONG &&
+					    inst->dpb[i].lt_idx != b)
+						inst->dpb[i].fref[par] = REF_NONE;
+				for (par = 0; par < 2; par++)
+					if (m & BIT(par))
+						inst->dpb[i].fref[par] = REF_LONG;
+				inst->dpb[i].lt_idx = b;
 				break;
 			}
-		}
-		if (op == 3) {
-			for (i = 0; i < H264_DPB; i++)
-				if (i != inst->cur && inst->dpb[i].ref == REF_SHORT &&
-				    inst->dpb[i].frame_num_wrap == pic_num) {
-					inst->dpb[i].ref = REF_LONG;
-					inst->dpb[i].lt_idx = b;
-				}
-		} else if (op == 4) {
+			break;
+		case 4:
 			inst->max_lt_idx = (int)a - 1;
-		} else if (op == 5) {
+			for (i = 0; i < H264_DPB; i++) {
+				struct h264_pic *p = &inst->dpb[i];
+
+				if ((int)p->lt_idx <= inst->max_lt_idx)
+					continue;
+				for (par = 0; par < 2; par++)
+					if (p->fref[par] == REF_LONG &&
+					    !(i == inst->cur && par == cur_par(inst)))
+						p->fref[par] = REF_NONE;
+				h264_slot_check(inst, i);
+			}
+			break;
+		case 5:
+			for (i = 0; i < H264_DPB; i++)
+				if (i != inst->cur)
+					h264_unref(inst, i);
 			inst->max_lt_idx = -1;
-		} else if (op == 6) {
-			cur->ref = REF_LONG;
+			break;
+		case 6:
+			h264_lt_take(inst, a, inst->cur);
+			if (sh->field)
+				cur->fref[cur_par(inst)] = REF_LONG;
+			else
+				cur->fref[0] = cur->fref[1] = REF_LONG;
 			cur->lt_idx = a;
+			break;
 		}
 	}
 }
@@ -968,12 +1067,13 @@ static void h264_fill_gap(struct vdec_h264_ap_inst *inst)
 		if (i < 0)
 			return;
 		inst->dpb[i] = (struct h264_pic){ .used = true, .non_existing = true,
-						 .frame_num = fn, .ref = REF_SHORT };
+						 .frame_num = fn, .decoded = 3,
+						 .fref = { REF_SHORT, REF_SHORT } };
 		inst->prev_ref_frame_num = fn;
 	}
 }
 
-/* 8.2.1: TopFieldOrderCnt and BottomFieldOrderCnt of a frame. */
+/* 8.2.1: the order counts of the picture being decoded. */
 static void h264_poc(struct vdec_h264_ap_inst *inst, s32 *top, s32 *bot)
 {
 	const struct h264_sps *s = inst->act_sps;
@@ -1002,7 +1102,7 @@ static void h264_poc(struct vdec_h264_ap_inst *inst, s32 *top, s32 *bot)
 		else
 			msb = pmsb;
 		*top = msb + sh->poc_lsb;
-		*bot = *top + sh->delta_poc_bottom;
+		*bot = sh->field ? *top : *top + sh->delta_poc_bottom;
 		if (sh->nal_ref_idc) {
 			inst->prev_poc_msb = msb;
 			inst->prev_poc_lsb = sh->poc_lsb;
@@ -1043,158 +1143,212 @@ static void h264_poc(struct vdec_h264_ap_inst *inst, s32 *top, s32 *bot)
 	}
 	if (!sh->nal_ref_idc)
 		exp += s->offset_for_non_ref_pic;
-	*top = exp + sh->delta_poc[0];
-	*bot = *top + s->offset_for_top_to_bottom + sh->delta_poc[1];
+	if (!sh->field) {
+		*top = exp + sh->delta_poc[0];
+		*bot = *top + s->offset_for_top_to_bottom + sh->delta_poc[1];
+	} else if (!sh->bottom) {
+		*top = *bot = exp + sh->delta_poc[0];
+	} else {
+		*top = *bot = exp + s->offset_for_top_to_bottom + sh->delta_poc[0];
+	}
 }
 
-static int h264_cmp_desc_pn(const void *a, const void *b, const void *priv)
-{
-	const struct h264_pic *d = priv;
+/* A list entry: the slot, and for field decoding the parity in bit 8. */
+#define ENT(slot, par)		((slot) | (par) << 8)
+#define ENT_SLOT(e)		((e) & 0xff)
+#define ENT_PAR(e)		((e) >> 8)
 
-	return d[*(int *)b].frame_num_wrap - d[*(int *)a].frame_num_wrap;
+/* The order count a list sorts a frame store by, from its fields marked kind. */
+static s32 h264_sort_poc(struct vdec_h264_ap_inst *inst, int i, u32 kind)
+{
+	struct h264_pic *p = &inst->dpb[i];
+	bool t = p->fref[0] == kind && (p->decoded & 1);
+	bool b = p->fref[1] == kind && (p->decoded & 2);
+
+	if (!inst->sh.field)
+		return p->poc;
+	if (t && b)
+		return min(p->top, p->bot);
+	return t ? p->top : p->bot;
 }
 
-static int h264_cmp_lt(const void *a, const void *b, const void *priv)
-{
-	const struct h264_pic *d = priv;
+struct h264_sort_ctx {
+	struct vdec_h264_ap_inst *inst;
+	int mode;	/* 0 FrameNumWrap desc, 1 lt asc, 2 poc desc, 3 poc asc */
+};
 
-	return (int)d[*(int *)a].lt_idx - (int)d[*(int *)b].lt_idx;
+static int h264_key_cmp(struct h264_sort_ctx *c, int a, int b)
+{
+	struct h264_pic *d = c->inst->dpb;
+
+	switch (c->mode) {
+	case 0:
+		return d[b].frame_num_wrap - d[a].frame_num_wrap;
+	case 1:
+		return (int)d[a].lt_idx - (int)d[b].lt_idx;
+	case 2:
+		return h264_sort_poc(c->inst, b, REF_SHORT) - h264_sort_poc(c->inst, a, REF_SHORT);
+	default:
+		return h264_sort_poc(c->inst, a, REF_SHORT) - h264_sort_poc(c->inst, b, REF_SHORT);
+	}
 }
 
-static int h264_cmp_poc_desc(const void *a, const void *b, const void *priv)
+static void h264_sort(struct vdec_h264_ap_inst *inst, int *v, u32 n, int mode)
 {
-	const struct h264_pic *d = priv;
-
-	return d[*(int *)b].poc - d[*(int *)a].poc;
-}
-
-static int h264_cmp_poc_asc(const void *a, const void *b, const void *priv)
-{
-	const struct h264_pic *d = priv;
-
-	return d[*(int *)a].poc - d[*(int *)b].poc;
-}
-
-static void h264_sort(struct vdec_h264_ap_inst *inst, int *v, u32 n,
-		      int (*cmp)(const void *, const void *, const void *))
-{
+	struct h264_sort_ctx c = { inst, mode };
 	u32 i, j;
 
 	/* insertion sort, stable */
 	for (i = 1; i < n; i++)
-		for (j = i; j > 0 && cmp(&v[j - 1], &v[j], inst->dpb) > 0; j--)
+		for (j = i; j > 0 && h264_key_cmp(&c, v[j - 1], v[j]) > 0; j--)
 			swap(v[j - 1], v[j]);
 }
 
-/* 8.2.4.2.1 and 8.2.4.2.3: the initial lists, for frames. */
+/*
+ * 8.2.4.2.5: fields from an ordered frame list, alternating parity from the
+ * current one; when one parity runs out, the rest of the other in order.
+ */
+static u32 h264_alternate(struct vdec_h264_ap_inst *inst, const int *f, u32 n, u32 kind,
+			  int *out)
+{
+	u32 par = cur_par(inst), pos[2] = { 0, 0 }, cnt = 0;
+
+	for (;;) {
+		u32 p = par, k;
+		bool found = false;
+
+		for (k = 0; k < 2 && !found; k++, p ^= 1) {
+			while (pos[p] < n) {
+				int s = f[pos[p]++];
+				struct h264_pic *d = &inst->dpb[s];
+
+				if (d->fref[p] == kind && (d->decoded & BIT(p)) &&
+				    !(s == inst->cur && p == cur_par(inst))) {
+					out[cnt++] = ENT(s, p);
+					found = true;
+					par = p ^ 1;
+					break;
+				}
+			}
+		}
+		if (!found || cnt >= H264_MAX_LIST)
+			return cnt;
+	}
+}
+
+/*
+ * 8.2.4.2.1 to 8.2.4.2.5: the initial lists. All three are built for every
+ * picture: its slices may be of any type.
+ */
 static void h264_init_lists(struct vdec_h264_ap_inst *inst)
 {
 	struct h264_pic *d = inst->dpb;
-	s32 cur = d[inst->cur].poc;
-	int st[H264_DPB], lt[H264_DPB], lo[H264_DPB], hi[H264_DPB];
-	u32 nst = 0, nlt = 0, nlo = 0, nhi = 0, i, n;
+	bool field = inst->sh.field;
+	s32 cur = field ? (cur_par(inst) ? d[inst->cur].bot : d[inst->cur].top) : d[inst->cur].poc;
+	int st[H264_DPB], lt[H264_DPB], lo[H264_DPB], hi[H264_DPB], f[2 * H264_DPB];
+	u32 nst = 0, nlt = 0, nlo = 0, nhi = 0, i, n, l;
 
 	for (i = 0; i < H264_DPB; i++) {
-		if (i == inst->cur || !d[i].ref)
+		struct h264_pic *p = &d[i];
+		bool sref, lref;
+
+		if (!p->used)
 			continue;
-		if (d[i].ref == REF_LONG)
-			lt[nlt++] = i;
-		else
+		if (field) {
+			/* the current frame store counts through its other field */
+			u32 other = i == inst->cur ? BIT(cur_par(inst) ^ 1) : 3;
+
+			sref = ((other & 1) && p->fref[0] == REF_SHORT && (p->decoded & 1)) ||
+			       ((other & 2) && p->fref[1] == REF_SHORT && (p->decoded & 2));
+			lref = ((other & 1) && p->fref[0] == REF_LONG && (p->decoded & 1)) ||
+			       ((other & 2) && p->fref[1] == REF_LONG && (p->decoded & 2));
+		} else {
+			if (i == inst->cur)
+				continue;
+			sref = pic_frame_ref(p) == REF_SHORT && p->decoded == 3;
+			lref = pic_frame_ref(p) == REF_LONG && p->decoded == 3;
+		}
+		if (sref)
 			st[nst++] = i;
+		if (lref)
+			lt[nlt++] = i;
 	}
-	h264_sort(inst, lt, nlt, h264_cmp_lt);
-
-	if (inst->sh.type != H264_B) {
-		h264_sort(inst, st, nst, h264_cmp_desc_pn);
-		n = 0;
-		for (i = 0; i < nst; i++)
-			inst->list[0][n++] = st[i];
-		for (i = 0; i < nlt; i++)
-			inst->list[0][n++] = lt[i];
-		inst->nlist[0] = n;
-		inst->nlist[1] = 0;
-	}
-
-	/* the B lists are programmed for every picture */
+	h264_sort(inst, lt, nlt, 1);
 	for (i = 0; i < nst; i++) {
-		if (d[st[i]].poc < cur)
+		s32 poc = h264_sort_poc(inst, st[i], REF_SHORT);
+
+		if (field ? poc <= cur : poc < cur)
 			lo[nlo++] = st[i];
 		else
 			hi[nhi++] = st[i];
 	}
-	h264_sort(inst, lo, nlo, h264_cmp_poc_desc);
-	h264_sort(inst, hi, nhi, h264_cmp_poc_asc);
-	if (inst->sh.type == H264_B) {
+	h264_sort(inst, lo, nlo, 2);
+	h264_sort(inst, hi, nhi, 3);
+	h264_sort(inst, st, nst, 0);
+
+	for (l = 0; l < 3; l++) {
+		const int *a = l == 2 ? hi : lo, *b = l == 2 ? lo : hi;
+		u32 na = l == 2 ? nhi : nlo, nb = l == 2 ? nlo : nhi;
+
 		n = 0;
-		for (i = 0; i < nlo; i++)
-			inst->list[0][n++] = lo[i];
-		for (i = 0; i < nhi; i++)
-			inst->list[0][n++] = hi[i];
-		for (i = 0; i < nlt; i++)
-			inst->list[0][n++] = lt[i];
-		inst->nlist[0] = n;
-		n = 0;
-		for (i = 0; i < nhi; i++)
-			inst->list[1][n++] = hi[i];
-		for (i = 0; i < nlo; i++)
-			inst->list[1][n++] = lo[i];
-		for (i = 0; i < nlt; i++)
-			inst->list[1][n++] = lt[i];
-		inst->nlist[1] = n;
-		if (n > 1 && !memcmp(inst->list[0], inst->list[1], n * sizeof(int)))
-			swap(inst->list[1][0], inst->list[1][1]);
+		if (l == 0) {
+			memcpy(f, st, nst * sizeof(int));
+			n = nst;
+		} else {
+			memcpy(f, a, na * sizeof(int));
+			memcpy(f + na, b, nb * sizeof(int));
+			n = na + nb;
+		}
+		if (field) {
+			u32 m = h264_alternate(inst, f, n, REF_SHORT, inst->list[l]);
+
+			m += h264_alternate(inst, lt, nlt, REF_LONG, inst->list[l] + m);
+			inst->nlist[l] = min_t(u32, m, H264_MAX_LIST);
+		} else {
+			for (i = 0; i < n; i++)
+				inst->list[l][i] = ENT(f[i], 0);
+			for (i = 0; i < nlt; i++)
+				inst->list[l][n + i] = ENT(lt[i], 0);
+			inst->nlist[l] = n + nlt;
+		}
 	}
-	/* a P picture's B lists: sorted by POC all the same */
-	if (inst->sh.type != H264_B) {
-		inst->nlist[1] = 0;
-		n = 0;
-		for (i = 0; i < nlo; i++)
-			inst->list[1][n++] = lo[i];
-		for (i = 0; i < nhi; i++)
-			inst->list[1][n++] = hi[i];
-		for (i = 0; i < nlt; i++)
-			inst->list[1][n++] = lt[i];
-	}
+	n = inst->nlist[2];
+	if (n > 1 && n == inst->nlist[1] &&
+	    !memcmp(inst->list[1], inst->list[2], n * sizeof(int)))
+		swap(inst->list[2][0], inst->list[2][1]);
 }
 
-static u32 h264_y(struct vdec_h264_ap_inst *inst, int i)
+static struct vdec_fb *h264_ref_fb(struct vdec_h264_ap_inst *inst, int i)
 {
 	struct h264_pic *p = &inst->dpb[i];
-	struct vdec_fb *fb = p->fb ? p->fb : inst->fill ? inst->fill : inst->dpb[inst->cur].fb;
 
-	return fb->base_y.dma_addr;
+	return p->fb ? p->fb : inst->fill ? inst->fill : inst->dpb[inst->cur].fb;
 }
 
-static u32 h264_c(struct vdec_h264_ap_inst *inst, int i)
+/* The AVCMV word of a reference: index, parity, long-term, coding and (for B) POC. */
+static u32 h264_mv_word(struct vdec_h264_ap_inst *inst, int i, u32 par, bool frame_entry,
+			bool poc)
 {
 	struct h264_pic *p = &inst->dpb[i];
-	struct vdec_fb *fb = p->fb ? p->fb : inst->fill ? inst->fill : inst->dpb[inst->cur].fb;
+	u32 v = (u32)i << 23 | (p->fref[par] == REF_LONG) << 20 | p->field_coded << 19 |
+		p->mbaff << 18 | par << 22;
 
-	return fb->base_c.dma_addr;
-}
-
-/* The AVCMV word of a reference: index, parity, long-term and (for B) POC. */
-static u32 h264_mv_word(struct vdec_h264_ap_inst *inst, int i, bool bottom, bool poc)
-{
-	struct h264_pic *p = &inst->dpb[i];
-	u32 v = (u32)i << 23 | (p->ref == REF_LONG) << 20 | p->mbaff << 18;
-
-	if (p->top <= p->bot)
+	if (frame_entry && p->top <= p->bot)
 		v |= BIT(21);
-	if (bottom)
-		v |= BIT(22);
 	if (poc)
-		v |= (bottom ? p->bot : p->top) & 0x3ffff;
+		v |= (par ? p->bot : p->top) & 0x3ffff;
 	return v;
 }
 
-static u32 h264_picnum(struct vdec_h264_ap_inst *inst, int i)
+static u32 h264_picnum(struct vdec_h264_ap_inst *inst, int i, u32 par)
 {
 	struct h264_pic *p = &inst->dpb[i];
+	bool lt = p->fref[par] == REF_LONG;
+	s32 x = lt ? (s32)p->lt_idx : p->frame_num_wrap;
 
-	if (p->ref == REF_LONG)
-		return (p->lt_idx & 0x7ffff) | BIT(19);
-	return p->frame_num_wrap & 0x7ffff;
+	if (inst->sh.field)
+		x = 2 * x + (par == cur_par(inst));
+	return (x & 0x7ffff) | lt << 19;
 }
 
 /* InitPRefList, SetPRefPicListReg(_Extra), InitBRefList, SetBRefPicListReg(_Extra). */
@@ -1203,43 +1357,24 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 	static const u32 y_reg[3] = { CM_P_Y, CM_B0_Y, CM_B1_Y };
 	static const u32 pn_reg[3] = { AD_P_PICNUM, AD_B0_PICNUM, AD_B1_PICNUM };
 	static const u32 av_reg[3] = { AV_P, AV_B0, AV_B1 };
+	static const u32 bot_reg[3] = { 0x564, 0x568, 0x56c };
+	static const u32 ufo_reg[3] = { 0xb38, 0xb3c, 0xb40 };
+	bool field = inst->sh.field;
 	struct vdec_fb *cur = inst->dpb[inst->cur].fb;
 	struct vdec_fb *fill = inst->fill ? inst->fill : cur;
 	u32 mv_cur = inst->mv[inst->cur].dma_addr >> 4, k = inst->act_sps->direct_8x8 ? 2 : 4;
-	u32 ufo[3] = { 0 }, v, i, l;
-	const int *lists[3];
-	u32 n[3];
+	u32 max_pic = 1U << inst->act_sps->log2_max_frame_num;
+	u32 ufo[3] = { 0 }, bot[3] = { 0 }, v, i, l;
 
 	W(cm, 0xa60, 0x10);
 	W(cm, 0xb48, 1);
 	W(cm, 0x564, 0);
 	W(ad, AD_LIST_RST, 1);
 	readl_poll_timeout_atomic(inst->ad + AD_LIST_RST, v, !(v & 1), 0, 1000);
-	W(ad, AD_MAX_PIC_NUM, 1U << inst->act_sps->log2_max_frame_num);
-	W(ad, AD_CUR_PIC_NUM, inst->sh.frame_num);
+	W(ad, AD_MAX_PIC_NUM, field ? 2 * max_pic : max_pic);
+	W(ad, AD_CUR_PIC_NUM, field ? 2 * inst->sh.frame_num + 1 : inst->sh.frame_num);
 	W(cm, 0x568, 0);
 	W(cm, 0x56c, 0);
-
-	/* P, B0, B1: P is list 0 except for a B picture, where it is unused */
-	lists[0] = inst->list[0];
-	n[0] = inst->sh.type == H264_B ? 0 : inst->nlist[0];
-	if (inst->sh.type == H264_B) {
-		lists[1] = inst->list[0];
-		n[1] = inst->nlist[0];
-		lists[2] = inst->list[1];
-		n[2] = inst->nlist[1];
-	} else {
-		/* POC order for both, as the vendor programs a P picture's B lists */
-		lists[1] = inst->list[1];
-		lists[2] = inst->list[1];
-		n[1] = n[2] = 0;
-		for (i = 0; i < H264_DPB; i++)
-			if (i != inst->cur && inst->dpb[i].ref)
-				n[1]++;
-		n[2] = n[1];
-	}
-	if (inst->sh.type != H264_B)
-		n[0] = inst->nlist[0];
 
 	for (l = 0; l < 3; l++) {
 		for (i = 0; i < H264_MAX_LIST; i++) {
@@ -1253,37 +1388,56 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 	for (i = 0; i < 32; i++)
 		W(av, AV_COL + 4 * i, mv_cur);
 
-	for (l = 0; l < 3; l++)
-		for (i = 0; i < n[l] && i < 16; i++) {
-			int s = lists[l][i];
+	for (l = 0; l < 3; l++) {
+		u32 n = min_t(u32, inst->nlist[l], field ? 32 : 16);
 
-			W(cm, y_reg[l] + 4 * i, h264_y(inst, s));
-			W(cm, y_reg[l] + CM_REF_C_OFF + 4 * i, h264_c(inst, s));
-			W(ad, pn_reg[l] + 4 * i, h264_picnum(inst, s));
-			W(av, av_reg[l] + 8 * i, h264_mv_word(inst, s, false, l > 0));
-			W(av, av_reg[l] + 8 * i + 4, h264_mv_word(inst, s, true, l > 0));
-			if (l == 2) {
-				W(av, AV_COL + 8 * i, inst->mv[s].dma_addr >> 4);
-				W(av, AV_COL + 8 * i + 4, (inst->mv[s].dma_addr >> 4) + k);
+		for (i = 0; i < n; i++) {
+			int e = inst->list[l][i], s = ENT_SLOT(e);
+			u32 par = ENT_PAR(e), mv = inst->mv[s].dma_addr >> 4;
+			struct vdec_fb *fb = h264_ref_fb(inst, s);
+
+			W(cm, y_reg[l] + 4 * i, fb->base_y.dma_addr);
+			W(cm, y_reg[l] + CM_REF_C_OFF + 4 * i, fb->base_c.dma_addr);
+			W(ad, pn_reg[l] + 4 * i, h264_picnum(inst, s, par));
+			if (field) {
+				W(av, av_reg[l] + 4 * i, h264_mv_word(inst, s, par, false, l > 0));
+				if (l == 2)
+					W(av, AV_COL + 4 * i, mv + (par ? k : 0));
+				bot[l] |= par << i;
+			} else {
+				W(av, av_reg[l] + 8 * i, h264_mv_word(inst, s, 0, true, l > 0));
+				W(av, av_reg[l] + 8 * i + 4, h264_mv_word(inst, s, 1, true, l > 0));
+				if (l == 2) {
+					W(av, AV_COL + 8 * i, mv);
+					W(av, AV_COL + 8 * i + 4, mv + k);
+				}
 			}
-			ufo[l] |= BIT(i);
+			/* only pictures written as frames are compressed */
+			if (!inst->dpb[s].field_coded)
+				ufo[l] |= BIT(i);
 		}
-	W(cm, 0xb38, ufo[0]);
-	W(cm, 0xb3c, ufo[1]);
-	W(cm, 0xb40, ufo[2]);
+	}
+	for (l = 0; l < 3; l++) {
+		W(cm, bot_reg[l], bot[l]);
+		W(cm, ufo_reg[l], ufo[l]);
+	}
 	W(cm, 0xa60, 0x11);
 	if (k == 2)
 		W(av, AV_DIRECT, R(av, AV_DIRECT) | 0x20);
 	if (h264_ap_trace) {
-		char buf[3][64];
+		char buf[3][96];
 
 		for (l = 0; l < 3; l++) {
 			int o = 0;
 
 			buf[l][0] = 0;
-			for (i = 0; i < n[l] && i < 6; i++)
-				o += scnprintf(buf[l] + o, sizeof(buf[l]) - o, " %d/%d",
-					       lists[l][i], inst->dpb[lists[l][i]].poc);
+			for (i = 0; i < inst->nlist[l] && i < 8; i++) {
+				int e = inst->list[l][i];
+
+				o += scnprintf(buf[l] + o, sizeof(buf[l]) - o, " %d%s/%d",
+					       ENT_SLOT(e), field ? (ENT_PAR(e) ? "b" : "t") : "",
+					       h264_sort_poc(inst, ENT_SLOT(e), REF_SHORT));
+			}
 		}
 		pr_info("XDH264D lists P:%s B0:%s B1:%s\n", buf[0], buf[1], buf[2]);
 	}
@@ -1332,7 +1486,7 @@ static void h264_set_headers(struct vdec_h264_ap_inst *inst)
 	  (scaling ? 0xff << 10 : 0) | scaling << 18);
 	W(ad, AD_SHDR0, (R(ad, AD_SHDR0) & 0xfffe0000) | (sh->first_mb & 0x1fff));
 	W(ad, AD_SHDR1, (R(ad, AD_SHDR1) & 0x1fff) | sh->slice_type << 13 |
-	  sh->direct_spatial << 19 | ((sh->num_ref_idx[0] - 1) & 0x1f) << 20 |
+	  sh->field << 17 | sh->bottom << 18 | sh->direct_spatial << 19 | ((sh->num_ref_idx[0] - 1) & 0x1f) << 20 |
 	  ((sh->num_ref_idx[1] - 1) & 0x1f) << 25);
 }
 
@@ -1360,10 +1514,8 @@ static int h264_parse_slice_head(struct vdec_h264_ap_inst *inst)
 	inst->act_pps = p;
 	inst->act_sps = s;
 	sh->frame_num = hw_u(inst, s->log2_max_frame_num);
-	if (!s->frame_mbs_only && hw_u(inst, 1)) {
-		mtk_vdec_err(inst->ctx, "H.264 field pictures are not supported");
-		return -EOPNOTSUPP;
-	}
+	sh->field = !s->frame_mbs_only && hw_u(inst, 1);
+	sh->bottom = sh->field && hw_u(inst, 1);
 	if (sh->idr)
 		sh->idr_pic_id = hw_ue(inst);
 	sh->delta_poc_bottom = 0;
@@ -1380,8 +1532,9 @@ static int h264_parse_slice_head(struct vdec_h264_ap_inst *inst)
 	if (p->redundant_pic_cnt && hw_ue(inst))
 		return -EAGAIN;		/* a redundant slice: the primary one is enough */
 	sh->direct_spatial = sh->type == H264_B ? hw_u(inst, 1) : 0;
-	sh->num_ref_idx[0] = p->num_ref_idx_def[0];
-	sh->num_ref_idx[1] = sh->type == H264_B ? p->num_ref_idx_def[1] : 1;
+	/* 7.4.3: a field picture's defaults count fields */
+	sh->num_ref_idx[0] = p->num_ref_idx_def[0] << sh->field;
+	sh->num_ref_idx[1] = sh->type == H264_B ? p->num_ref_idx_def[1] << sh->field : 1;
 	if (sh->type == H264_P || sh->type == H264_B) {
 		if (hw_u(inst, 1)) {
 			sh->num_ref_idx[0] = hw_ue(inst) + 1;
@@ -1481,7 +1634,8 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 	struct h264_slice *sh = &inst->sh;
 	struct vdec_fb *fb = inst->dpb[inst->cur].fb;
 	u32 y = fb->base_y.dma_addr, c = fb->base_c.dma_addr;
-	u32 w = s->mb_w * 16, h = h264_frame_h(s), mbw = s->mb_w, mbh = h / 16;
+	u32 w = s->mb_w * 16, h = h264_frame_h(s), mbw = s->mb_w;
+	u32 mbh = (sh->field ? h / 2 : h) / 16, k = s->direct_8x8 ? 2 : 4;
 	u32 ylen = ALIGN(w, 64) * ALIGN(h, 64), v, i;
 	u32 mv_lo = U32_MAX, mv_hi = 0;
 
@@ -1496,7 +1650,9 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 	W(cm, 0x220, 1);
 	/* compressed MT21C: each plane's length table after 64x64-padded planes */
 	W(cm, 0xaf0, (mbw - 1) << 16 | (DIV_ROUND_UP(inst->pic.pic_h, 16) - 1));
-	W(cm, 0xa60, R(cm, 0xa60) | 1);
+	/* frames are written compressed, fields raw */
+	if (!sh->field)
+		W(cm, 0xa60, R(cm, 0xa60) | 1);
 	W(cm, 0xae8, y + ylen);
 	W(cm, 0xaec, c + ylen / 2);
 	W(cm, 0xce4, ylen);
@@ -1517,7 +1673,7 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 	W(cm, 0x578, 1);
 	W(cm, 0x980, mbw);
 	W(ad, 0x2c8, 0xf9040039);
-	W(av, AV_MV_OUT, inst->mv[inst->cur].dma_addr >> 4);
+	W(av, AV_MV_OUT, (inst->mv[inst->cur].dma_addr >> 4) + (sh->bottom ? k : 0));
 	W(ad, AD_SHDR2, (sh->qp_delta & 0x7f) | (sh->disable_deblock & 3) << 7 |
 	  (sh->alpha & 0xf) << 9 | (sh->beta & 0xf) << 13 | (sh->nal_ref_idc & 3) << 17 |
 	  sh->idr << 19 | (sh->cabac_init_idc & 3) << 20);
@@ -1552,7 +1708,7 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 /* WaitISR's tail, then the vendor's verdict and the macroblock counter. */
 static bool h264_wait(struct vdec_h264_ap_inst *inst)
 {
-	u32 err, x, y, mbh = h264_frame_h(inst->act_sps) / 16;
+	u32 err, x, y, mbh = h264_frame_h(inst->act_sps) / (inst->sh.field ? 32 : 16);
 	bool irq;
 
 	irq = !mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
@@ -1570,54 +1726,105 @@ static bool h264_wait(struct vdec_h264_ap_inst *inst)
 	return x >= inst->act_sps->mb_w - 1 && y >= mbh - 1;
 }
 
-/* The picture is done: mark it (8.2.5) and queue it for output. */
+/* Length tables after each plane: 0xff marks blocks raw, as field pictures are written. */
+static void h264_ufo_raw(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb)
+{
+	struct vb2_buffer *vb = &container_of(fb, struct mtk_video_dec_buf,
+					      frame_buffer)->m2m_buf.vb.vb2_buf;
+	const struct h264_sps *s = inst->act_sps;
+	u32 ylen = ALIGN(s->mb_w * 16, 64) * ALIGN(h264_frame_h(s), 64);
+	struct mtk_vcodec_mem *m[2] = { &fb->base_y, &fb->base_c };
+	u32 off[2] = { ylen, ylen / 2 }, p;
+
+	for (p = 0; p < 2; p++) {
+		struct device *dev = vb->vb2_queue->alloc_devs[p] ?: vb->vb2_queue->dev;
+
+		if (!m[p]->va || m[p]->size <= off[p])
+			continue;
+		memset(m[p]->va + off[p], 0xff, m[p]->size - off[p]);
+		dma_sync_single_for_device(dev, m[p]->dma_addr + off[p], m[p]->size - off[p],
+					   DMA_TO_DEVICE);
+	}
+}
+
+/* The picture is done: mark it (8.2.5) and queue its frame for output. */
 static void h264_finish(struct vdec_h264_ap_inst *inst)
 {
 	struct h264_slice *sh = &inst->sh;
 	struct h264_pic *cur = &inst->dpb[inst->cur];
+	u32 par = cur_par(inst), mask = sh->field ? BIT(par) : 3;
+	bool pair_ref = inst->second && cur->fref[par ^ 1];
 	int i;
 
 	if (!inst->active)
 		return;
 	inst->active = false;
+	if (sh->idr) {
+		/* C.4.4: what came before is output first, or dropped */
+		for (i = 0; i < H264_DPB; i++)
+			if (i != inst->cur && sh->no_output_of_prior_pics)
+				inst->dpb[i].output = false;
+		h264_bump_all(inst);
+	}
 	if (sh->nal_ref_idc) {
+		u8 kind = REF_SHORT;
+
 		if (sh->idr) {
 			inst->max_lt_idx = sh->long_term_reference ? 0 : -1;
-			cur->ref = sh->long_term_reference ? REF_LONG : REF_SHORT;
+			kind = sh->long_term_reference ? REF_LONG : REF_SHORT;
 			cur->lt_idx = 0;
 		} else {
-			cur->ref = REF_SHORT;
 			if (sh->adaptive)
 				h264_mmco(inst);
-			else
+			else if (!pair_ref)
 				h264_sliding_window(inst);
+			if (pair_ref && cur->fref[par ^ 1] == REF_LONG)
+				kind = REF_LONG;
 		}
+		/* MMCO 6 may already have made it long-term */
+		for (i = 0; i < 2; i++)
+			if ((mask & BIT(i)) && cur->fref[i] != REF_LONG)
+				cur->fref[i] = kind;
 		inst->prev_ref_frame_num = sh->frame_num;
 	}
+	cur->decoded |= mask;
+	if (sh->field)
+		cur->field_coded = true;
 	if (sh->mmco5) {
-		s32 t = min(cur->top, cur->bot);
-
 		/* 8.2.1: after MMCO 5 the picture counts from 0 */
-		cur->top -= t;
-		cur->bot -= t;
-		cur->poc = 0;
-		inst->prev_top_after_mmco5 = cur->top;
+		if (!sh->field) {
+			s32 t = min(cur->top, cur->bot);
+
+			cur->top -= t;
+			cur->bot -= t;
+		} else if (par) {
+			cur->bot = 0;
+		} else {
+			cur->top = 0;
+		}
+		inst->prev_top_after_mmco5 = sh->field && par ? 0 : cur->top;
 		inst->prev_ref_frame_num = 0;
 		cur->frame_num = 0;
 	}
+	cur->poc = cur->decoded == 3 ? min(cur->top, cur->bot) :
+		   cur->decoded & 1 ? cur->top : cur->bot;
 	inst->prev_mmco5 = sh->mmco5;
 	inst->prev_frame_num = sh->mmco5 ? 0 : sh->frame_num;
 	inst->prev_frame_num_offset = sh->mmco5 ? 0 : inst->frame_num_offset;
+	if (cur->field_coded)
+		h264_ufo_raw(inst, cur->fb);
 	cur->output = true;
 	inst->fill = cur->fb;
 	i = inst->cur;
 	inst->cur = -1;
+	/* a first field waits for its pair before the frame can be output */
+	inst->pair = sh->field && !inst->second ? i : -1;
 	h264_output(inst);
 	h264_slot_check(inst, i);
 	inst->frm_cnt++;
 }
 
-/* The first slice of a picture: the frame store, POC, marking state, lists. */
+/* The first slice of a picture: the frame store (or the first field's), POC, lists. */
 static int h264_start_picture(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb)
 {
 	struct h264_slice *sh = &inst->sh;
@@ -1625,36 +1832,60 @@ static int h264_start_picture(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb
 	s32 top, bot;
 	int i;
 
-	if (sh->idr) {
-		/* IDR: what came before is output first, or dropped */
-		if (sh->no_output_of_prior_pics)
-			for (i = 0; i < H264_DPB; i++)
-				inst->dpb[i].output = false;
-		else
-			h264_bump_all(inst);
-		for (i = 0; i < H264_DPB; i++)
-			h264_unref(inst, i);
-		inst->prev_ref_frame_num = 0;
-	} else {
-		h264_fill_gap(inst);
-	}
-	if (inst->prev_mmco5 && !sh->idr)
-		h264_bump_all(inst);
+	/* the second field of a pair joins the first field's frame store */
+	inst->second = false;
+	if (inst->pair >= 0) {
+		struct h264_pic *p = &inst->dpb[inst->pair];
 
-	i = h264_free_slot(inst);
-	if (i < 0)
-		return i;
+		if (sh->field && sh->bottom == !(p->decoded & 2) &&
+		    p->frame_num == sh->frame_num && !sh->idr &&
+		    !p->fref[!sh->bottom] == !sh->nal_ref_idc)
+			inst->second = true;
+		else
+			inst->pair = -1;	/* an unpaired field: its frame is complete */
+	}
+	if (inst->second) {
+		i = inst->pair;
+		inst->pair = -1;
+		h264_push_free(inst, fb);
+	} else {
+		if (sh->idr) {
+			for (i = 0; i < H264_DPB; i++) {
+				inst->dpb[i].fref[0] = inst->dpb[i].fref[1] = REF_NONE;
+				if (sh->no_output_of_prior_pics)
+					inst->dpb[i].output = false;
+				h264_slot_check(inst, i);
+			}
+			inst->prev_ref_frame_num = 0;
+		} else {
+			h264_fill_gap(inst);
+		}
+		if (inst->prev_mmco5 && !sh->idr)
+			h264_bump_all(inst);
+		i = h264_free_slot(inst);
+		if (i < 0)
+			return i;
+		memset(&inst->dpb[i], 0, sizeof(inst->dpb[i]));
+		inst->dpb[i].used = true;
+		inst->dpb[i].fb = fb;
+		inst->dpb[i].frame_num = sh->frame_num;
+		inst->dpb[i].mbaff = inst->act_sps->mbaff && !sh->field;
+	}
 	inst->cur = i;
 	cur = &inst->dpb[i];
-	memset(cur, 0, sizeof(*cur));
-	cur->used = true;
-	cur->fb = fb;
-	cur->frame_num = sh->frame_num;
-	cur->mbaff = inst->act_sps->mbaff;
 	h264_poc(inst, &top, &bot);
-	cur->top = top;
-	cur->bot = bot;
-	cur->poc = min(top, bot);
+	if (!sh->field || !sh->bottom)
+		cur->top = top;
+	if (!sh->field || sh->bottom)
+		cur->bot = bot;
+	if (!inst->second && sh->field) {
+		/* the missing field sorts as the decoded one until it arrives */
+		if (sh->bottom)
+			cur->top = bot;
+		else
+			cur->bot = top;
+	}
+	cur->poc = min(cur->top, cur->bot);
 	inst->active = true;
 	return 0;
 }
@@ -1678,8 +1909,8 @@ static int h264_peek(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n, struc
 	if (!s->valid)
 		return -EINVAL;
 	pk->frame_num = rb_u(&r, s->log2_max_frame_num);
-	if (!s->frame_mbs_only && rb_u(&r, 1))
-		return -EOPNOTSUPP;
+	pk->field = !s->frame_mbs_only && rb_u(&r, 1);
+	pk->bottom = pk->field && rb_u(&r, 1);
 	if (pk->idr)
 		pk->idr_pic_id = rb_ue(&r);
 	if (s->poc_type == 0) {
@@ -1697,6 +1928,7 @@ static int h264_peek(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n, struc
 static bool h264_new_picture(const struct h264_peek *a, const struct h264_peek *b)
 {
 	return !b->first_mb || a->frame_num != b->frame_num || a->pps_id != b->pps_id ||
+	       a->field != b->field || a->bottom != b->bottom ||
 	       !a->nal_ref_idc != !b->nal_ref_idc || a->idr != b->idr ||
 	       (a->idr && a->idr_pic_id != b->idr_pic_id) || a->poc_lsb != b->poc_lsb ||
 	       memcmp(a->delta, b->delta, sizeof(a->delta));
@@ -1740,6 +1972,7 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 	struct h264_slice *sh = &inst->sh;
 	struct vdec_fb *fb = inst->au_fb;
 	u32 len = inst->au_len, hdr;
+	ktime_t t0 = ktime_get(), t1, t2;
 	bool done;
 	int ret, tries;
 
@@ -1789,9 +2022,14 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 	h264_frame_num_wrap(inst, sh->frame_num);
 	h264_init_lists(inst);
 	h264_set_lists(inst);
-	W(av, AV_POC, inst->dpb[inst->cur].poc & 0x3ffff);
-	W(av, AV_POC + 4, inst->dpb[inst->cur].top & 0x3ffff);
-	W(av, AV_POC + 8, inst->dpb[inst->cur].bot & 0x3ffff);
+	{
+		struct h264_pic *c = &inst->dpb[inst->cur];
+
+		W(av, AV_POC, (sh->field ? (sh->bottom ? c->bot : c->top) :
+			       min(c->top, c->bot)) & 0x3ffff);
+		W(av, AV_POC + 4, c->top & 0x3ffff);
+		W(av, AV_POC + 8, c->bot & 0x3ffff);
+	}
 	if (inst->act_sps->scaling_present || inst->act_pps->scaling_present)
 		h264_set_scaling(inst);
 	h264_set_headers(inst);
@@ -1805,8 +2043,17 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 			inst->frm_cnt, inst->au_count, sh->slice_type, sh->nal_ref_idc,
 			sh->frame_num, inst->dpb[inst->cur].top, inst->dpb[inst->cur].bot,
 			inst->cur, 26 + inst->act_pps->pic_init_qp_minus26 + sh->qp_delta);
+	t1 = ktime_get();
 	h264_dec_start(inst);
 	done = h264_wait(inst);
+	t2 = ktime_get();
+	inst->t_prog += ktime_us_delta(t1, t0);
+	inst->t_hw += ktime_us_delta(t2, t1);
+	if (h264_ap_trace && !(inst->frm_cnt % 100) && inst->frm_cnt) {
+		pr_info("XDH264D 100 pictures: program %u us, hardware %u us\n",
+			inst->t_prog, inst->t_hw);
+		inst->t_prog = inst->t_hw = 0;
+	}
 	if (vdec_regdump_due()) {
 		pr_info("vdecdump h264ap pic %u y %llx c %llx mv %llx pred %llx done %u\n",
 			inst->frm_cnt, (u64)fb->base_y.dma_addr, (u64)fb->base_c.dma_addr,
@@ -1835,10 +2082,13 @@ static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_f
 		h264_decode_au(inst);
 		h264_bump_all(inst);
 		for (i = 0; i < H264_DPB; i++) {
-			inst->dpb[i].ref = REF_NONE;
+			inst->dpb[i].fref[0] = inst->dpb[i].fref[1] = REF_NONE;
 			inst->dpb[i].output = false;
 			h264_slot_check(inst, i);
 		}
+		inst->pair = -1;
+		for (i = 0; i < H264_DPB; i++)
+			h264_slot_check(inst, i);
 		inst->have_start = false;
 		return 0;
 	}
@@ -2008,6 +2258,7 @@ static int vdec_h264_ap_init(struct mtk_vcodec_dec_ctx *ctx)
 		return -ENOMEM;
 	}
 	inst->cur = -1;
+	inst->pair = -1;
 	inst->max_lt_idx = -1;
 	ctx->ap_driven = true;
 	ctx->drv_handle = inst;
