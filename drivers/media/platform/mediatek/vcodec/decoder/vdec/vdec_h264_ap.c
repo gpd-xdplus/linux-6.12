@@ -104,6 +104,7 @@ struct h264_pps {
 };
 
 struct h264_slice {
+	bool ref_override;	/* num_ref_idx_active_override_flag */
 	u32 nal_ref_idc;
 	bool idr;
 	u32 first_mb;
@@ -564,7 +565,7 @@ static int h264_parse_sps(struct vdec_h264_ap_inst *inst, const u8 *p, u32 n, u3
 	s.max_dec_buf = -1;
 	if (rb_u(&r, 1))
 		rb_vui(&r, &s);
-	if (s.chroma_format_idc != 1 || s.bit_depth_luma || s.bit_depth_chroma ||
+	if (s.chroma_format_idc > 1 || s.bit_depth_luma || s.bit_depth_chroma ||
 	    s.max_num_ref_frames > 16 || s.log2_max_frame_num > 16) {
 		mtk_vdec_err(inst->ctx, "H.264 SPS %u: profile %u chroma %u depth %u/%u not supported",
 			     id, s.profile_idc, s.chroma_format_idc, s.bit_depth_luma + 8,
@@ -1621,6 +1622,20 @@ static void h264_set_scaling(struct vdec_h264_ap_inst *inst)
 	}
 }
 
+/*
+ * The active reference count the core is given. In a field picture that
+ * does not override it, the core doubles the count itself (7.4.3), so it
+ * takes the picture parameter set's default, not the doubled value.
+ */
+static u32 h264_hw_nref(struct vdec_h264_ap_inst *inst, int l)
+{
+	struct h264_slice *sh = &inst->sh;
+
+	if (sh->field && !sh->ref_override)
+		return sh->num_ref_idx[l] >> 1;
+	return sh->num_ref_idx[l];
+}
+
 /* SetSPSAVLD, SetPPSAVLD, SetSHDRAVLD1. */
 static void h264_set_headers(struct vdec_h264_ap_inst *inst)
 {
@@ -1644,8 +1659,9 @@ static void h264_set_headers(struct vdec_h264_ap_inst *inst)
 	  (scaling ? 0xff << 10 : 0) | scaling << 18);
 	W(ad, AD_SHDR0, (R(ad, AD_SHDR0) & 0xfffe0000) | (sh->first_mb & 0x1fff));
 	W(ad, AD_SHDR1, (R(ad, AD_SHDR1) & 0x1fff) | sh->slice_type << 13 |
-	  sh->field << 17 | sh->bottom << 18 | sh->direct_spatial << 19 | ((sh->num_ref_idx[0] - 1) & 0x1f) << 20 |
-	  ((sh->num_ref_idx[1] - 1) & 0x1f) << 25);
+	  sh->field << 17 | sh->bottom << 18 | sh->direct_spatial << 19 |
+	  ((h264_hw_nref(inst, 0) - 1) & 0x1f) << 20 |
+	  ((h264_hw_nref(inst, 1) - 1) & 0x1f) << 25);
 }
 
 /* The slice header up to num_ref_idx_active, through the AVC VLD. */
@@ -1694,8 +1710,10 @@ static int h264_parse_slice_head(struct vdec_h264_ap_inst *inst)
 	/* 7.4.3: a field picture's defaults count fields */
 	sh->num_ref_idx[0] = p->num_ref_idx_def[0] << sh->field;
 	sh->num_ref_idx[1] = sh->type == H264_B ? p->num_ref_idx_def[1] << sh->field : 1;
+	sh->ref_override = false;
 	if (sh->type == H264_P || sh->type == H264_B) {
-		if (hw_u(inst, 1)) {
+		sh->ref_override = hw_u(inst, 1);
+		if (sh->ref_override) {
 			sh->num_ref_idx[0] = hw_ue(inst) + 1;
 			if (sh->type == H264_B)
 				sh->num_ref_idx[1] = hw_ue(inst) + 1;
@@ -1908,6 +1926,22 @@ static void h264_ufo_raw(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb)
 	}
 }
 
+/* 4:0:0: the core writes no chroma; the picture's chroma is mid-grey, stored raw. */
+static void h264_mono_chroma(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb)
+{
+	struct vb2_buffer *vb = &container_of(fb, struct mtk_video_dec_buf,
+					      frame_buffer)->m2m_buf.vb.vb2_buf;
+	struct device *dev = vb->vb2_queue->alloc_devs[1] ?: vb->vb2_queue->dev;
+	const struct h264_sps *s = inst->act_sps;
+	u32 clen = ALIGN(s->mb_w * 16, 64) * ALIGN(h264_frame_h(s), 64) / 2;
+
+	if (!fb->base_c.va || fb->base_c.size < clen)
+		return;
+	memset(fb->base_c.va, 0x80, clen);
+	memset(fb->base_c.va + clen, 0xff, fb->base_c.size - clen);
+	dma_sync_single_for_device(dev, fb->base_c.dma_addr, fb->base_c.size, DMA_TO_DEVICE);
+}
+
 /* The picture is done: mark it (8.2.5) and queue its frame for output. */
 static void h264_finish(struct vdec_h264_ap_inst *inst)
 {
@@ -1974,6 +2008,8 @@ static void h264_finish(struct vdec_h264_ap_inst *inst)
 	inst->prev_frame_num_offset = sh->mmco5 ? 0 : inst->frame_num_offset;
 	if (cur->field_coded || inst->raw)
 		h264_ufo_raw(inst, cur->fb);
+	if (!inst->act_sps->chroma_format_idc)
+		h264_mono_chroma(inst, cur->fb);
 	cur->output = true;
 	inst->fill = cur->fb;
 	i = inst->cur;
