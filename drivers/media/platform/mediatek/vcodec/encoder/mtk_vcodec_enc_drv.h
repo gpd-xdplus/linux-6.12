@@ -233,6 +233,20 @@ static inline struct mtk_vcodec_enc_ctx *ctrl_to_enc_ctx(struct v4l2_ctrl *ctrl)
 	return container_of(ctrl->handler, struct mtk_vcodec_enc_ctx, ctrl_hdl);
 }
 
+/* Loads the VPU firmware once, for the paths that still use it. */
+static inline int mtk_venc_need_fw(struct mtk_vcodec_enc_ctx *ctx)
+{
+	struct mtk_vcodec_enc_dev *dev = ctx->dev;
+	int ret = mtk_vcodec_fw_load_firmware(dev->fw_handler);
+
+	if (ret < 0) {
+		dev_err(&dev->plat_dev->dev, "VPU firmware did not load: %d\n", ret);
+		return ret;
+	}
+	dev->enc_capability = mtk_vcodec_fw_get_venc_capa(dev->fw_handler);
+	return 0;
+}
+
 static inline bool mtk_venc_offers_hevc(struct mtk_vcodec_enc_dev *dev)
 {
 	const struct mtk_vcodec_enc_pdata *pdata = dev->venc_pdata;

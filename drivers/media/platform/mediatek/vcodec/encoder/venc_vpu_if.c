@@ -140,6 +140,10 @@ int vpu_enc_init(struct venc_vpu_inst *vpu)
 	vpu->failure = 0;
 	vpu->ctx->vpu_inst = vpu;
 
+	status = mtk_venc_need_fw(vpu->ctx);
+	if (status)
+		return status;
+
 	status = mtk_vcodec_fw_ipi_register(vpu->ctx->dev->fw_handler, vpu->id,
 					    vpu_enc_ipi_handler, "venc",
 					    vpu->ctx->dev);

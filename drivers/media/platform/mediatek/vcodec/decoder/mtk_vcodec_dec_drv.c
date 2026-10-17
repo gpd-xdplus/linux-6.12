@@ -262,26 +262,7 @@ static int fops_vcodec_open(struct file *file)
 	ctx->empty_flush_buf.vb.vb2_buf.vb2_queue = src_vq;
 	mtk_vcodec_dec_set_default_params(ctx);
 
-	if (v4l2_fh_is_singular(&ctx->fh)) {
-		/*
-		 * Does nothing if firmware was already loaded.
-		 */
-		ret = mtk_vcodec_fw_load_firmware(dev->fw_handler);
-		if (ret < 0) {
-			/*
-			 * Return 0 if downloading firmware successfully,
-			 * otherwise it is failed
-			 */
-			mtk_v4l2_vdec_err(ctx, "failed to load firmware!");
-			goto err_load_fw;
-		}
-
-		dev->dec_capability =
-			mtk_vcodec_fw_get_vdec_capa(dev->fw_handler);
-
-		mtk_v4l2_vdec_dbg(0, ctx, "decoder capability %x", dev->dec_capability);
-	}
-
+	/* The firmware loads when a session first takes a firmware path. */
 	ctx->dev->vdec_pdata->init_vdec_params(ctx);
 
 	spin_lock_irqsave(&dev->dev_ctx_lock, flags);
@@ -294,8 +275,6 @@ static int fops_vcodec_open(struct file *file)
 	return ret;
 
 	/* Deinit when failure occurred */
-err_load_fw:
-	v4l2_m2m_ctx_release(ctx->m2m_ctx);
 err_m2m_ctx_init:
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 err_ctrls_setup:

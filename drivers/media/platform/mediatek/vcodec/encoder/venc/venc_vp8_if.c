@@ -130,7 +130,14 @@ struct venc_vp8_inst {
 	struct venc_vp8_vsi *vsi;
 	struct mtk_vcodec_enc_ctx *ctx;
 	bool ap;
+	bool rcprog;
 	u32 *st;
+	/* AP rate control for our engine program: bits = complexity / step(q) */
+	bool key;
+	u32 q;
+	u64 cplx_i;
+	u64 cplx_p;
+	s64 rc_debt;
 };
 
 static inline u32 vp8_enc_read_reg(struct venc_vp8_inst *inst, u32 addr)
@@ -154,6 +161,82 @@ static inline u32 vp8_enc_read_reg(struct venc_vp8_inst *inst, u32 addr)
 static bool vp8_enc_ap = true;
 module_param(vp8_enc_ap, bool, 0644);
 MODULE_PARM_DESC(vp8_enc_ap, "Encode VP8 from the AP; 0 uses the VPU (new sessions)");
+
+/*
+ * Our own program for the encoder's rate-control engine, in place of the
+ * vendor microcode: each frame it hands the q index the AP leaves in VENC
+ * 0x050[6:0] to the core (port 27) and acknowledges the four events.
+ */
+static int vp8_enc_rcprog = 1;
+module_param(vp8_enc_rcprog, int, 0644);
+MODULE_PARM_DESC(vp8_enc_rcprog, "VP8 rate-control engine program: 1 ours (q from the AP), 0 the vendor microcode");
+
+static int vp8_enc_q = -1;
+module_param(vp8_enc_q, int, 0644);
+MODULE_PARM_DESC(vp8_enc_q, "VP8 q index (0-127) with our engine program; -1: AP rate control");
+
+static bool vp8_enc_rctrace;
+module_param(vp8_enc_rctrace, bool, 0644);
+
+/* libvpx's ac_qlookup: the quantizer step of each q index. */
+static const u16 vp8_ac_q[128] = {
+	4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+	20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+	36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+	52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76,
+	78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108,
+	110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 149, 152,
+	155, 158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209,
+	213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
+};
+
+/* As measured, the mask's immediate is read one bit down: 0xfe gives 0x7f. */
+static int vp8_enc_lf = -1;
+module_param(vp8_enc_lf, int, 0644);
+
+static const u32 vp8_rc_prog[] = {
+	0x08000242,	/* E1: li r42, 2 */
+	0x0b042211,	/* out p11, r42 (ack) */
+	0x0a800000,	/* halt */
+	0x0ac02843,	/* E2: in r43, VENC 0x050 */
+	0x0800fe97,	/* li r97, 0x7f */
+	0x02a1970b,	/* and r0b, r43, r97 */
+	0x0b00b227,	/* out p27, r0b: the q index */
+	0x05618844,	/* shr r44, r43, 8 */
+	0x0b04474f,	/* out7 p4f, r44: the loop-filter level */
+	0x08000442,	/* li r42, 4 */
+	0x0b042211,	/* out p11, r42 */
+	0x0a800000,	/* halt */
+	0x08000842,	/* E3: li r42, 8 */
+	0x0b042211,	/* out p11, r42 */
+	0x0a800000,	/* halt */
+	0x08001042,	/* E4: li r42, 0x10 */
+	0x0b042211,	/* out p11, r42 */
+	0x0a800000,	/* halt */
+};
+
+/* Loop-filter level per q index, as the vendor microcode picks it (measured). */
+static const u8 vp8_rc_lf[128] = {
+	0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2,
+	2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5, 5, 6, 6,
+	6, 6, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11,
+	11, 11, 12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 15, 16, 16, 17,
+	17, 17, 18, 18, 18, 19, 19, 20, 20, 21, 21, 21, 22, 22, 23, 24,
+	24, 24, 25, 25, 26, 26, 27, 27, 28, 28, 28, 29, 29, 30, 30, 31,
+	31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 38, 38, 39, 40,
+	40, 40, 41, 42, 42, 43, 44, 45, 45, 46, 46, 47, 47, 48, 48, 49,
+};
+
+/* The container: a 0x40-byte header (event 2-4 entry words at 0x14-0x1c), then code. */
+static void vp8_rc_prog_fill(u32 *w)
+{
+	memset(w, 0, 0x4040);
+	w[1] = 0x100;
+	w[5] = 3;
+	w[6] = 12;
+	w[7] = 15;
+	memcpy(w + 16, vp8_rc_prog, sizeof(vp8_rc_prog));
+}
 
 static bool vp8_enc_regdump;
 module_param(vp8_enc_regdump, bool, 0644);
@@ -200,6 +283,68 @@ static void vp8_enc_dump_regs(struct venc_vp8_inst *inst)
 #define ST_REF_GOLD		0x40
 #define ST_TS_A			0x41
 #define ST_TS_B			0x42
+
+static u32 vp8_rc_fps(struct venc_vp8_inst *inst)
+{
+	return inst->st[ST_FPS_RUN] ? inst->st[ST_FPS_RUN] : 30;
+}
+
+/*
+ * The lowest q whose predicted rest-of-GOP plus one more GOP fits the
+ * budget, the debt repaid over two seconds, at most 8 steps per frame.
+ */
+static void vp8_rc_pick(struct venc_vp8_inst *inst)
+{
+	u32 *s = inst->st, fps = vp8_rc_fps(inst), n = s[ST_GOP_RUN] ? s[ST_GOP_RUN] : 2 * fps;
+	u64 frame_bits = (u64)s[ST_KBPS] * 1000 / fps, cplx, budget;
+	u32 left = n - s[ST_FRAME] % n;
+	int q, lo, hi;
+	s64 b;
+
+	if (!s[ST_KBPS] || !inst->cplx_i)
+		return;
+	if (!inst->cplx_p)
+		inst->cplx_p = inst->cplx_i / 4;
+	cplx = (inst->key ? inst->cplx_i : inst->cplx_p) +
+	       (u64)(left - 1 + n - 1) * inst->cplx_p + inst->cplx_i;
+	b = (s64)frame_bits * (left + n);
+	b -= div_s64(inst->rc_debt * (left + n), 2 * fps);
+	budget = max_t(s64, b, frame_bits * (left + n) / 4);
+	lo = max_t(int, (int)inst->q - 8, 4);
+	hi = min_t(int, (int)inst->q + 8, 127);
+	for (q = lo; q < hi; q++)
+		if (div64_u64(cplx, vp8_ac_q[q]) <= budget)
+			break;
+	inst->q = q;
+}
+
+/* First frame: about 0.1 bit per pixel at q 40, the step doubling per halving. */
+static u32 vp8_rc_start_q(struct venc_vp8_inst *inst)
+{
+	u64 px = (u64)vp8_rc_fps(inst) * inst->st[ST_W] * inst->st[ST_H];
+	u64 mbpp = px ? div64_u64((u64)inst->st[ST_KBPS] * 1000000, px) : 100;
+	u32 q, want = mbpp ? div64_u64(100ULL * vp8_ac_q[40], mbpp) : 284;
+
+	for (q = 4; q < 127 && vp8_ac_q[q] < want; q++)
+		;
+	return q;
+}
+
+static void vp8_rc_update(struct venc_vp8_inst *inst, u32 bytes)
+{
+	u64 bits = (u64)bytes * 8, c = bits * vp8_ac_q[inst->q];
+
+	if (!inst->st[ST_KBPS] || vp8_enc_q >= 0)
+		return;
+	inst->rc_debt += bits - (u64)inst->st[ST_KBPS] * 1000 / vp8_rc_fps(inst);
+	if (vp8_enc_rctrace)
+		pr_info("XDVP8E rc frame %u %c q %u bits %llu debt %lld\n", inst->st[ST_FRAME],
+			inst->key ? 'K' : 'P', inst->q, bits, inst->rc_debt);
+	if (inst->key)
+		inst->cplx_i = inst->cplx_i ? (inst->cplx_i + c) / 2 : c;
+	else
+		inst->cplx_p = inst->cplx_p ? (inst->cplx_p * 3 + c) / 4 : c;
+}
 
 static inline void vp8_ap_write(struct venc_vp8_inst *inst, u32 reg, u32 val)
 {
@@ -426,6 +571,14 @@ static void vp8_ap_encode(struct venc_vp8_inst *inst, struct venc_frm_buf *frm_b
 		vp8_ap_write(inst, 0x050, 0x7f00);
 		vp8_ap_write(inst, 0x054, layer << 16 | 0x2300724);
 	}
+	if (inst->rcprog) {
+		u32 q;
+
+		inst->key = key;
+		vp8_rc_pick(inst);
+		q = vp8_enc_q >= 0 ? min(vp8_enc_q, 127) : inst->q;
+		vp8_ap_write(inst, 0x050, (vp8_enc_lf >= 0 ? vp8_enc_lf : vp8_rc_lf[q]) << 8 | q);
+	}
 
 	vp8_ap_write(inst, 0x068, bs_size >> 7);
 	vp8_ap_write(inst, 0x0e4, s[ST_WB_SIZE(VENC_VP8_VPU_WORK_BUF_BS_HEADER)] >> 7);
@@ -512,12 +665,20 @@ static int vp8_enc_alloc_work_buf(struct venc_vp8_inst *inst)
 		 * So we need use memcpy to copy RC_CODEx from VPU addr into IO
 		 * virtual addr in 'iova' field for reg setting in VPU side.
 		 */
-		if (i == VENC_VP8_VPU_WORK_BUF_RC_CODE ||
+		if (inst->rcprog && i == VENC_VP8_VPU_WORK_BUF_RC_CODE) {
+			vp8_rc_prog_fill(inst->work_bufs[i].va);
+		} else if (inst->rcprog && i == VENC_VP8_VPU_WORK_BUF_RC_INFO) {
+			memset(inst->work_bufs[i].va, 0, wb[i].size);
+		} else if (i == VENC_VP8_VPU_WORK_BUF_RC_CODE ||
 		    i == VENC_VP8_VPU_WORK_BUF_RC_CODE2 ||
 		    i == VENC_VP8_VPU_WORK_BUF_RC_CODE3) {
 			struct mtk_vcodec_fw *handler;
 			void *tmp_va;
 
+			/* the rate-control microcode lives in the VPU's data image */
+			ret = mtk_venc_need_fw(inst->ctx);
+			if (ret)
+				goto err_alloc;
 			handler = inst->vpu_inst.ctx->dev->fw_handler;
 			tmp_va = mtk_vcodec_fw_map_dm_addr(handler,
 							   wb[i].vpua);
@@ -644,6 +805,8 @@ static int vp8_enc_encode_frame(struct venc_vp8_inst *inst,
 		mtk_venc_err(inst->ctx, "vp8_enc_compose_one_frame failed");
 		return -EINVAL;
 	}
+	if (inst->rcprog)
+		vp8_rc_update(inst, *bs_size);
 
 	inst->frm_cnt++;
 	mtk_venc_debug(inst->ctx, "<-size=%d key_frm=%d", *bs_size, inst->vpu_inst.is_key_frm);
@@ -739,12 +902,20 @@ static int vp8_enc_set_param(void *handle,
 		inst->vsi->config.gop_size = enc_prm->gop_size;
 		inst->vsi->config.framerate = enc_prm->frm_rate;
 		inst->vsi->config.ts_mode = inst->ts_mode;
+		/* our engine program has no temporal layers */
+		inst->rcprog = inst->ap && vp8_enc_rcprog && !inst->ts_mode;
 		if (inst->ap)
 			ret = vp8_ap_set_param(inst, type, 0);
 		else
 			ret = vpu_enc_set_param(&inst->vpu_inst, type, enc_prm);
 		if (ret)
 			break;
+		if (inst->rcprog) {
+			inst->q = vp8_rc_start_q(inst);
+			inst->cplx_i = 0;
+			inst->cplx_p = 0;
+			inst->rc_debt = 0;
+		}
 		if (inst->work_buf_allocated) {
 			vp8_enc_free_work_buf(inst);
 			inst->work_buf_allocated = false;

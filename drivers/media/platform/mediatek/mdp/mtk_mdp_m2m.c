@@ -548,6 +548,10 @@ static void mtk_mdp_m2m_worker(struct work_struct *work)
 		goto worker_end;
 	}
 
+	if (!mtk_mdp_ctx_state_is_set(ctx, MTK_MDP_VPU_INIT)) {
+		dev_err(&mdp->pdev->dev, "job needs the VPU, which was not set up");
+		goto worker_end;
+	}
 	mtk_mdp_hw_set_input_addr(ctx, &ctx->s_frame.addr);
 	mtk_mdp_hw_set_output_addr(ctx, &ctx->d_frame.addr);
 
@@ -772,13 +776,34 @@ static int mtk_mdp_m2m_reqbufs(struct file *file, void *fh,
 	return v4l2_m2m_reqbufs(file, ctx->m2m_ctx, reqbufs);
 }
 
+/* Load the VPU firmware and hook its IPI, once. */
+static int mtk_mdp_vpu_ready(struct mtk_mdp_dev *mdp)
+{
+	int ret = 0;
+
+	mutex_lock(&mdp->lock);
+	if (!mdp->vpu_ready) {
+		ret = vpu_load_firmware(mdp->vpu_dev);
+		if (!ret)
+			ret = mtk_mdp_vpu_register(mdp->pdev);
+		if (ret)
+			dev_err(&mdp->pdev->dev, "VPU not available: %d\n", ret);
+		mdp->vpu_ready = !ret;
+	}
+	mutex_unlock(&mdp->lock);
+	return ret;
+}
+
 static int mtk_mdp_m2m_streamon(struct file *file, void *fh,
 				enum v4l2_buf_type type)
 {
 	struct mtk_mdp_ctx *ctx = fh_to_ctx(fh);
 	int ret;
 
-	if (!mtk_mdp_ctx_state_is_set(ctx, MTK_MDP_VPU_INIT)) {
+	if (!mtk_mdp_ctx_state_is_set(ctx, MTK_MDP_VPU_INIT) && !mtk_mdp_direct_job(ctx)) {
+		ret = mtk_mdp_vpu_ready(ctx->mdp_dev);
+		if (ret)
+			return ret;
 		ret = mtk_mdp_vpu_init(&ctx->vpu);
 		if (ret < 0) {
 			dev_err(&ctx->mdp_dev->pdev->dev,
@@ -1132,21 +1157,8 @@ static int mtk_mdp_m2m_open(struct file *file)
 		goto error_m2m_ctx;
 	}
 	ctx->fh.m2m_ctx = ctx->m2m_ctx;
-	if (mdp->ctx_num++ == 0) {
-		ret = vpu_load_firmware(mdp->vpu_dev);
-		if (ret < 0) {
-			dev_err(&mdp->pdev->dev,
-				"vpu_load_firmware failed %d\n", ret);
-			goto err_load_vpu;
-		}
-
-		ret = mtk_mdp_vpu_register(mdp->pdev);
-		if (ret < 0) {
-			dev_err(&mdp->pdev->dev,
-				"mdp_vpu register failed %d\n", ret);
-			goto err_load_vpu;
-		}
-	}
+	/* The VPU firmware loads at the first stream the direct path cannot take. */
+	mdp->ctx_num++;
 
 	list_add(&ctx->list, &mdp->ctx_list);
 	mutex_unlock(&mdp->lock);
@@ -1165,9 +1177,6 @@ static int mtk_mdp_m2m_open(struct file *file)
 
 	return 0;
 
-err_load_vpu:
-	mdp->ctx_num--;
-	v4l2_m2m_ctx_release(ctx->m2m_ctx);
 error_m2m_ctx:
 	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
 error_ctrls:
@@ -1191,7 +1200,8 @@ static int mtk_mdp_m2m_release(struct file *file)
 	v4l2_ctrl_handler_free(&ctx->ctrl_handler);
 	v4l2_fh_del(&ctx->fh);
 	v4l2_fh_exit(&ctx->fh);
-	mtk_mdp_vpu_deinit(&ctx->vpu);
+	if (mtk_mdp_ctx_state_is_set(ctx, MTK_MDP_VPU_INIT))
+		mtk_mdp_vpu_deinit(&ctx->vpu);
 	mdp->ctx_num--;
 	list_del_init(&ctx->list);
 

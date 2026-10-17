@@ -40,6 +40,7 @@
 
 /* MMSYS_CONFIG routing for RDMA1 -> RSZ2 -> WROT1 */
 #define MMSYS_MDP_PRZ2_MOUT_EN		0x02c
+#define MMSYS_SW0_RST_B			0x140	/* 0 resets: bit 4 RDMA1, 7 RSZ2, 12 WROT1 */
 #define MMSYS_MDP_PRZ2_SEL_IN		0x060
 #define MMSYS_MDP_WROT1_SEL_IN		0x080
 #define PRZ2_MOUT_TO_WROT1		BIT(1)
@@ -344,8 +345,12 @@ static void mdp_direct_reset(struct mtk_mdp_direct *d)
 
 	writel(1, d->rdma + RDMA_RESET);
 	if (readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, v & BIT(8), 2,
-			       2000))
-		dev_warn(d->dev, "RDMA1 reset not idle: %08x\n", v);
+			       2000)) {
+		/* wedged on bad input: the vendor's MMSYS soft reset of RDMA1, RSZ2, WROT1 */
+		dev_warn(d->dev, "RDMA1 reset not idle: %08x, resetting from MMSYS\n", v);
+		writel(~(u32)(BIT(4) | BIT(7) | BIT(12)), d->mmsys + MMSYS_SW0_RST_B);
+		writel(~0U, d->mmsys + MMSYS_SW0_RST_B);
+	}
 	writel(0, d->rdma + RDMA_RESET);
 
 	mdp_wr(d->rsz, RSZ_ENABLE, BIT(16), BIT(16));
