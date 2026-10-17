@@ -34,7 +34,7 @@ static const struct {
 	{ "HWB", VDEC_HWB, 0x800, 0x100 },
 	{ "HWG", VDEC_HWG, 0x400, 0x100 },
 	/* AD's H.264 state words; 0x228 and up are trigger and parse ports */
-	{ "ADH", VDEC_AD, 0x228, 0x84 },
+	{ "ADH", VDEC_AD, 0x220, 0x84 },
 };
 
 bool vdec_regdump_due(void)
