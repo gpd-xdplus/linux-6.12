@@ -135,6 +135,11 @@ struct venc_vp8_inst {
 	/* AP rate control for our engine program: bits = complexity / step(q) */
 	bool key;
 	u32 q;
+	/* header probabilities sent through the engine (program 2) */
+	u8 pt_cur[108];
+	bool pt_valid;
+	bool pt_prev_key;
+	u32 pt_key_coded, pt_key_total;
 	u64 cplx_i;
 	u64 cplx_p;
 	s64 rc_debt;
@@ -253,11 +258,11 @@ static const u8 vp8_rc_h[128] = {
 /*
  * Program 2: also derives every q-dependent rate-distortion port the vendor
  * microcode sets, from q, the loop-filter level, dc_q and a step in 0x050,
- * and sends the skip probability from the last frame's statistics.
+ * and sends the header probability table (vp8_pt_build) at each frame start.
  * Built by tools/vpu_re/rc_engine/vp8rc_asm.py.
  */
-static const u32 vp8_rc_prog2[] = {	/* header + 580 words */
-	0x00000000, 0x00000100, 0x00000000, 0x00000000, 0x00000000, 0x00000005, 0x00000223, 0x00000226,
+static const u32 vp8_rc_prog2[] = {	/* header + 1414 words */
+	0x00000000, 0x00000100, 0x00000000, 0x00000000, 0x00000000, 0x00000005, 0x0000033f, 0x00000342,
 	0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
 	0x08000244, 0x0b04424e, 0x08000242, 0x0b042211, 0x0a800000, 0x0ac02843, 0x0801feae, 0x0800fe97,
 	0x02a1970b, 0x00c5809b, 0x05618844, 0x08007e97, 0x02a21734, 0x05619044, 0x0801fe97, 0x02a21710,
@@ -325,13 +330,117 @@ static const u32 vp8_rc_prog2[] = {	/* header + 580 words */
 	0x0b025244, 0x044b0326, 0x05530726, 0x00d30096, 0x00929625, 0x0b02524a, 0x08003096, 0x01899625,
 	0x05528725, 0x0b025245, 0x04498326, 0x05530726, 0x00d30096, 0x00929625, 0x0b02524b, 0x0802bc44,
 	0x0b04421a, 0x0b03474f, 0x0b884212, 0x0bc00044, 0x0b044751, 0x0b8a4bd4, 0x0bc00044, 0x0b044752,
-	0x0ac00843, 0x05618144, 0x08000297, 0x02a21744, 0x0b044750, 0x0800009a, 0x0ce61a03, 0x0b8501dc,
-	0x0bc0204c, 0x0800004d, 0x0b04d733, 0x0b04c734, 0x0800024e, 0x0b04e731, 0x0b04d731, 0x0b00b227,
-	0x08000442, 0x0b042211, 0x0a800000, 0x08000842, 0x0b042211, 0x0a800000, 0x0800024e, 0x0800004d,
-	0x0b04e736, 0x0b04d736, 0x0b04e738, 0x0b04d738, 0x0ace8846, 0x0ace8a47, 0x00e38098, 0x00a31848,
-	0x0801b84a, 0x0800009a, 0x0ca41a0b, 0x0802009c, 0x01a31c49, 0x00e40099, 0x0224994a, 0x0800029a,
-	0x0d651a02, 0x0800024a, 0x0801fe9a, 0x0de51a02, 0x0801fe4a, 0x0b850100, 0x0bc0204b, 0x00e5009d,
-	0x00a59d4c, 0x08001042, 0x0b042211, 0x0a800000,
+	0x0ac00843, 0x05618144, 0x08000297, 0x02a21744, 0x0b044750, 0x0800024e, 0x0800004d, 0x0b84ab1e,
+	0x0bca0a9c, 0x0ca59c09, 0x0b8501dc, 0x0bc0204c, 0x0800004f, 0x0b04f733, 0x0b04c734, 0x0b04e731,
+	0x0b04d731, 0x08c00339, 0x0800004f, 0x0b04f733, 0x0b080734, 0x0b04e731, 0x0b04d731, 0x0800024f,
+	0x0b04f733, 0x0b081734, 0x0b04e731, 0x0b04d731, 0x0800044f, 0x0b04f733, 0x0b082734, 0x0b04e731,
+	0x0b04d731, 0x0800064f, 0x0b04f733, 0x0b083734, 0x0b04e731, 0x0b04d731, 0x0800084f, 0x0b04f733,
+	0x0b084734, 0x0b04e731, 0x0b04d731, 0x08000a4f, 0x0b04f733, 0x0b085734, 0x0b04e731, 0x0b04d731,
+	0x08000c4f, 0x0b04f733, 0x0b086734, 0x0b04e731, 0x0b04d731, 0x08000e4f, 0x0b04f733, 0x0b087734,
+	0x0b04e731, 0x0b04d731, 0x0800104f, 0x0b04f733, 0x0b088734, 0x0b04e731, 0x0b04d731, 0x0800124f,
+	0x0b04f733, 0x0b089734, 0x0b04e731, 0x0b04d731, 0x0800144f, 0x0b04f733, 0x0b08a734, 0x0b04e731,
+	0x0b04d731, 0x0800164f, 0x0b04f733, 0x0b08b734, 0x0b04e731, 0x0b04d731, 0x0800184f, 0x0b04f733,
+	0x0b08c734, 0x0b04e731, 0x0b04d731, 0x08001a4f, 0x0b04f733, 0x0b08d734, 0x0b04e731, 0x0b04d731,
+	0x08001c4f, 0x0b04f733, 0x0b08e734, 0x0b04e731, 0x0b04d731, 0x08001e4f, 0x0b04f733, 0x0b08f734,
+	0x0b04e731, 0x0b04d731, 0x0800204f, 0x0b04f733, 0x0b0da734, 0x0b04e731, 0x0b04d731, 0x0800224f,
+	0x0b04f733, 0x0b0db734, 0x0b04e731, 0x0b04d731, 0x0800244f, 0x0b04f733, 0x0b0dc734, 0x0b04e731,
+	0x0b04d731, 0x0800264f, 0x0b04f733, 0x0b0dd734, 0x0b04e731, 0x0b04d731, 0x0800284f, 0x0b04f733,
+	0x0b0de734, 0x0b04e731, 0x0b04d731, 0x08002a4f, 0x0b04f733, 0x0b0df734, 0x0b04e731, 0x0b04d731,
+	0x08002c4f, 0x0b04f733, 0x0b0e0734, 0x0b04e731, 0x0b04d731, 0x08002e4f, 0x0b04f733, 0x0b0e1734,
+	0x0b04e731, 0x0b04d731, 0x0800304f, 0x0b04f733, 0x0b0e2734, 0x0b04e731, 0x0b04d731, 0x0800324f,
+	0x0b04f733, 0x0b0e3734, 0x0b04e731, 0x0b04d731, 0x0800344f, 0x0b04f733, 0x0b0e4734, 0x0b04e731,
+	0x0b04d731, 0x0800364f, 0x0b04f733, 0x0b0e5734, 0x0b04e731, 0x0b04d731, 0x0800384f, 0x0b04f733,
+	0x0b0e6734, 0x0b04e731, 0x0b04d731, 0x08003a4f, 0x0b04f733, 0x0b0e7734, 0x0b04e731, 0x0b04d731,
+	0x08003c4f, 0x0b04f733, 0x0b0e8734, 0x0b04e731, 0x0b04d731, 0x08003e4f, 0x0b04f733, 0x0b0e9734,
+	0x0b04e731, 0x0b04d731, 0x0800404f, 0x0b04f733, 0x0b0ea734, 0x0b04e731, 0x0b04d731, 0x0800424f,
+	0x0b04f733, 0x0b0eb734, 0x0b04e731, 0x0b04d731, 0x0800444f, 0x0b04f733, 0x0b0ec734, 0x0b04e731,
+	0x0b04d731, 0x0800464f, 0x0b04f733, 0x0b0ed734, 0x0b04e731, 0x0b04d731, 0x0800484f, 0x0b04f733,
+	0x0b0ee734, 0x0b04e731, 0x0b04d731, 0x08004a4f, 0x0b04f733, 0x0b0ef734, 0x0b04e731, 0x0b04d731,
+	0x08004c4f, 0x0b04f733, 0x0b0f0734, 0x0b04e731, 0x0b04d731, 0x08004e4f, 0x0b04f733, 0x0b0f1734,
+	0x0b04e731, 0x0b04d731, 0x0800504f, 0x0b04f733, 0x0b0f2734, 0x0b04e731, 0x0b04d731, 0x0800524f,
+	0x0b04f733, 0x0b0f3734, 0x0b04e731, 0x0b04d731, 0x0800544f, 0x0b04f733, 0x0b0f4734, 0x0b04e731,
+	0x0b04d731, 0x0800564f, 0x0b04f733, 0x0b0f5734, 0x0b04e731, 0x0b04d731, 0x0800584f, 0x0b04f733,
+	0x0b0f6734, 0x0b04e731, 0x0b04d731, 0x08005a4f, 0x0b04f733, 0x0b0f7734, 0x0b04e731, 0x0b04d731,
+	0x08005c4f, 0x0b04f733, 0x0b0f8734, 0x0b04e731, 0x0b04d731, 0x08005e4f, 0x0b04f733, 0x0b0f9734,
+	0x0b04e731, 0x0b04d731, 0x0800604f, 0x0b04f733, 0x0b0fa734, 0x0b04e731, 0x0b04d731, 0x0800624f,
+	0x0b04f733, 0x0b0fb734, 0x0b04e731, 0x0b04d731, 0x0800644f, 0x0b04f733, 0x0b0fc734, 0x0b04e731,
+	0x0b04d731, 0x0800664f, 0x0b04f733, 0x0b0fd734, 0x0b04e731, 0x0b04d731, 0x0800684f, 0x0b04f733,
+	0x0b0fe734, 0x0b04e731, 0x0b04d731, 0x08006a4f, 0x0b04f733, 0x0b0ff734, 0x0b04e731, 0x0b04d731,
+	0x0ac00843, 0x05618244, 0x08000297, 0x02a21744, 0x0800009a, 0x0ca21a04, 0x08001c4f, 0x0b04f735,
+	0x0b04d735, 0x0b04e732, 0x0b04d732, 0x0b00b227, 0x08000442, 0x0b042211, 0x0a800000, 0x08000842,
+	0x0b042211, 0x0a800000, 0x0800024e, 0x0800004d, 0x0b04e736, 0x0b04d736, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41850, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41851, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41852, 0x0ace8c46, 0x04631048,
+	0x0ace8e98, 0x00a41853, 0x0ace9046, 0x04631048, 0x0ace9298, 0x00a41854, 0x0ace9446, 0x04631048,
+	0x0ace9698, 0x00a41855, 0x0ace9846, 0x04631048, 0x00e40056, 0x0b04e738, 0x0b04d738, 0x0ace7446,
+	0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41857, 0x0ace8c46, 0x04631048, 0x0ace8e98,
+	0x00a41858, 0x0ace9046, 0x04631048, 0x0ace9298, 0x00a41859, 0x0ace9446, 0x04631048, 0x0ace9698,
+	0x00a4185a, 0x0ace9846, 0x04631048, 0x00e4005b, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4185c, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4185d, 0x0ace8c99, 0x00a499c0,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4185e,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a4185f, 0x0ace8c99, 0x00a499c1, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41860, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41861, 0x0ace8c99, 0x00a499c2,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41862,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a41863, 0x0ace8c99, 0x00a499c3, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41864, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41865, 0x0ace8c99, 0x00a499c4,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41866,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a41867, 0x0ace8c99, 0x00a499c5, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41868, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41869, 0x0ace8c99, 0x00a499c6,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4186a,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a4186b, 0x0ace8c99, 0x00a499c7, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4186c, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4186d, 0x0ace8c99, 0x00a499c8,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4186e,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a4186f, 0x0ace8c99, 0x00a499c9, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41870, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41871, 0x0ace8c99, 0x00a499ca,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41872,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a41873, 0x0ace8c99, 0x00a499cb, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41874, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41875, 0x0ace8c99, 0x00a499cc,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41876,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a41877, 0x0ace8c99, 0x00a499cd, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41878, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a41879, 0x0ace8c99, 0x00a499ce,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4187a,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a4187b, 0x0ace8c99, 0x00a499cf, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4187c, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4187d, 0x0ace8c99, 0x00a499d0,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a4187e,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a4187f, 0x0ace8c99, 0x00a499d1, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b0, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b1, 0x0ace8c99, 0x00a499d2,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b2,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a418b3, 0x0ace8c99, 0x00a499d3, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b4, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b5, 0x0ace8c99, 0x00a499d4,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b6,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a418b7, 0x0ace8c99, 0x00a499d5, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b8, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418b9, 0x0ace8c99, 0x00a499d6,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418ba,
+	0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048,
+	0x0ace8a98, 0x00a418bb, 0x0ace8c99, 0x00a499d7, 0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646,
+	0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418bc, 0x0ace8c47, 0x04639049, 0x0b04e738, 0x0b04d738,
+	0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418bd, 0x0ace8c99, 0x00a499d8,
+	0x0b04e738, 0x0b04d738, 0x0ace7446, 0x0ace7646, 0x0ace8846, 0x04631048, 0x0ace8a98, 0x00a418be,
+	0x0ace8c47, 0x04639049, 0x00e480d9, 0x08001042, 0x0b042211, 0x0a800000,
 };
 
 
@@ -356,7 +465,7 @@ MODULE_PARM_DESC(vp8_enc_regdump, "Log VENC_LT 0x000-0x0fc once a frame is progr
 
 static int vp8_enc_probdump = -1;
 module_param(vp8_enc_probdump, int, 0644);
-MODULE_PARM_DESC(vp8_enc_probdump, "Log the non-zero rows of the probability buffer after frame N");
+MODULE_PARM_DESC(vp8_enc_probdump, "Log the probability buffer, engine registers and VENC registers for frames N..N+3");
 
 static void vp8_enc_dump_prob(struct venc_vp8_inst *inst)
 {
@@ -364,10 +473,10 @@ static void vp8_enc_dump_prob(struct venc_vp8_inst *inst)
 	size_t sz = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_PROB_BUF].size, o;
 	int n = 0;
 
-	const u32 *ri = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_RC_INFO].va;
+	const u8 *ri = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_RC_INFO].va;
 
-	if (ri)
-		pr_info("XDVP8P f%u rcinfo 40: %*ph\n", inst->frm_cnt, 64, ri + 0x40);
+	for (o = 0; ri && o < 0x400; o += 32)
+		pr_info("XDVP8R f%u %03zx: %32phN\n", inst->frm_cnt, o, ri + o);
 	if (!b)
 		return;
 	for (o = 0; o + 32 <= sz && n < 400; o += 32) {
@@ -383,8 +492,8 @@ static void vp8_enc_dump_regs(struct venc_vp8_inst *inst)
 	int i;
 
 	for (i = 0; i < 0x100; i += 0x20)
-		pr_info("vp8regs %s %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			inst->ap ? "ap " : "vpu", i,
+		pr_info("vp8regs %s f%u %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			inst->ap ? "ap " : "vpu", inst->frm_cnt, i,
 			readl(inst->hw_base + i), readl(inst->hw_base + i + 4),
 			readl(inst->hw_base + i + 8), readl(inst->hw_base + i + 12),
 			readl(inst->hw_base + i + 16), readl(inst->hw_base + i + 20),
@@ -596,6 +705,209 @@ static u32 vp8_ap_param_value(enum venc_set_param_type type, struct venc_enc_par
 }
 
 /* The firmware's encode: program one frame and start the engine. */
+
+/*
+ * Header probabilities for program 2. The engine latches the core's frame
+ * statistics at E4 into its register file (RC_INFO) and sends 54 words at the
+ * next E2; the AP turns the statistics into those words. Table entries: 0 skip,
+ * 1 intra, 2-9 / 10-17 column / row MV (is_short, short tree), 18-106 tree
+ * nodes 0 and 1 of the coefficient contexts the core adapts. Each entry is
+ * update flag << 8 | probability; word k = entry 2k | entry 2k+1 << 16.
+ */
+#define PT_N		107
+#define PT_SKIP		0x50
+#define PT_INTRA	0x51
+#define PT_MV_COL	0x52
+#define PT_MV_ROW	0x57
+
+static const u8 vp8_pt_def[107] = {
+	0, 0, 164, 204, 170, 119, 235, 140, 230, 228, 162, 225, 146, 172, 147, 214,
+	39, 156, 253, 136, 189, 129, 106, 126, 98, 181, 133, 78, 134, 185, 184, 150,
+	77, 110, 101, 170, 139, 37, 116, 204, 207, 160, 102, 103, 152, 177, 135, 80,
+	129, 198, 35, 131, 45, 68, 47, 253, 9, 175, 13, 73, 17, 95, 239, 90,
+	155, 77, 24, 201, 51, 69, 46, 202, 24, 126, 38, 61, 46, 112, 166, 109,
+	39, 77, 52, 124, 74, 24, 71, 182, 149, 150, 28, 108, 81, 123, 102, 20,
+	95, 222, 168, 175, 47, 116, 121, 141, 84, 42, 80,
+};
+static const u8 vp8_pt_upd[107] = {
+	0, 0, 231, 245, 253, 254, 254, 254, 254, 254, 237, 253, 253, 254, 254, 254,
+	254, 254, 176, 246, 223, 241, 249, 253, 244, 234, 254, 253, 255, 246, 239, 253,
+	254, 255, 248, 251, 255, 255, 255, 253, 251, 254, 254, 255, 254, 250, 255, 254,
+	255, 217, 255, 225, 252, 234, 250, 186, 251, 234, 251, 251, 251, 253, 236, 253,
+	251, 253, 254, 254, 254, 255, 255, 248, 255, 250, 254, 248, 254, 253, 246, 253,
+	252, 254, 254, 248, 254, 253, 255, 251, 245, 251, 253, 253, 251, 252, 253, 255,
+	254, 252, 249, 255, 255, 255, 255, 250, 255, 255, 255,
+};
+static const u8 vp8_pt_kind[107] = {
+	0, 0, 79, 72, 73, 74, 75, 76, 77, 78, 71, 64, 65, 66, 67, 68,
+	69, 70, 128, 129, 128, 129, 128, 129, 129, 128, 129, 128, 129, 129, 128, 129,
+	128, 129, 129, 128, 129, 128, 129, 129, 128, 129, 128, 129, 129, 128, 129, 128,
+	129, 128, 129, 128, 129, 128, 129, 128, 129, 128, 129, 128, 129, 129, 128, 129,
+	128, 129, 129, 128, 129, 128, 129, 128, 129, 128, 129, 128, 129, 129, 128, 129,
+	128, 129, 129, 128, 129, 128, 129, 129, 128, 129, 128, 129, 129, 128, 129, 128,
+	129, 129, 128, 129, 128, 129, 129, 128, 129, 128, 129,
+};
+static const u8 vp8_pt_grp[107] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 1, 1, 2, 2, 3, 4, 4, 5, 5, 6, 7, 7,
+	8, 8, 9, 10, 10, 11, 11, 12, 13, 13, 14, 14, 15, 16, 16, 17,
+	17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25,
+	26, 26, 27, 28, 28, 29, 29, 30, 30, 31, 31, 32, 32, 33, 34, 34,
+	35, 35, 36, 37, 37, 38, 38, 39, 40, 40, 41, 41, 42, 43, 43, 44,
+	44, 45, 46, 46, 47, 47, 48, 49, 49, 50, 50,
+};
+static const u8 vp8_pt_three[107] = {
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1,
+	1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1,
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1,
+	1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1,
+	1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1, 1,
+	1, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1,
+};
+static const u16 vp8_bit_cost[256] = {
+	0, 2048, 1792, 1642, 1536, 1454, 1386, 1329, 1280, 1236, 1198, 1162, 1130, 1101, 1073, 1048,
+	1024, 1002, 980, 961, 942, 924, 906, 890, 874, 859, 845, 831, 817, 804, 792, 780,
+	768, 757, 746, 735, 724, 714, 705, 695, 686, 676, 668, 659, 650, 642, 634, 626,
+	618, 611, 603, 596, 589, 582, 575, 568, 561, 555, 548, 542, 536, 530, 524, 518,
+	512, 506, 501, 495, 490, 484, 479, 474, 468, 463, 458, 453, 449, 444, 439, 434,
+	430, 425, 420, 416, 412, 407, 403, 399, 394, 390, 386, 382, 378, 374, 370, 366,
+	362, 358, 355, 351, 347, 343, 340, 336, 333, 329, 326, 322, 319, 315, 312, 309,
+	305, 302, 299, 296, 292, 289, 286, 283, 280, 277, 274, 271, 268, 265, 262, 259,
+	256, 253, 250, 247, 245, 242, 239, 236, 234, 231, 228, 226, 223, 220, 218, 215,
+	212, 210, 207, 205, 202, 200, 197, 195, 193, 190, 188, 185, 183, 181, 178, 176,
+	174, 171, 169, 167, 164, 162, 160, 158, 156, 153, 151, 149, 147, 145, 143, 140,
+	138, 136, 134, 132, 130, 128, 126, 124, 122, 120, 118, 116, 114, 112, 110, 108,
+	106, 104, 102, 101, 99, 97, 95, 93, 91, 89, 87, 86, 84, 82, 80, 78,
+	77, 75, 73, 71, 70, 68, 66, 64, 63, 61, 59, 58, 56, 54, 53, 51,
+	49, 48, 46, 44, 43, 41, 40, 38, 36, 35, 33, 32, 30, 28, 27, 25,
+	24, 22, 21, 19, 18, 16, 15, 13, 12, 10, 9, 7, 6, 4, 3, 1,
+};
+
+static const u8 vp8_pt_a[51] = {
+	0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+	0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+	0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f, 0xb0, 0xb1, 0xb2,
+	0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe,
+};
+
+static u32 vp8_pt_word_reg(int k)
+{
+	return k < 16 ? 0x80 + k : 0xda + k - 16;
+}
+
+static u8 vp8_pt_prob(u32 c0, u32 c1, u8 dflt)
+{
+	u32 t = c0 + c1, p;
+
+	if (!t)
+		return dflt;
+	p = div_u64((u64)c0 * 256 + t / 2, t);
+	return clamp_t(u32, p, 1, 255);
+}
+
+static u64 vp8_pt_cost(u32 c0, u32 c1, u8 p)
+{
+	return (u64)c0 * vp8_bit_cost[p] + (u64)c1 * vp8_bit_cost[256 - p];
+}
+
+/* Send newp if it saves more than the update costs (flag plus the value). */
+static bool vp8_pt_try(struct venc_vp8_inst *inst, int e, u32 c0, u32 c1, u8 newp,
+		       u32 value_bits)
+{
+	u8 old = inst->pt_cur[e], upd = vp8_pt_upd[e];
+	s64 save = (s64)vp8_pt_cost(c0, c1, old) - (s64)vp8_pt_cost(c0, c1, newp) -
+		   (s64)(vp8_bit_cost[256 - upd] - vp8_bit_cost[upd]) - value_bits * 256;
+
+	if (newp == old || save <= 0)
+		return false;
+	inst->pt_cur[e] = newp;
+	return true;
+}
+
+static void vp8_pt_build(struct venc_vp8_inst *inst, bool key)
+{
+	u32 *ri = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_RC_INFO].va;
+	u16 ent[PT_N + 1] = { 0 };
+	u8 skip = 220, intra = 5;
+	u32 hi, lo, e, k;
+
+	if (!ri)
+		return;
+	if (key || !inst->pt_valid) {
+		memcpy(inst->pt_cur, vp8_pt_def, PT_N);
+		inst->pt_valid = true;
+	}
+	if (inst->frm_cnt) {
+		hi = ri[PT_SKIP] >> 16;
+		lo = ri[PT_SKIP] & 0xffff;
+		if (inst->pt_prev_key) {
+			inst->pt_key_coded = hi;
+			inst->pt_key_total = hi + lo;
+		}
+		if (key)
+			skip = vp8_pt_prob(inst->pt_key_coded,
+					   inst->pt_key_total - inst->pt_key_coded, 250);
+		else
+			skip = vp8_pt_prob(hi, lo, 220);
+		intra = vp8_pt_prob(ri[PT_INTRA] >> 16, ri[PT_INTRA] & 0xffff, 5);
+	} else if (key) {
+		skip = 250;
+	}
+	for (e = 2; e < PT_N && !key && inst->frm_cnt; e++) {
+		u8 kd = vp8_pt_kind[e];
+		u32 c0, c1;
+		bool sent;
+
+		if (kd & 0x40) {
+			const u32 *r = ri + ((kd & 8) ? PT_MV_COL : PT_MV_ROW);
+			u32 v[9], i, n = kd & 7;
+
+			for (i = 0; i < 9; i++)
+				v[i] = (i & 1) ? r[i / 2] & 0xffff : r[i / 2] >> 16;
+			/* v[0] long count, v[1..8] short values 0..7 */
+			switch (n) {
+			case 7: c0 = v[1] + v[2] + v[3] + v[4] + v[5] + v[6] + v[7] + v[8]; c1 = v[0]; break;
+			case 0: c0 = v[1] + v[2] + v[3] + v[4]; c1 = v[5] + v[6] + v[7] + v[8]; break;
+			case 1: c0 = v[1] + v[2]; c1 = v[3] + v[4]; break;
+			case 2: c0 = v[1]; c1 = v[2]; break;
+			case 3: c0 = v[3]; c1 = v[4]; break;
+			case 4: c0 = v[5] + v[6]; c1 = v[7] + v[8]; break;
+			case 5: c0 = v[5]; c1 = v[6]; break;
+			default: c0 = v[7]; c1 = v[8]; break;
+			}
+			/* MV probabilities travel as 7 bits */
+			k = c0 + c1 ? div_u64((u64)c0 * 255, c0 + c1) & ~1u : 0;
+			sent = c0 + c1 && vp8_pt_try(inst, e, c0, c1, k ? k : 1, 7);
+		} else {
+			u32 g = vp8_pt_grp[e], a = ri[vp8_pt_a[g]];
+			u32 b = ri[0xc0 + g / 2], c = (g & 1) ? b & 0xffff : b >> 16;
+
+			if (!vp8_pt_three[e]) {
+				c0 = a >> 16;	/* ZERO, nonzero */
+				c1 = a & 0xffff;
+			} else if (!(kd & 1)) {
+				c0 = a >> 16;	/* EOB, the rest */
+				c1 = (a & 0xffff) + c;
+			} else {
+				c0 = a & 0xffff;
+				c1 = c;
+			}
+			sent = vp8_pt_try(inst, e, c0, c1, vp8_pt_prob(c0, c1, 128), 8);
+		}
+		ent[e] = (sent ? 0x100 : 0) | inst->pt_cur[e];
+	}
+	if (key || !inst->frm_cnt)
+		for (e = 2; e < PT_N; e++)
+			ent[e] = inst->pt_cur[e];
+	ent[0] = 0x100 | skip;
+	ent[1] = 0x100 | intra;
+	for (k = 0; k < 54; k++)
+		ri[vp8_pt_word_reg(k)] = ent[2 * k] | (u32)ent[2 * k + 1] << 16;
+	ri[0x4b] = 0x5054ab1e;		/* the engine sends the words only with this */
+	inst->pt_prev_key = key;
+}
+
 static void vp8_ap_encode(struct venc_vp8_inst *inst, struct venc_frm_buf *frm_buf,
 			  struct mtk_vcodec_mem *bs_buf)
 {
@@ -649,6 +961,8 @@ static void vp8_ap_encode(struct venc_vp8_inst *inst, struct venc_frm_buf *frm_b
 	phase = vp8_ap_mod(frame, s[ST_GOP_RUN]);
 	/* A key frame: the first one without a key period, or phase 0 of the GOP. */
 	key = (!s[ST_KEY_PERIOD] && !frame) || (s[ST_GOP_RUN] && !phase);
+	if (inst->rcprog && vp8_enc_rcprog == 2)
+		vp8_pt_build(inst, key);
 	vp8_ap_write(inst, 0x010, (phase > 1 ? 0x100 : 0) + 0x8000 + (key ? 4 : 0) +
 		     (!phase ? 2 : 0));
 	vp8_ap_write(inst, 0x014, frame);
@@ -929,7 +1243,8 @@ static int vp8_enc_encode_frame(struct venc_vp8_inst *inst,
 		if (ret)
 			return ret;
 	}
-	if (vp8_enc_regdump)
+	if (vp8_enc_regdump || (vp8_enc_probdump >= 0 && inst->frm_cnt >= vp8_enc_probdump &&
+				inst->frm_cnt < vp8_enc_probdump + 4))
 		vp8_enc_dump_regs(inst);
 
 	irq_status = vp8_enc_wait_venc_done(inst);
@@ -938,7 +1253,8 @@ static int vp8_enc_encode_frame(struct venc_vp8_inst *inst,
 		return -EIO;
 	}
 
-	if (vp8_enc_probdump == inst->frm_cnt)
+	if (vp8_enc_probdump >= 0 && inst->frm_cnt >= vp8_enc_probdump &&
+	    inst->frm_cnt < vp8_enc_probdump + 4)
 		vp8_enc_dump_prob(inst);
 	if (vp8_enc_compose_one_frame(inst, bs_buf, bs_size)) {
 		mtk_venc_err(inst->ctx, "vp8_enc_compose_one_frame failed");
