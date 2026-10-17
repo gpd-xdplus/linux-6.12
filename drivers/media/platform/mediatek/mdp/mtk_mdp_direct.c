@@ -661,6 +661,11 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 		w = cw;
 		h = ch;
 	}
+	/* Below the format's 16-pixel minimum the picture goes top-left, unscaled. */
+	if (sw < 16 && w == 16)
+		w = ALIGN(sw, 2);
+	if (sh < 16 && h == 16)
+		h = ALIGN(sh, 2);
 	if (sw & 1 && sw + 1 == w)
 		sw = w;
 	if (sh & 1 && sh + 1 == h)
@@ -713,7 +718,8 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	if (!ret)
 		ret = mdp_rsz_axis(j->in_h, j->h, true, &j->step_y, &j->rsz_ctrl);
 	if (ret)
-		dev_err(dev, "direct path scales at most 2x down\n");
+		dev_err(dev, "direct path scales at most 2x down: %ux%u -> %ux%u\n",
+			j->in_w, j->in_h, j->w, j->h);
 	return ret;
 }
 
