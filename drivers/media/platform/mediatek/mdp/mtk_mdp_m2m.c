@@ -330,6 +330,11 @@ static int mtk_mdp_try_crop(struct mtk_mdp_ctx *ctx, u32 type,
 		align_h = 1;
 		min_w = 64;
 		min_h = 32;
+		/* The direct path crops decoder tiles at any even size. */
+		if (frame->fmt && frame->fmt->pixelformat == V4L2_PIX_FMT_MT21C) {
+			min_w = 2;
+			min_h = 2;
+		}
 	} else {
 		align_w = variant->pix_align->target_w;
 		align_h = variant->pix_align->target_h;

@@ -1437,7 +1437,9 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 
 	/* A picture that never completes is still handed out, as concealment. */
 	if (!mp4_wait_done(inst)) {
-		mtk_vdec_err(inst->ctx, "MPEG-4 decode timeout");
+		mtk_vdec_err(inst->ctx, "MPEG-4 decode timeout: picture %u, type %u, %zu bytes, vld 0x%x",
+			     inst->trace_pic, hdr->pic_type, bs->size,
+			     readl(inst->reg_base.vld + MP4_VLD_ERR));
 		ret = -ETIMEDOUT;
 	}
 
