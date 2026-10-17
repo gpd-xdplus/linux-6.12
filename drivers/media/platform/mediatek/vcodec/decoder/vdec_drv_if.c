@@ -30,7 +30,7 @@ int vdec_if_init(struct mtk_vcodec_dec_ctx *ctx, unsigned int fourcc)
 		}
 		break;
 	case V4L2_PIX_FMT_H264:
-		ctx->dec_if = &vdec_h264_if;
+		ctx->dec_if = h264_dec_ap ? &vdec_h264_ap_if : &vdec_h264_if;
 		ctx->hw_id = MTK_VDEC_CORE;
 		break;
 	case V4L2_PIX_FMT_VP8_FRAME:
