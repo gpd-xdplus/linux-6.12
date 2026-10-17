@@ -165,7 +165,12 @@
 #define HEVC_MV_LIST1			0x378
 
 #define HEVC_PP_REF_CON			0x040
-#define HEVC_PP_PIC_CON			0x630
+#define HEVC_PP_PIC_CON			0x630	/* scaling_list_enabled_flag */
+#define HEVC_PP_SL_DC0			0x634
+#define HEVC_PP_SL_DC1			0x638
+#define HEVC_PP_SL_LOAD			0x504
+#define HEVC_VLD_SL_IDX			0x260
+#define HEVC_VLD_SL_DATA		0x264
 #define HEVC_PP_UFO_EN			0xc8c
 
 /* Session constants the vendor writes verbatim on every frame. */
@@ -190,10 +195,20 @@
 #define HEVC_MAX_TILE_COLS		20
 #define HEVC_MAX_TILE_ROWS		22
 #define HEVC_MAX_LT			32
+#define HEVC_MAX_DIM			4096
 #define HEVC_MAX_SPS			16
 #define HEVC_MAX_PPS			64
 #define HEVC_MV_LT_FLAGS		0x324
 #define HEVC_MV_LT_SLOTS		0x328
+
+/* Scaling factors in raster order (8x8 base for 16x16 and 32x32), and their DC. */
+struct hevc_scaling_list {
+	u8 coef[4][6][64];
+	u8 dc[4][6];
+};
+
+/* Lists per size: 4x4, 8x8, 16x16, 32x32 (two, intra and inter). */
+static const unsigned int hevc_sl_num[4] = { 6, 6, 6, 2 };
 
 /* One short-term reference picture set, in the spec's ordering. */
 struct hevc_rps {
@@ -234,6 +249,8 @@ struct hevc_sps {
 	u32 lt_poc_lsb_sps[HEVC_MAX_LT];
 	bool lt_used_sps[HEVC_MAX_LT];
 	bool scaling_list_enabled;
+	bool scaling_list_present;
+	struct hevc_scaling_list sl;
 	bool amp_enabled;
 	bool sao_enabled;
 	bool pcm_enabled;
@@ -247,6 +264,8 @@ struct hevc_sps {
 struct hevc_pps {
 	bool valid;
 	unsigned int sps_id;
+	bool scaling_list_present;
+	struct hevc_scaling_list sl;
 	bool dependent_slice_segments;
 	bool output_flag_present;
 	unsigned int num_extra_slice_header_bits;
@@ -821,6 +840,38 @@ static void hevc_set_tiles_info(struct vdec_hevc_inst *inst)
 }
 
 /*
+ * H265_HAL_WriteScalingListPP/VLD: the 16x16 and 32x32 DCs, then every matrix
+ * in raster order, four coefficients of a column per word.
+ */
+static void hevc_set_scaling_list(struct vdec_hevc_inst *inst,
+				  const struct hevc_scaling_list *sl)
+{
+	void __iomem *pp = inst->reg_base.pp, *vld = inst->reg_base.vld;
+	unsigned int size, id, k, idx = 0;
+
+	hevc_w(pp, HEVC_PP_SL_DC0, sl->dc[2][0] | sl->dc[2][1] << 8 |
+	       sl->dc[2][2] << 16 | sl->dc[2][3] << 24);
+	hevc_w(pp, HEVC_PP_SL_DC1, sl->dc[2][4] | sl->dc[2][5] << 8 |
+	       sl->dc[3][0] << 16 | sl->dc[3][1] << 24);
+	hevc_w(pp, HEVC_PP_SL_LOAD, 1);
+	for (size = 0; size < 4; size++)
+		for (id = 0; id < hevc_sl_num[size]; id++) {
+			const u8 *c = sl->coef[size][id];
+			unsigned int w = size ? 8 : 4, half;
+
+			for (k = 0; k < w; k++)
+				for (half = 0; half < (size ? 2 : 1); half++) {
+					const u8 *q = c + k + half * 32;
+
+					hevc_w(vld, HEVC_VLD_SL_IDX, idx++);
+					hevc_w(vld, HEVC_VLD_SL_DATA, q[0] | q[w] << 8 |
+					       q[2 * w] << 16 | (u32)q[3 * w] << 24);
+				}
+		}
+	hevc_w(pp, HEVC_PP_SL_LOAD, 0);
+}
+
+/*
  * The four parameter-set writers, in the vendor's order. Each word is packed
  * by the parser; the register offsets and their order are what this reproduces.
  */
@@ -830,7 +881,10 @@ static void hevc_set_param_regs(struct vdec_hevc_inst *inst)
 	void __iomem *hev = inst->reg_base.hev;
 	void __iomem *top = inst->reg_base.top;
 
-	hevc_w(inst->reg_base.pp, HEVC_PP_PIC_CON, 0x00000000);
+	hevc_w(inst->reg_base.pp, HEVC_PP_PIC_CON, inst->sps.scaling_list_enabled);
+	if (inst->sps.scaling_list_enabled)
+		hevc_set_scaling_list(inst, inst->pps.scaling_list_present ?
+				      &inst->pps.sl : &inst->sps.sl);
 
 	hevc_w(hev, HEVC_HEV_SHDR0, hdr->shdr[0]);
 	hevc_w(hev, HEVC_HEV_SHDR1, hdr->shdr[1]);
@@ -1291,23 +1345,96 @@ static void hevc_skip_ptl(struct hevc_rbsp *r, unsigned int max_sub_layers)
 	}
 }
 
-/* scaling_list_data; the values go to the hardware separately, so only skip. */
-static void hevc_skip_scaling_list(struct hevc_rbsp *r)
-{
-	unsigned int size, id, i;
+/* Table 7-6, in raster order. */
+static const u8 hevc_sl_default[2][64] = {
+	{ 16, 16, 16, 16, 17, 18, 21, 24, 16, 16, 16, 16, 17, 19, 22, 25,
+	  16, 16, 17, 18, 20, 22, 25, 29, 16, 16, 18, 21, 24, 27, 31, 36,
+	  17, 17, 20, 24, 30, 35, 41, 47, 18, 19, 22, 27, 35, 44, 54, 65,
+	  21, 22, 25, 31, 41, 54, 70, 88, 24, 25, 29, 36, 47, 65, 88, 115 },
+	{ 16, 16, 16, 16, 17, 18, 20, 24, 16, 16, 16, 17, 18, 20, 24, 25,
+	  16, 16, 17, 18, 20, 24, 25, 28, 16, 17, 18, 20, 24, 25, 28, 33,
+	  17, 18, 20, 24, 25, 28, 33, 41, 18, 20, 24, 25, 28, 33, 41, 54,
+	  20, 24, 25, 28, 33, 41, 54, 71, 24, 25, 28, 33, 41, 54, 71, 91 },
+};
 
+static void hevc_sl_set_default(struct hevc_scaling_list *sl, unsigned int size,
+				unsigned int id)
+{
+	bool inter = size == 3 ? id : id >= 3;
+
+	if (!size)
+		memset(sl->coef[0][id], 16, 16);
+	else
+		memcpy(sl->coef[size][id], hevc_sl_default[inter], 64);
+	sl->dc[size][id] = 16;
+}
+
+static void hevc_sl_defaults(struct hevc_scaling_list *sl)
+{
+	unsigned int size, id;
+
+	for (size = 0; size < 4; size++)
+		for (id = 0; id < hevc_sl_num[size]; id++)
+			hevc_sl_set_default(sl, size, id);
+}
+
+/* Raster position of each up-right diagonal scan index, 6.5.3. */
+static void hevc_diag_scan(u8 *pos, unsigned int blk)
+{
+	int x = 0, y = 0;
+	unsigned int i = 0;
+
+	while (i < blk * blk) {
+		while (y >= 0) {
+			if (x < (int)blk && y < (int)blk)
+				pos[i++] = y * blk + x;
+			y--;
+			x++;
+		}
+		y = x;
+		x = 0;
+	}
+}
+
+/* scaling_list_data, 7.3.4. */
+static int hevc_parse_scaling_list(struct hevc_rbsp *r, struct hevc_scaling_list *sl)
+{
+	u8 scan4[16], scan8[64];
+	unsigned int size, id, i;
+	int next;
+
+	hevc_diag_scan(scan4, 4);
+	hevc_diag_scan(scan8, 8);
 	for (size = 0; size < 4; size++) {
-		for (id = 0; id < 6; id += (size == 3) ? 3 : 1) {
+		unsigned int n = size ? 64 : 16;
+
+		for (id = 0; id < hevc_sl_num[size]; id++) {
 			if (!hevc_rbsp_bit(r)) {
-				hevc_rbsp_ue(r);
+				unsigned int delta = hevc_rbsp_ue(r);
+
+				if (delta > id)
+					return -EINVAL;
+				if (!delta) {
+					hevc_sl_set_default(sl, size, id);
+				} else {
+					memcpy(sl->coef[size][id], sl->coef[size][id - delta], n);
+					sl->dc[size][id] = sl->dc[size][id - delta];
+				}
 				continue;
 			}
-			if (size > 1)
-				hevc_rbsp_se(r);
-			for (i = 0; i < min(64U, 1U << (4 + (size << 1))); i++)
-				hevc_rbsp_se(r);
+			next = 8;
+			sl->dc[size][id] = 16;
+			if (size > 1) {
+				next = hevc_rbsp_se(r) + 8;
+				sl->dc[size][id] = next;
+			}
+			for (i = 0; i < n; i++) {
+				next = (next + hevc_rbsp_se(r) + 256) % 256;
+				sl->coef[size][id][size ? scan8[i] : scan4[i]] = next;
+			}
 		}
 	}
+	return 0;
 }
 
 static int hevc_parse_sps(struct vdec_hevc_inst *inst, const u8 *nal,
@@ -1379,8 +1506,12 @@ static int hevc_parse_sps(struct vdec_hevc_inst *inst, const u8 *nal,
 	sps->max_tr_depth_intra = hevc_rbsp_ue(&r);
 
 	sps->scaling_list_enabled = hevc_rbsp_bit(&r);
-	if (sps->scaling_list_enabled && hevc_rbsp_bit(&r))
-		hevc_skip_scaling_list(&r);
+	hevc_sl_defaults(&sps->sl);
+	if (sps->scaling_list_enabled) {
+		sps->scaling_list_present = hevc_rbsp_bit(&r);
+		if (sps->scaling_list_present && hevc_parse_scaling_list(&r, &sps->sl))
+			return -EINVAL;
+	}
 
 	sps->amp_enabled = hevc_rbsp_bit(&r);
 	sps->sao_enabled = hevc_rbsp_bit(&r);
@@ -1501,8 +1632,12 @@ static int hevc_parse_pps(struct vdec_hevc_inst *inst, const u8 *nal,
 			pps->tc_offset_div2 = hevc_rbsp_se(&r);
 		}
 	}
-	if (hevc_rbsp_bit(&r))			/* scaling list data present */
-		hevc_skip_scaling_list(&r);
+	pps->scaling_list_present = hevc_rbsp_bit(&r);
+	if (pps->scaling_list_present) {
+		hevc_sl_defaults(&pps->sl);
+		if (hevc_parse_scaling_list(&r, &pps->sl))
+			return -EINVAL;
+	}
 	pps->lists_modification_present = hevc_rbsp_bit(&r);
 	pps->log2_parallel_merge_level = hevc_rbsp_ue(&r) + 2;
 	pps->slice_header_extension_present = hevc_rbsp_bit(&r);
@@ -1921,14 +2056,16 @@ static int hevc_parse_headers(struct vdec_hevc_inst *inst,
 		if (end + 3 >= size)
 			end = size;
 		len = end - nal_start;
-		if (len < 3)
+		if (len < 2)
 			continue;
 
 		type = (buf[nal_start] >> 1) & 0x3f;
 
-		/* End of sequence or bitstream: the next picture starts afresh. */
+		/* End of sequence or bitstream (header only): the next picture starts afresh. */
 		if (type == 36 || type == 37)
 			inst->after_eos = true;
+		if (len < 3)
+			continue;
 		if (type == 33) {
 			ret = hevc_parse_sps(inst, buf + nal_start, len);
 			if (ret)
@@ -2443,6 +2580,12 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	hdr->width = inst->sps.width;
 	hdr->height = inst->sps.height;
+	/* The core stops past 4096 in either direction; refuse rather than time out. */
+	if (hdr->width > HEVC_MAX_DIM || hdr->height > HEVC_MAX_DIM) {
+		mtk_vdec_err(inst->ctx, "HEVC %ux%u is beyond the hardware",
+			     hdr->width, hdr->height);
+		return hevc_release_fb(inst, fb, -EINVAL);
+	}
 
 	if (ALIGN(hdr->width, 64) != inst->pic_info.buf_w ||
 	    ALIGN(hdr->height, 64) != inst->pic_info.buf_h || !inst->bufs_valid) {
@@ -2498,8 +2641,8 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (inst->slice.nal_type >= 16 && inst->slice.nal_type <= 23 && inst->no_rasl) {
 		unsigned int j;
 
-		/* After an end of sequence everything is output; otherwise C.5.2.2. */
-		if (inst->slice.no_output_of_prior_pics && !inst->after_eos) {
+		/* C.5.2.2: a CRA here discards what is still waiting, whatever its flag. */
+		if (inst->slice.no_output_of_prior_pics || inst->slice.nal_type == 21) {
 			while (inst->npend)
 				hevc_push_free(inst, inst->pend[--inst->npend].fb);
 		} else {
