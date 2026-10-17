@@ -1207,7 +1207,7 @@ static int validate_vsi_array_indexes(struct vdec_vp9_inst *inst,
  * and the symbol counts back after the frame for libvpx's adaptation. Output
  * is the compressed (UFO) MT21C every decoder of this SoC writes.
  */
-static bool vp9_dec_ap;
+static bool vp9_dec_ap = true;
 module_param(vp9_dec_ap, bool, 0644);
 MODULE_PARM_DESC(vp9_dec_ap, "VP9 decode: AP drives the hardware (1) or the VPU firmware (0)");
 
@@ -1421,6 +1421,7 @@ struct vp9_ap {
 	struct vp9_fw_fc fc;
 	struct vp9_fw_fc ctxs[4];
 	u32 last_frame_type;
+	u32 last_intra_only;
 	u32 last_w;
 	u32 last_h;
 	u32 last_show;
@@ -1597,7 +1598,7 @@ static u32 vp9_cpu_rd(struct vp9_cpu_bits *b, unsigned int n)
 static int vp9_cpu_peek(const u8 *p, u32 n, struct vp9_peek *pk)
 {
 	struct vp9_cpu_bits b = { p, n, 0 };
-	u32 profile, cs;
+	u32 profile, cs, show, err_res;
 
 	memset(pk, 0, sizeof(*pk));
 	if (vp9_cpu_rd(&b, 2) != 2)
@@ -1613,8 +1614,9 @@ static int vp9_cpu_peek(const u8 *p, u32 n, struct vp9_peek *pk)
 		return 0;
 	}
 	pk->key = !vp9_cpu_rd(&b, 1);
+	show = vp9_cpu_rd(&b, 1);
+	err_res = vp9_cpu_rd(&b, 1);
 	if (pk->key) {
-		vp9_cpu_rd(&b, 2);
 		if (vp9_cpu_rd(&b, 24) != 0x498342)
 			return -EINVAL;
 		cs = vp9_cpu_rd(&b, 3);
@@ -1625,8 +1627,18 @@ static int vp9_cpu_peek(const u8 *p, u32 n, struct vp9_peek *pk)
 		pk->h = vp9_cpu_rd(&b, 16) + 1;
 		return 0;
 	}
-	if (!vp9_cpu_rd(&b, 1))
+	if (!show)
 		pk->intra_only = vp9_cpu_rd(&b, 1);
+	if (!pk->intra_only)
+		return 0;
+	/* profile 0: sync code, refresh flags, then the frame size */
+	if (!err_res)
+		vp9_cpu_rd(&b, 2);
+	if (vp9_cpu_rd(&b, 24) != 0x498342)
+		return -EINVAL;
+	vp9_cpu_rd(&b, 8);
+	pk->w = vp9_cpu_rd(&b, 16) + 1;
+	pk->h = vp9_cpu_rd(&b, 16) + 1;
 	return 0;
 }
 
@@ -1822,6 +1834,7 @@ static int vp9_ap_parse(struct vdec_vp9_inst *inst)
 	u32 bits;
 
 	ap->last_frame_type = h->frame_type;
+	ap->last_intra_only = h->intra_only;
 	if (vp9_raw(inst, 2) != 2)
 		return -EINVAL;
 	h->profile = vp9_raw(inst, 1);
@@ -2307,8 +2320,10 @@ static void vp9_ap_set_pic(struct vdec_vp9_inst *inst)
 	VP9W(VDEC_HWG, VP9_HWG_REF_MODE, (h->comp_var_ref[0] | h->comp_var_ref[1] << 2) << 24 |
 	     bias << 16 | h->comp_fixed_ref << 8 | h->reference_mode);
 
+	/* libvpx's use_prev_frame_mvs */
 	prev_mv = !h->error_res && h->width == ap->last_w && h->height == ap->last_h &&
-		  !h->intra_only && ap->last_show;
+		  !ap->last_intra_only && ap->last_show &&
+		  ap->last_frame_type != VP9_KEY_FRAME;
 	v = VP9R(VDEC_AV, VP9_AV_PREV_MV);
 	VP9W(VDEC_AV, VP9_AV_PREV_MV, prev_mv ? v | 1 : v & ~1U);
 	VP9W(VDEC_AV, VP9_AV_MV_BUF2, ap->mv_buf.dma_addr >> 4);
@@ -2622,7 +2637,6 @@ static int vp9_ap_show_existing(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
 	memcpy(fb->base_c.va, src->base_c.va, src->base_c.size);
 	vp9_ap_display(inst, fb);
 	vp9_ap_drop(inst, fb);
-	ap->last_show = 1;
 	return 0;
 }
 
@@ -2777,6 +2791,7 @@ static int vp9_ap_decode(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 	u32 off[8], size[8];
 	unsigned int n, i;
 	struct vp9_peek pk;
+	bool start;
 	int ret;
 
 	*res_chg = false;
@@ -2788,13 +2803,15 @@ static int vp9_ap_decode(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 	for (i = 0; i < n; i++) {
 		if (vp9_cpu_peek(bs->va + off[i], size[i], &pk))
 			continue;
-		if (pk.key && (pk.w != ap->pic_w || pk.h != ap->pic_h)) {
+		/* A stream may also start on an intra-only frame. */
+		start = pk.key || (pk.intra_only && !ap->have_key);
+		if (start && (pk.w != ap->pic_w || pk.h != ap->pic_h)) {
 			vp9_ap_set_pic_size(inst, pk.w, pk.h);
 			*res_chg = true;
 			vp9_ap_drop(inst, fb);
 			return 0;
 		}
-		if (pk.key)
+		if (start)
 			break;
 	}
 	if (!fb)
@@ -2807,7 +2824,7 @@ static int vp9_ap_decode(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 			ret = -EINVAL;
 			break;
 		}
-		if (pk.key)
+		if (pk.key || pk.intra_only)
 			ap->have_key = true;
 		if (!ap->have_key)
 			continue;
