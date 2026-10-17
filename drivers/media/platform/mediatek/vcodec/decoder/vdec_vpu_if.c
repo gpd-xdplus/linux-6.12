@@ -276,6 +276,14 @@ int vpu_dec_init(struct vdec_vpu_inst *vpu)
 	vpu->handler = vpu_dec_ipi_handler;
 	vpu->ctx->vpu_inst = vpu;
 
+	/* Does nothing once loaded; AP-driven sessions never get here. */
+	err = mtk_vcodec_fw_load_firmware(vpu->ctx->dev->fw_handler);
+	if (err < 0) {
+		mtk_vdec_err(vpu->ctx, "failed to load firmware: %d", err);
+		return err;
+	}
+	vpu->ctx->dev->dec_capability = mtk_vcodec_fw_get_vdec_capa(vpu->ctx->dev->fw_handler);
+
 	err = mtk_vcodec_fw_ipi_register(vpu->ctx->dev->fw_handler, vpu->id,
 					 vpu->handler, "vdec", vpu->ctx->dev);
 	if (err) {

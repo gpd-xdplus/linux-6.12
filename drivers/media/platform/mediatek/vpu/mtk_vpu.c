@@ -633,7 +633,8 @@ int vpu_load_firmware(struct platform_device *pdev)
 	}
 
 	ret = 0;
-	dev_info(dev, "vpu is ready. Fw version %s\n", run->fw_ver);
+	dev_info(dev, "vpu is ready. Fw version %s, loaded for %pS\n", run->fw_ver,
+		 __builtin_return_address(0));
 
 OUT_LOAD_FW:
 	mutex_unlock(&vpu->vpu_mutex);

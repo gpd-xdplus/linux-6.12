@@ -171,32 +171,7 @@ static int fops_vcodec_open(struct file *file)
 	ctx->empty_flush_buf.vb.vb2_buf.vb2_queue = src_vq;
 	mtk_vcodec_enc_set_default_params(ctx);
 
-	if (v4l2_fh_is_singular(&ctx->fh)) {
-		/*
-		 * load fireware to checks if it was loaded already and
-		 * does nothing in that case
-		 */
-		ret = mtk_vcodec_fw_load_firmware(dev->fw_handler);
-		dev->fw_failed = ret < 0;
-		if (ret < 0 && mtk_venc_offers_hevc(dev)) {
-			/* HEVC needs no firmware; H.264 is refused at init. */
-			mtk_v4l2_venc_err(ctx, "vpu_load_firmware failed, HEVC only");
-			ret = 0;
-		} else if (ret < 0) {
-			/*
-			 * Return 0 if downloading firmware successfully,
-			 * otherwise it is failed
-			 */
-			mtk_v4l2_venc_err(ctx, "vpu_load_firmware failed!");
-			goto err_load_fw;
-		}
-
-		if (!dev->fw_failed)
-			dev->enc_capability =
-				mtk_vcodec_fw_get_venc_capa(dev->fw_handler);
-		mtk_v4l2_venc_dbg(0, ctx, "encoder capability %x", dev->enc_capability);
-	}
-
+	/* The firmware loads when a session first needs it (mtk_venc_need_fw). */
 	mtk_v4l2_venc_dbg(2, ctx, "Create instance [%d]@%p m2m_ctx=%p ",
 			  ctx->id, ctx, ctx->m2m_ctx);
 
@@ -210,8 +185,6 @@ static int fops_vcodec_open(struct file *file)
 	return ret;
 
 	/* Deinit when failure occurred */
-err_load_fw:
-	v4l2_m2m_ctx_release(ctx->m2m_ctx);
 err_m2m_ctx_init:
 	v4l2_ctrl_handler_free(&ctx->ctrl_hdl);
 err_ctrls_setup:

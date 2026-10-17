@@ -179,6 +179,7 @@ struct vdec_h264_ap_inst {
 	u32 au_len;
 	u32 au_slices;
 	u32 au_count;
+	struct { u32 off, len, first_mb; } au_sl[64];
 	struct vdec_fb *au_fb;
 	struct h264_peek au_first;
 	/* the picture being decoded */
@@ -1421,7 +1422,6 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 		W(cm, bot_reg[l], bot[l]);
 		W(cm, ufo_reg[l], ufo[l]);
 	}
-	W(cm, 0xa60, 0x11);
 	if (k == 2)
 		W(av, AV_DIRECT, R(av, AV_DIRECT) | 0x20);
 	if (h264_ap_trace) {
@@ -1657,7 +1657,7 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 	W(cm, 0xaec, c + ylen / 2);
 	W(cm, 0xce4, ylen);
 	W(cm, 0xce8, ylen / 2);
-	W(cm, 0xb5c, 1);
+	W(cm, 0xb5c, !sh->field);
 	W(cm, 0x224, y >> 9);
 	W(cm, 0x228, c >> 8);
 	W(cm, 0x250, 1);
@@ -1935,7 +1935,7 @@ static bool h264_new_picture(const struct h264_peek *a, const struct h264_peek *
 }
 
 /* Append a slice to the picture being gathered: start code, then the NAL. */
-static int h264_gather(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n)
+static int h264_gather(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n, u32 first_mb)
 {
 	size_t need = inst->au_len + 3 + n + 4 + H264_BS_SLACK;
 
@@ -1955,11 +1955,43 @@ static int h264_gather(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n)
 			mtk_vcodec_mem_free(inst->ctx, &old);
 		}
 	}
+	if (inst->au_slices < ARRAY_SIZE(inst->au_sl)) {
+		inst->au_sl[inst->au_slices].off = inst->au_len;
+		inst->au_sl[inst->au_slices].len = 3 + n;
+		inst->au_sl[inst->au_slices].first_mb = first_mb;
+	}
 	memcpy(inst->bs.va + inst->au_len, "\0\0\1", 3);
 	memcpy(inst->bs.va + inst->au_len + 3, nal, n);
 	inst->au_len += 3 + n;
 	inst->au_slices++;
 	return 0;
+}
+
+/* Slices sent out of order (ASO) go to the hardware in raster order. */
+static void h264_sort_slices(struct vdec_h264_ap_inst *inst, u32 len)
+{
+	u32 n = inst->au_slices, i, j, pos = 0;
+	bool sorted = true;
+	u8 *tmp;
+
+	if (n < 2 || n > ARRAY_SIZE(inst->au_sl))
+		return;
+	for (i = 1; i < n; i++)
+		sorted &= inst->au_sl[i].first_mb > inst->au_sl[i - 1].first_mb;
+	if (sorted)
+		return;
+	for (i = 1; i < n; i++)
+		for (j = i; j > 0 && inst->au_sl[j].first_mb < inst->au_sl[j - 1].first_mb; j--)
+			swap(inst->au_sl[j], inst->au_sl[j - 1]);
+	tmp = kvmalloc(len, GFP_KERNEL);
+	if (!tmp)
+		return;
+	memcpy(tmp, inst->bs.va, len);
+	for (i = 0; i < n; i++) {
+		memcpy(inst->bs.va + pos, tmp + inst->au_sl[i].off, inst->au_sl[i].len);
+		pos += inst->au_sl[i].len;
+	}
+	kvfree(tmp);
 }
 
 /*
@@ -1978,6 +2010,16 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 
 	if (!inst->au_slices)
 		return 0;
+	h264_sort_slices(inst, len);
+	if (inst->au_slices <= ARRAY_SIZE(inst->au_sl) && inst->au_sl[0].first_mb) {
+		/* the hardware cannot start a picture past its first macroblock */
+		mtk_vdec_err(inst->ctx, "H.264: picture without its first slice dropped");
+		inst->au_fb = NULL;
+		inst->au_slices = 0;
+		inst->au_len = 0;
+		ret = -EINVAL;
+		goto drop;
+	}
 	inst->au_fb = NULL;
 	inst->au_slices = 0;
 	inst->au_len = 0;
@@ -2043,6 +2085,12 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 			inst->frm_cnt, inst->au_count, sh->slice_type, sh->nal_ref_idc,
 			sh->frame_num, inst->dpb[inst->cur].top, inst->dpb[inst->cur].bot,
 			inst->cur, 26 + inst->act_pps->pic_init_qp_minus26 + sh->qp_delta);
+	/*
+	 * Blocks the hardware never writes (a lost slice) keep stale length
+	 * tables, which can wedge the MDP's RDMA: start every table raw.
+	 */
+	if (!inst->second)
+		h264_ufo_raw(inst, fb);
 	t1 = ktime_get();
 	h264_dec_start(inst);
 	done = h264_wait(inst);
@@ -2130,7 +2178,7 @@ static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_f
 				fb = NULL;
 			}
 			inst->au_count++;
-			ret = h264_gather(inst, p + start, end - start);
+			ret = h264_gather(inst, p + start, end - start, pk.first_mb);
 			if (ret)
 				goto out;
 			continue;

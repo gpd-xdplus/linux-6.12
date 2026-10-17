@@ -919,6 +919,9 @@ static int h264_enc_alloc_work_buf(struct venc_h264_inst *inst, bool is_34bit)
 				struct mtk_vcodec_fw *handler;
 				void *tmp_va;
 
+				ret = mtk_venc_need_fw(inst->ctx);
+				if (ret)
+					goto err_alloc;
 				handler = inst->vpu_inst.ctx->dev->fw_handler;
 				tmp_va = mtk_vcodec_fw_map_dm_addr(handler,
 								   vpua);

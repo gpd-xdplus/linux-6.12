@@ -152,6 +152,7 @@ struct mtk_mdp_variant {
  */
 struct mtk_mdp_dev {
 	struct mutex			lock;
+	bool				vpu_ready;
 	struct mutex			vpulock;
 	struct platform_device		*pdev;
 	struct mtk_mdp_variant		*variant;
