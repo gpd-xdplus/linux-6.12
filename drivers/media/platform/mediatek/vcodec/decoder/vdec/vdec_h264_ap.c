@@ -1937,8 +1937,8 @@ static void h264_ufo_raw(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb)
 		if (!m[p]->va || m[p]->size <= off[p])
 			continue;
 		memset(m[p]->va + off[p], 0xff, m[p]->size - off[p]);
-		dma_sync_single_for_device(dev, m[p]->dma_addr + off[p], m[p]->size - off[p],
-					   DMA_TO_DEVICE);
+		mtk_vcodec_sync(dev, m[p]->dma_addr + off[p], m[p]->size - off[p], DMA_TO_DEVICE,
+				false);
 	}
 }
 
@@ -1955,7 +1955,7 @@ static void h264_mono_chroma(struct vdec_h264_ap_inst *inst, struct vdec_fb *fb)
 		return;
 	memset(fb->base_c.va, 0x80, clen);
 	memset(fb->base_c.va + clen, 0xff, fb->base_c.size - clen);
-	dma_sync_single_for_device(dev, fb->base_c.dma_addr, fb->base_c.size, DMA_TO_DEVICE);
+	mtk_vcodec_sync(dev, fb->base_c.dma_addr, fb->base_c.size, DMA_TO_DEVICE, false);
 }
 
 /* The picture is done: mark it (8.2.5) and queue its frame for output. */

@@ -1325,8 +1325,7 @@ static void mp4_ufo_fill(struct vb2_buffer *vb, unsigned int plane,
 	if (!m->va || m->size <= off)
 		return;
 	memset(m->va + off, 0xff, m->size - off);
-	dma_sync_single_for_device(dev, m->dma_addr + off, m->size - off,
-				   DMA_TO_DEVICE);
+	mtk_vcodec_sync(dev, m->dma_addr + off, m->size - off, DMA_TO_DEVICE, false);
 }
 
 static void mp4_ufo_tables(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)

@@ -858,7 +858,7 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 
 	/* The capture buffer is non-coherent: see the engine's bytes, then publish ours. */
 	dev = &inst->ctx->dev->plat_dev->dev;
-	dma_sync_single_for_cpu(dev, bs->dma_addr, off + bytes, DMA_FROM_DEVICE);
+	mtk_vcodec_sync(dev, bs->dma_addr, off + bytes, DMA_FROM_DEVICE, true);
 	p = bs->va;
 	if (hevce_trace)
 		pr_info("XDHEVCE bs +%u: %*ph\n", off, 16, p + off);
@@ -869,7 +869,7 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 	if (with_hdr)
 		memcpy(p, inst->hdr, hdr);
 	inst->prepend_hdr = false;
-	dma_sync_single_for_device(dev, bs->dma_addr, hdr + sc + bytes, DMA_TO_DEVICE);
+	mtk_vcodec_sync(dev, bs->dma_addr, hdr + sc + bytes, DMA_TO_DEVICE, false);
 
 	result->bs_size = hdr + sc + bytes;
 	result->is_key_frm = inst->key;
