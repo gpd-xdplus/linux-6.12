@@ -10,11 +10,14 @@
 struct mtk_mdp_dev;
 struct mtk_mdp_ctx;
 struct mtk_mdp_fmt;
+struct platform_driver;
 
 int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp);
 void mtk_mdp_direct_snapshot(struct mtk_mdp_dev *mdp);
 bool mtk_mdp_direct_fmt(const struct mtk_mdp_fmt *fmt);
 bool mtk_mdp_direct_job(struct mtk_mdp_ctx *ctx);
 int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx);
+
+extern struct platform_driver mtk_mdp_pipe0_driver;
 
 #endif /* __MTK_MDP_DIRECT_H__ */
