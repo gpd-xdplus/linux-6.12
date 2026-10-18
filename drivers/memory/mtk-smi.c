@@ -666,6 +666,22 @@ static void mtk_smi_larb_remove(struct platform_device *pdev)
 	put_device(larb->smi_common_dev);
 }
 
+/* Push the port MMU enables now, for a master attached while the larb was already on. */
+int mtk_smi_larb_sync_ports(struct device *larbdev)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(larbdev);
+	int ret;
+
+	if (!larb || !larb->larb_gen || !larb->larb_gen->config_port)
+		return -ENODEV;
+	if (pm_runtime_get_if_active(larbdev) <= 0)
+		return 0;	/* off: the next resume pushes them */
+	ret = larb->larb_gen->config_port(larbdev);
+	pm_runtime_put(larbdev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_smi_larb_sync_ports);
+
 static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
