@@ -1218,6 +1218,7 @@ MODULE_PARM_DESC(vp9_dec_ap, "VP9 decode: AP drives the hardware (1) or the VPU 
 
 #define VP9_AP_BUFS		12
 #define VP9_AP_TILE_LIST_SZ	SZ_4K
+#define VP9_AP_MAX_DIM		4096
 
 /* SYS (vdecsys), MISC, LD: shared with the other decoders. */
 #define VP9_SYS_CKEN		0x000
@@ -1950,6 +1951,11 @@ static int vp9_ap_parse(struct vdec_vp9_inst *inst)
 				vp9_ap_scale(&ap->sf[i], r->w, r->h, h->width, h->height);
 			}
 		}
+	}
+	/* Past 4096 columns the core's row buffers overflow and it writes garbage. */
+	if (h->width > VP9_AP_MAX_DIM || h->height > VP9_AP_MAX_DIM) {
+		mtk_vdec_err(inst->ctx, "VP9 %ux%u is beyond the hardware", h->width, h->height);
+		return -EINVAL;
 	}
 	h->mi_cols = (h->width + 7) >> 3;
 	h->mi_rows = (h->height + 7) >> 3;
