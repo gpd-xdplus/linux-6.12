@@ -45,6 +45,7 @@ MODULE_PARM_DESC(h264_ap_trace, "Log each AP-decoded H.264 slice and the referen
 #define H264_MAX_SPS		32
 #define H264_MAX_PPS		256
 #define H264_MAX_LIST		32
+#define H264_AP_MAX_DIM		4096
 #define H264_BS_MIN		(1024 * 1024)
 #define H264_BS_SLACK		0x400
 #define H264_PRED_SZ		(32 * 1024)
@@ -2411,6 +2412,13 @@ static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_f
 				goto out;
 			/* a new size takes new capture buffers */
 			s = &inst->sps[id];
+			/* Past 4096 the core's row buffers overflow and it writes garbage. */
+			if (s->mb_w * 16 > H264_AP_MAX_DIM || h264_frame_h(s) > H264_AP_MAX_DIM) {
+				mtk_vdec_err(inst->ctx, "H.264 %ux%u is beyond the hardware",
+					     s->mb_w * 16, h264_frame_h(s));
+				ret = -EINVAL;
+				goto out;
+			}
 			if (!inst->bufs_valid || s->mb_w * 16 != inst->pic.buf_w ||
 			    ALIGN(h264_frame_h(s), 32) != inst->pic.buf_h ||
 			    s->mb_w * 16 - s->crop[0] - s->crop[1] != inst->pic.pic_w ||
