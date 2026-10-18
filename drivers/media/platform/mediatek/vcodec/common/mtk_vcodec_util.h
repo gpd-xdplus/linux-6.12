@@ -10,6 +10,9 @@
 
 #include <linux/types.h>
 #include <linux/dma-direction.h>
+#include <linux/dma-mapping.h>
+#include <linux/minmax.h>
+#include <linux/mm.h>
 
 #define MTK_DBG_VCODEC_STR "[MTK_VCODEC]"
 #define MTK_DBG_V4L2_STR "[MTK_V4L2]"
@@ -71,5 +74,24 @@ void mtk_vcodec_set_curr_ctx(struct mtk_vcodec_dec_dev *vdec_dev,
 struct mtk_vcodec_dec_ctx *mtk_vcodec_get_curr_ctx(struct mtk_vcodec_dec_dev *vdec_dev,
 						   unsigned int hw_idx);
 void *mtk_vcodec_get_hw_dev(struct mtk_vcodec_dec_dev *dev, int hw_idx);
+
+/*
+ * Cache maintenance for a buffer contiguous only in IOVA. The single-range calls
+ * translate the first page and treat the rest as physically contiguous.
+ */
+static inline void mtk_vcodec_sync(struct device *dev, dma_addr_t dma, size_t len,
+				   enum dma_data_direction dir, bool for_cpu)
+{
+	while (len) {
+		size_t n = min_t(size_t, len, PAGE_SIZE - (dma & ~PAGE_MASK));
+
+		if (for_cpu)
+			dma_sync_single_for_cpu(dev, dma, n, dir);
+		else
+			dma_sync_single_for_device(dev, dma, n, dir);
+		dma += n;
+		len -= n;
+	}
+}
 
 #endif /* _MTK_VCODEC_UTIL_H_ */
