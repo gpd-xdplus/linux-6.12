@@ -13,7 +13,8 @@
  *
  * Parameter sets, POC, reference marking, list initialisation and output
  * order are done here, per ITU-T H.264 8.2 and C.4. Frames, MBAFF and field
- * pictures; FMO and SP/SI are refused.
+ * pictures. Slices of static slice-group maps (FMO) are cut into raster runs
+ * (vdec_h264_fmo.c); evolving maps and SP/SI are refused.
  */
 
 #include <linux/delay.h>
@@ -31,6 +32,7 @@
 #include "../../common/mtk_vcodec_intr.h"
 #include "../vdec_drv_base.h"
 #include "../vdec_vpu_if.h"
+#include "vdec_h264_fmo.h"
 
 bool h264_dec_ap = true;
 module_param(h264_dec_ap, bool, 0644);
@@ -103,6 +105,8 @@ struct h264_pps {
 	u8 sl4[6][16];
 	u8 sl8[2][64];
 	s32 second_chroma_qp_offset;
+	u32 num_groups;			/* FMO: slices are cut into raster runs */
+	struct h264_fmo_params fmo;
 };
 
 struct h264_slice {
@@ -582,6 +586,11 @@ static int h264_parse_sps(struct vdec_h264_ap_inst *inst, const u8 *p, u32 n, u3
 	return 0;
 }
 
+static u32 h264_fmo_ue(void *r)
+{
+	return rb_ue(r);
+}
+
 static int h264_parse_pps(struct vdec_h264_ap_inst *inst, const u8 *p, u32 n)
 {
 	struct h264_rbsp r = { p, n, 0, 0 };
@@ -598,8 +607,11 @@ static int h264_parse_pps(struct vdec_h264_ap_inst *inst, const u8 *p, u32 n)
 	sps = &inst->sps[s.sps_id];
 	s.cabac = rb_u(&r, 1);
 	s.bottom_field_pic_order = rb_u(&r, 1);
-	if (rb_ue(&r)) {
-		mtk_vdec_err(inst->ctx, "H.264 PPS %u: slice groups (FMO) not supported", id);
+	s.num_groups = rb_ue(&r) + 1;
+	if (s.num_groups > 1 &&
+	    h264_fmo_parse_groups(&s.fmo, s.num_groups, h264_fmo_ue, &r)) {
+		mtk_vdec_err(inst->ctx, "H.264 PPS %u: slice group map type %u not supported",
+			     id, s.fmo.map_type);
 		return -EOPNOTSUPP;
 	}
 	s.num_ref_idx_def[0] = rb_ue(&r) + 1;
@@ -2168,6 +2180,52 @@ static int h264_gather(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n, u32
 	return 0;
 }
 
+static int h264_fmo_emit(void *ctx, const u8 *nal, u32 n, u32 first_mb)
+{
+	struct vdec_h264_ap_inst *inst = ctx;
+
+	/* past the table the runs could not be put back in raster order */
+	if (inst->au_slices >= ARRAY_SIZE(inst->au_sl))
+		return -E2BIG;
+	return h264_gather(inst, nal, n, first_mb);
+}
+
+/* A slice of a slice group goes in as its raster runs, one slice each. */
+static int h264_gather_slice(struct vdec_h264_ap_inst *inst, const u8 *nal, u32 n,
+			     const struct h264_peek *pk)
+{
+	const struct h264_pps *p = &inst->pps[pk->pps_id];
+	const struct h264_sps *s = &inst->sps[p->sps_id];
+	struct h264_fmo_params fp;
+	int ret;
+
+	if (p->num_groups < 2)
+		return h264_gather(inst, nal, n, pk->first_mb);
+	fp = p->fmo;
+	fp.mb_w = s->mb_w;
+	fp.mb_h = s->map_h;
+	fp.log2_max_frame_num = s->log2_max_frame_num;
+	fp.poc_type = s->poc_type;
+	fp.log2_max_poc_lsb = s->log2_max_poc_lsb;
+	fp.delta_pic_order_always_zero = s->delta_pic_order_always_zero;
+	fp.frame_mbs_only = s->frame_mbs_only;
+	fp.cabac = p->cabac;
+	fp.bottom_field_pic_order = p->bottom_field_pic_order;
+	fp.num_ref_idx_def = p->num_ref_idx_def[0];
+	fp.weighted_pred = p->weighted_pred;
+	fp.pic_init_qp = 26 + p->pic_init_qp_minus26;
+	fp.deblock_ctrl = p->deblock_ctrl;
+	fp.redundant_pic_cnt = p->redundant_pic_cnt;
+	fp.transform_8x8 = p->transform_8x8;
+	ret = h264_fmo_split(&fp, nal, n, h264_fmo_emit, inst);
+	if (ret < 0) {
+		mtk_vdec_err(inst->ctx, "H.264 FMO slice at mb %u cannot be cut into runs: %d",
+			     pk->first_mb, ret);
+		return ret;
+	}
+	return 0;
+}
+
 /* Slices sent out of order (ASO) go to the hardware in raster order. */
 static void h264_sort_slices(struct vdec_h264_ap_inst *inst, u32 len)
 {
@@ -2394,7 +2452,7 @@ static int vdec_h264_ap_decode(void *h, struct mtk_vcodec_mem *bs, struct vdec_f
 				fb = NULL;
 			}
 			inst->au_count++;
-			ret = h264_gather(inst, p + start, end - start, pk.first_mb);
+			ret = h264_gather_slice(inst, p + start, end - start, &pk);
 			if (ret)
 				goto out;
 			continue;

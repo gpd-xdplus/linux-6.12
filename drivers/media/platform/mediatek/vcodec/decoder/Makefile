@@ -7,6 +7,7 @@ mtk-vcodec-dec-y := vdec/vdec_mpeg4_if.o \
 		vdec/vdec_hevc_if.o \
 		vdec/vdec_h264_if.o \
 		vdec/vdec_h264_ap.o \
+		vdec/vdec_h264_fmo.o \
 		vdec/vdec_vp8_if.o \
 		vdec/vdec_vp8_req_if.o \
 		vdec/vdec_vp9_if.o \
