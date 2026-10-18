@@ -1500,3 +1500,10 @@
 	iommus = <&iommu M4U_PORT_MDP_RDMA1>,
 		 <&iommu M4U_PORT_MDP_WROT1>;
 };
+
+/* Pipe 0 (RDMA0 -> RSZ0 -> WROT0), larb0: its ports need a device of their own. */
+&mdp_wrot0 {
+	compatible = "mediatek,mt8173-mdp-wrot", "xdplus,mt8173-mdp-pipe0";
+	iommus = <&iommu M4U_PORT_MDP_RDMA0>,
+		 <&iommu M4U_PORT_MDP_WROT0>;
+};
