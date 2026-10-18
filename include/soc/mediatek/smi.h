@@ -25,6 +25,15 @@ struct mtk_smi_larb_iommu {
 	unsigned char  bank[32];
 };
 
+int mtk_smi_larb_sync_ports(struct device *larbdev);
+
+#else
+
+static inline int mtk_smi_larb_sync_ports(struct device *larbdev)
+{
+	return -ENODEV;
+}
+
 #endif
 
 #endif
