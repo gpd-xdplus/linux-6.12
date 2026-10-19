@@ -637,6 +637,23 @@ get_last_queued_job_scheduled_fence(struct pvr_queue *queue,
 	return dma_fence_get(queue->last_queued_job_scheduled_fence);
 }
 
+/* A sync wait on a native fence is recorded as its scheduled fence, so it
+ * shares the order fence's context and is merged with it.
+ */
+static bool
+has_dep_on_context(struct drm_sched_job *job, u64 context)
+{
+	struct dma_fence *fence;
+	unsigned long index;
+
+	xa_for_each(&job->dependencies, index, fence) {
+		if (fence->context == context)
+			return true;
+	}
+
+	return false;
+}
+
 static int
 pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 {
@@ -658,14 +675,26 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 		f = get_last_queued_job_scheduled_fence(frag_queue, job_data,
 							i);
 		if (f) {
-			int err = drm_sched_job_add_dependency(&geom_job->base,
-							       f);
+			bool waited = has_dep_on_context(&geom_job->base,
+							 f->context);
+			int err;
+
+			if (!waited)
+				dma_fence_get(f);
+
+			err = drm_sched_job_add_dependency(&geom_job->base, f);
 			if (err) {
+				if (!waited)
+					dma_fence_put(f);
 				*job_count = i;
 				return err;
 			}
 
-			geom_job->frag_order_fence = dma_fence_get(f);
+			/* Without a prior wait on that queue, the order fence
+			 * only orders submission and gets no firmware wait.
+			 */
+			if (!waited)
+				geom_job->frag_order_fence = f;
 		}
 
 		/* The KCCB slot will be reserved by the geometry job, so we can
