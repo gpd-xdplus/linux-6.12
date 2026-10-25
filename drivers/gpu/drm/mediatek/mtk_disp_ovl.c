@@ -4,6 +4,7 @@
  */
 
 #include <drm/drm_blend.h>
+#include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 
@@ -626,9 +627,9 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 		bool have_px = false;
 
 		if (state->base.fb && state->base.fb->obj[0]) {
-			struct mtk_gem_obj *mg = to_mtk_gem_obj(state->base.fb->obj[0]);
+			struct drm_gem_dma_object *mg = to_drm_gem_dma_obj(state->base.fb->obj[0]);
 
-			if (mg->kvaddr) {
+			if (mg->vaddr) {
 				/* Centre of the image: the top-left corner is
 				 * legitimately black in a launcher or bootanim.
 				 */
@@ -637,9 +638,9 @@ void mtk_ovl_layer_config(struct device *dev, unsigned int idx,
 					     (size_t)(pending->width / 2) * 4;
 
 				if (off + sizeof(px) <= state->base.fb->obj[0]->size)
-					memcpy(px, (u8 *)mg->kvaddr + off, sizeof(px));
+					memcpy(px, (u8 *)mg->vaddr + off, sizeof(px));
 				else
-					memcpy(px, mg->kvaddr, sizeof(px));
+					memcpy(px, mg->vaddr, sizeof(px));
 				have_px = true;
 			}
 		}
