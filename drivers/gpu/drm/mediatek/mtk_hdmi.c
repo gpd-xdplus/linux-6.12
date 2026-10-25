@@ -1418,6 +1418,13 @@ static const struct drm_bridge_funcs mtk_hdmi_bridge_funcs = {
 	.edid_read = mtk_hdmi_bridge_edid_read,
 };
 
+static void mtk_hdmi_put_device(void *_dev)
+{
+	struct device *dev = _dev;
+
+	put_device(dev);
+}
+
 static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi,
 				   struct platform_device *pdev)
 {
@@ -1454,6 +1461,10 @@ static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi,
 	of_node_put(cec_np);
 	hdmi->cec_dev = &cec_pdev->dev;
 
+	ret = devm_add_action_or_reset(dev, mtk_hdmi_put_device, hdmi->cec_dev);
+	if (ret)
+		return ret;
+
 	/*
 	 * The mediatek,syscon-hdmi property contains a phandle link to the
 	 * MMSYS_CONFIG device and the register offset of the HDMI_SYS_CFG
@@ -1468,7 +1479,7 @@ static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi,
 		dev_err(dev,
 			"Failed to get system configuration registers: %d\n",
 			ret);
-		goto put_device;
+		return ret;
 	}
 	hdmi->sys_regmap = regmap;
 
@@ -1476,13 +1487,13 @@ static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi,
 	hdmi->regs = devm_ioremap_resource(dev, mem);
 	if (IS_ERR(hdmi->regs)) {
 		ret = PTR_ERR(hdmi->regs);
-		goto put_device;
+		return ret;
 	}
 
 	remote = of_graph_get_remote_node(np, 1, 0);
 	if (!remote) {
 		ret = -EINVAL;
-		goto put_device;
+		return ret;
 	}
 
 	if (!of_device_is_compatible(remote, "hdmi-connector")) {
@@ -1491,7 +1502,7 @@ static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi,
 			dev_err(dev, "Waiting for external bridge\n");
 			of_node_put(remote);
 			ret = -EPROBE_DEFER;
-			goto put_device;
+			return ret;
 		}
 	}
 
@@ -1501,7 +1512,7 @@ static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi,
 			remote);
 		of_node_put(remote);
 		ret = -EINVAL;
-		goto put_device;
+		return ret;
 	}
 	of_node_put(remote);
 
@@ -1509,14 +1520,10 @@ static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi,
 	of_node_put(i2c_np);
 	if (!hdmi->ddc_adpt) {
 		dev_err(dev, "Failed to get ddc i2c adapter by node\n");
-		ret = -EINVAL;
-		goto put_device;
+		return -EINVAL;
 	}
 
-	return 0;
-put_device:
-	put_device(hdmi->cec_dev);
-	return ret;
+	return devm_add_action_or_reset(dev, mtk_hdmi_put_device, &hdmi->ddc_adpt->dev);
 }
 
 /*
