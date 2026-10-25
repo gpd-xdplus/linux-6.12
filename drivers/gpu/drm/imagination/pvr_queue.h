@@ -141,7 +141,7 @@ struct pvr_queue {
 	u64 callstack_addr;
 };
 
-bool pvr_queue_fence_is_ufo_backed(struct dma_fence *f);
+bool pvr_queue_fence_is_native(struct dma_fence *f);
 
 int pvr_queue_job_init(struct pvr_job *job, u64 drm_client_id);
 
@@ -164,11 +164,7 @@ void pvr_queue_process(struct pvr_queue *queue);
 
 void pvr_queue_device_pre_reset(struct pvr_device *pvr_dev);
 
-struct pvr_queue_reset_release;
-
-struct pvr_queue_reset_release *pvr_queue_device_post_reset(struct pvr_device *pvr_dev);
-
-void pvr_queue_reset_release(struct pvr_queue_reset_release *rel);
+void pvr_queue_device_post_reset(struct pvr_device *pvr_dev);
 
 int pvr_queue_device_init(struct pvr_device *pvr_dev);
 

@@ -54,9 +54,6 @@ struct pvr_free_list {
 	/** @obj: GEM object representing the free list. */
 	struct pvr_gem_object *obj;
 
-	/** @vm_ctx: VM context the free list and its HWRT data buffers live in. */
-	struct pvr_vm_context *vm_ctx;
-
 	/** @fw_obj: FW object representing the FW-side structure. */
 	struct pvr_fw_object *fw_obj;
 

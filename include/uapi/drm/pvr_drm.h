@@ -108,9 +108,6 @@ struct drm_pvr_obj_array {
 #define DRM_IOCTL_PVR_CREATE_HWRT_DATASET PVR_IOCTL(0x0b, DRM_IOWR, create_hwrt_dataset)
 #define DRM_IOCTL_PVR_DESTROY_HWRT_DATASET PVR_IOCTL(0x0c, DRM_IOW, destroy_hwrt_dataset)
 #define DRM_IOCTL_PVR_SUBMIT_JOBS PVR_IOCTL(0x0d, DRM_IOW, submit_jobs)
-/* Local extension, numbered clear of the upstream range. */
-#define DRM_IOCTL_PVR_GET_CONTEXT_RESET_STATUS PVR_IOCTL(0x20, DRM_IOWR, get_context_reset_status)
-#define DRM_IOCTL_PVR_SYNC_BO PVR_IOCTL(0x21, DRM_IOW, sync_bo)
 
 /**
  * DOC: PowerVR IOCTL DEV_QUERY interface
@@ -535,19 +532,14 @@ struct drm_pvr_ioctl_dev_query_args {
  * CPU mapping options
  *    :DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS: Allow userspace to map and access the contents of this
  *       memory. It is not valid to specify this flag with DRM_PVR_BO_PM_FW_PROTECT.
- *    :DRM_PVR_BO_CPU_CACHED: Local extension. Map the memory CPU-cached instead of
- *       write-combined. The device does not snoop CPU caches: userspace must call
- *       %DRM_IOCTL_PVR_SYNC_BO before the device reads data the CPU wrote and before the CPU
- *       reads data the device wrote. Requires DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS.
  */
 #define DRM_PVR_BO_BYPASS_DEVICE_CACHE _BITULL(0)
 #define DRM_PVR_BO_PM_FW_PROTECT _BITULL(1)
 #define DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS _BITULL(2)
-#define DRM_PVR_BO_CPU_CACHED _BITULL(3)
-/* Bits 4..63 are reserved. */
+/* Bits 3..63 are reserved. */
 
 #define DRM_PVR_BO_FLAGS_MASK (DRM_PVR_BO_BYPASS_DEVICE_CACHE | DRM_PVR_BO_PM_FW_PROTECT | \
-			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS | DRM_PVR_BO_CPU_CACHED)
+			       DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS)
 
 /**
  * struct drm_pvr_ioctl_create_bo_args - Arguments for %DRM_IOCTL_PVR_CREATE_BO
@@ -825,53 +817,6 @@ struct drm_pvr_ioctl_destroy_context_args {
 
 	/** @_padding_4: Reserved. This field must be zeroed. */
 	__u32 _padding_4;
-};
-
-/**
- * struct drm_pvr_ioctl_get_context_reset_status_args - Arguments for
- * %DRM_IOCTL_PVR_GET_CONTEXT_RESET_STATUS
- */
-struct drm_pvr_ioctl_get_context_reset_status_args {
-	/** @handle: [IN] Handle of the context to query. */
-	__u32 handle;
-
-	/**
-	 * @guilty_resets: [OUT] Number of GPU resets the firmware blamed on
-	 * this context since it was created.
-	 */
-	__u32 guilty_resets;
-};
-
-/**
- * DOC: PowerVR IOCTL SYNC_BO interface (local extension)
- *
- * Makes a range of a %DRM_PVR_BO_CPU_CACHED buffer consistent between the CPU
- * caches and memory. Only the range is touched, so other users of the same
- * object keep their unflushed writes. Objects created without that flag need
- * no maintenance and are accepted as a no-op.
- */
-#define DRM_PVR_SYNC_BO_TO_CPU _BITULL(0)
-#define DRM_PVR_SYNC_BO_TO_DEVICE _BITULL(1)
-
-/**
- * struct drm_pvr_ioctl_sync_bo_args - Arguments for %DRM_IOCTL_PVR_SYNC_BO
- */
-struct drm_pvr_ioctl_sync_bo_args {
-	/** @handle: [IN] Handle of the buffer object. */
-	__u32 handle;
-
-	/**
-	 * @flags: [IN] %DRM_PVR_SYNC_BO_TO_CPU before the CPU reads what the
-	 * device wrote, %DRM_PVR_SYNC_BO_TO_DEVICE before the device reads what
-	 * the CPU wrote; both may be set.
-	 */
-	__u32 flags;
-
-	/** @offset: [IN] Start of the range, in bytes from the start of the object. */
-	__u64 offset;
-
-	/** @size: [IN] Length of the range in bytes; 0 reaches the end of the object. */
-	__u64 size;
 };
 
 /**

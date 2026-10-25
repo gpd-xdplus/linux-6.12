@@ -6,16 +6,21 @@
 #include "pvr_fw_startstop.h"
 #include "pvr_power.h"
 #include "pvr_queue.h"
-#include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_fwif.h"
 
 #include <drm/drm_drv.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_print.h>
+#include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/interrupt.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/pwrseq/consumer.h>
+#include <linux/reset.h>
 #include <linux/timer.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
@@ -72,40 +77,6 @@ pvr_power_request_idle(struct pvr_device *pvr_dev)
 }
 
 static int
-pvr_power_cancel_idle(struct pvr_device *pvr_dev)
-{
-	struct rogue_fwif_kccb_cmd pow_cmd;
-
-	pow_cmd.cmd_type = ROGUE_FWIF_KCCB_CMD_POW;
-	pow_cmd.cmd_data.pow_data.pow_type = ROGUE_FWIF_POW_FORCED_IDLE_REQ;
-	pow_cmd.cmd_data.pow_data.power_req_data.pow_request_type =
-		ROGUE_FWIF_POWER_CANCEL_FORCED_IDLE;
-
-	return pvr_power_send_command(pvr_dev, &pow_cmd);
-}
-
-static enum rogue_fwif_pow_state
-pvr_power_state(struct pvr_device *pvr_dev)
-{
-	return READ_ONCE(pvr_dev->fw_dev.fwif_sysdata->pow_state);
-}
-
-static void
-pvr_power_log_state(struct pvr_device *pvr_dev, const char *what, int err)
-{
-	struct rogue_fwif_ccb_ctl *ctrl = pvr_dev->kccb.ccb.ctrl;
-	struct pvr_fw_device *fw_dev = &pvr_dev->fw_dev;
-
-	dev_warn_ratelimited(from_pvr_device(pvr_dev)->dev,
-			     "%s failed (%d): pow_state %u sync %u kccb wr %u rd %u done %u hwr 0x%x\n",
-		 what, err, READ_ONCE(fw_dev->fwif_sysdata->pow_state),
-		 READ_ONCE(*fw_dev->power_sync), READ_ONCE(ctrl->write_offset),
-		 READ_ONCE(ctrl->read_offset),
-		 READ_ONCE(fw_dev->fwif_osdata->kccb_cmds_executed),
-		 READ_ONCE(fw_dev->fwif_sysdata->hwr_state_flags));
-}
-
-static int
 pvr_power_request_pwr_off(struct pvr_device *pvr_dev)
 {
 	struct rogue_fwif_kccb_cmd pow_cmd;
@@ -127,27 +98,12 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 		cancel_delayed_work_sync(&pvr_dev->watchdog.work);
 
 		err = pvr_power_request_idle(pvr_dev);
-		/* The FW acknowledges a refused request too; the state tells them apart. */
-		if (!err && rpm_suspend && pvr_power_state(pvr_dev) != ROGUE_FWIF_POW_FORCED_IDLE)
-			err = -EBUSY;
-		if (!err)
-			err = pvr_power_request_pwr_off(pvr_dev);
-		if (!err && rpm_suspend && pvr_power_state(pvr_dev) != ROGUE_FWIF_POW_OFF)
-			err = -EBUSY;
-		if (err) {
-			pvr_power_log_state(pvr_dev, "FW power off", err);
-			if (!rpm_suspend)
-				return err;
+		if (err)
+			return err;
 
-			/* A latched runtime PM error leaves the GPU unusable until
-			 * reboot: keep the FW running and let runtime PM retry. */
-			err = pvr_power_cancel_idle(pvr_dev);
-			if (err)
-				pvr_power_log_state(pvr_dev, "FW idle cancel", err);
-			queue_delayed_work(pvr_dev->sched_wq, &pvr_dev->watchdog.work,
-					   msecs_to_jiffies(WATCHDOG_TIME_MS));
-			return -EBUSY;
-		}
+		err = pvr_power_request_pwr_off(pvr_dev);
+		if (err)
+			return err;
 	}
 
 	if (rpm_suspend) {
@@ -155,17 +111,7 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 		disable_irq(pvr_dev->irq);
 	}
 
-	err = pvr_fw_stop(pvr_dev, hard_reset);
-	if (err) {
-		pvr_power_log_state(pvr_dev, "FW stop", err);
-		dev_warn(from_pvr_device(pvr_dev)->dev,
-			 "FW stop: sidekick 0x%x slc 0x%x slc1 0x%llx bif 0x%x bifpm 0x%x\n",
-			 pvr_cr_read32(pvr_dev, ROGUE_CR_SIDEKICK_IDLE),
-			 pvr_cr_read32(pvr_dev, ROGUE_CR_SLC_IDLE),
-			 pvr_cr_read64(pvr_dev, ROGUE_CR_SLC_STATUS1),
-			 pvr_cr_read32(pvr_dev, ROGUE_CR_BIF_STATUS_MMU),
-			 pvr_cr_read32(pvr_dev, ROGUE_CR_BIFPM_STATUS_MMU));
-	}
+	err = pvr_fw_stop(pvr_dev);
 	if (err && rpm_suspend)
 		enable_irq(pvr_dev->irq);
 
@@ -187,7 +133,7 @@ pvr_power_fw_enable(struct pvr_device *pvr_dev, bool rpm_resume)
 	err = pvr_wait_for_fw_boot(pvr_dev);
 	if (err) {
 		drm_err(from_pvr_device(pvr_dev), "Firmware failed to boot\n");
-		pvr_fw_stop(pvr_dev, false);
+		pvr_fw_stop(pvr_dev);
 		goto out;
 	}
 
@@ -270,7 +216,7 @@ pvr_watchdog_worker(struct work_struct *work)
 	if (pm_runtime_get_if_in_use(from_pvr_device(pvr_dev)->dev) <= 0)
 		goto out_requeue;
 
-	if (!pvr_dev->fw_dev.booted)
+	if (!READ_ONCE(pvr_dev->fw_dev.initialised))
 		goto out_pm_runtime_put;
 
 	stalled = pvr_watchdog_kccb_stalled(pvr_dev);
@@ -308,6 +254,118 @@ pvr_watchdog_init(struct pvr_device *pvr_dev)
 	return 0;
 }
 
+static int pvr_power_init_manual(struct pvr_device *pvr_dev)
+{
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct reset_control *reset;
+
+	reset = devm_reset_control_get_optional_exclusive(drm_dev->dev, NULL);
+	if (IS_ERR(reset))
+		return dev_err_probe(drm_dev->dev, PTR_ERR(reset),
+				     "failed to get gpu reset line\n");
+
+	pvr_dev->reset = reset;
+
+	return 0;
+}
+
+static int pvr_power_on_sequence_manual(struct pvr_device *pvr_dev)
+{
+	int err;
+
+	err = clk_prepare_enable(pvr_dev->core_clk);
+	if (err)
+		return err;
+
+	err = clk_prepare_enable(pvr_dev->sys_clk);
+	if (err)
+		goto err_core_clk_disable;
+
+	err = clk_prepare_enable(pvr_dev->mem_clk);
+	if (err)
+		goto err_sys_clk_disable;
+
+	/*
+	 * According to the hardware manual, a delay of at least 32 clock
+	 * cycles is required between de-asserting the clkgen reset and
+	 * de-asserting the GPU reset. Assuming a worst-case scenario with
+	 * a very high GPU clock frequency, a delay of 1 microsecond is
+	 * sufficient to ensure this requirement is met across all
+	 * feasible GPU clock speeds.
+	 */
+	udelay(1);
+
+	err = reset_control_deassert(pvr_dev->reset);
+	if (err)
+		goto err_mem_clk_disable;
+
+	return 0;
+
+err_mem_clk_disable:
+	clk_disable_unprepare(pvr_dev->mem_clk);
+
+err_sys_clk_disable:
+	clk_disable_unprepare(pvr_dev->sys_clk);
+
+err_core_clk_disable:
+	clk_disable_unprepare(pvr_dev->core_clk);
+
+	return err;
+}
+
+static int pvr_power_off_sequence_manual(struct pvr_device *pvr_dev)
+{
+	int err;
+
+	err = reset_control_assert(pvr_dev->reset);
+
+	clk_disable_unprepare(pvr_dev->mem_clk);
+	clk_disable_unprepare(pvr_dev->sys_clk);
+	clk_disable_unprepare(pvr_dev->core_clk);
+
+	return err;
+}
+
+const struct pvr_power_sequence_ops pvr_power_sequence_ops_manual = {
+	.init = pvr_power_init_manual,
+	.power_on = pvr_power_on_sequence_manual,
+	.power_off = pvr_power_off_sequence_manual,
+};
+
+static int pvr_power_init_pwrseq(struct pvr_device *pvr_dev)
+{
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+
+	pvr_dev->pwrseq = devm_pwrseq_get(dev, "gpu-power");
+	if (IS_ERR(pvr_dev->pwrseq)) {
+		/*
+		 * This platform requires a sequencer. If we can't get it, we
+		 * must return the error (including -EPROBE_DEFER to wait for
+		 * the provider to appear)
+		 */
+		return dev_err_probe(dev, PTR_ERR(pvr_dev->pwrseq),
+				     "Failed to get required power sequencer\n");
+	}
+
+	return 0;
+}
+
+static int pvr_power_on_sequence_pwrseq(struct pvr_device *pvr_dev)
+{
+	return pwrseq_enable(pvr_dev->pwrseq);
+}
+
+static int pvr_power_off_sequence_pwrseq(struct pvr_device *pvr_dev)
+{
+	return pwrseq_disable(pvr_dev->pwrseq);
+}
+
+const struct pvr_power_sequence_ops pvr_power_sequence_ops_pwrseq = {
+	.init = pvr_power_init_pwrseq,
+	.power_on = pvr_power_on_sequence_pwrseq,
+	.power_off = pvr_power_off_sequence_pwrseq,
+};
+
 int
 pvr_power_device_suspend(struct device *dev)
 {
@@ -320,15 +378,13 @@ pvr_power_device_suspend(struct device *dev)
 	if (!drm_dev_enter(drm_dev, &idx))
 		return -EIO;
 
-	if (pvr_dev->fw_dev.booted) {
+	if (READ_ONCE(pvr_dev->fw_dev.initialised)) {
 		err = pvr_power_fw_disable(pvr_dev, false, true);
 		if (err)
 			goto err_drm_dev_exit;
 	}
 
-	clk_disable_unprepare(pvr_dev->mem_clk);
-	clk_disable_unprepare(pvr_dev->sys_clk);
-	clk_disable_unprepare(pvr_dev->core_clk);
+	err = pvr_dev->device_data->pwr_ops->power_off(pvr_dev);
 
 err_drm_dev_exit:
 	drm_dev_exit(idx);
@@ -348,36 +404,22 @@ pvr_power_device_resume(struct device *dev)
 	if (!drm_dev_enter(drm_dev, &idx))
 		return -EIO;
 
-	err = clk_prepare_enable(pvr_dev->core_clk);
+	err = pvr_dev->device_data->pwr_ops->power_on(pvr_dev);
 	if (err)
 		goto err_drm_dev_exit;
 
-	err = clk_prepare_enable(pvr_dev->sys_clk);
-	if (err)
-		goto err_core_clk_disable;
-
-	err = clk_prepare_enable(pvr_dev->mem_clk);
-	if (err)
-		goto err_sys_clk_disable;
-
-	if (pvr_dev->fw_dev.booted) {
+	if (READ_ONCE(pvr_dev->fw_dev.initialised)) {
 		err = pvr_power_fw_enable(pvr_dev, true);
 		if (err)
-			goto err_mem_clk_disable;
+			goto err_power_off;
 	}
 
 	drm_dev_exit(idx);
 
 	return 0;
 
-err_mem_clk_disable:
-	clk_disable_unprepare(pvr_dev->mem_clk);
-
-err_sys_clk_disable:
-	clk_disable_unprepare(pvr_dev->sys_clk);
-
-err_core_clk_disable:
-	clk_disable_unprepare(pvr_dev->core_clk);
+err_power_off:
+	pvr_dev->device_data->pwr_ops->power_off(pvr_dev);
 
 err_drm_dev_exit:
 	drm_dev_exit(idx);
@@ -469,7 +511,6 @@ pvr_power_get_clear(struct pvr_device *pvr_dev)
 int
 pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 {
-	struct pvr_queue_reset_release *rel = NULL;
 	bool queues_disabled = false;
 	int err;
 
@@ -479,29 +520,24 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 	 */
 	WARN_ON(pvr_power_get_clear(pvr_dev));
 
-	/*
-	 * A hard reset waits for the threaded IRQ handler, which may itself be
-	 * waiting for reset_sem in a firmware-requested soft reset: wait first.
-	 */
-	if (hard_reset)
-		disable_irq(pvr_dev->irq);
-
 	down_write(&pvr_dev->reset_sem);
 
 	if (pvr_dev->lost) {
-		if (hard_reset)
-			enable_irq(pvr_dev->irq);
 		err = -EIO;
 		goto err_up_write;
 	}
 
-	/*
-	 * Soft reset is triggered as a response to a FW command to the Host and is
-	 * processed from the threaded IRQ handler. This code cannot (nor needs to)
-	 * wait for any IRQ processing to complete.
-	 */
-	if (!hard_reset)
+	/* Disable IRQs for the duration of the reset. */
+	if (hard_reset) {
+		disable_irq(pvr_dev->irq);
+	} else {
+		/*
+		 * Soft reset is triggered as a response to a FW command to the Host and is
+		 * processed from the threaded IRQ handler. This code cannot (nor needs to)
+		 * wait for any IRQ processing to complete.
+		 */
 		disable_irq_nosync(pvr_dev->irq);
+	}
 
 	do {
 		if (hard_reset) {
@@ -512,7 +548,7 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 		err = pvr_power_fw_disable(pvr_dev, hard_reset, false);
 		if (!err) {
 			if (hard_reset) {
-				pvr_dev->fw_dev.booted = false;
+				WRITE_ONCE(pvr_dev->fw_dev.initialised, false);
 				WARN_ON(pvr_power_device_suspend(from_pvr_device(pvr_dev)->dev));
 
 				err = pvr_fw_hard_reset(pvr_dev);
@@ -520,7 +556,7 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 					goto err_device_lost;
 
 				err = pvr_power_device_resume(from_pvr_device(pvr_dev)->dev);
-				pvr_dev->fw_dev.booted = true;
+				WRITE_ONCE(pvr_dev->fw_dev.initialised, true);
 				if (err)
 					goto err_device_lost;
 			} else {
@@ -545,13 +581,11 @@ pvr_power_reset(struct pvr_device *pvr_dev, bool hard_reset)
 	} while (err);
 
 	if (queues_disabled)
-		rel = pvr_queue_device_post_reset(pvr_dev);
+		pvr_queue_device_post_reset(pvr_dev);
 
 	enable_irq(pvr_dev->irq);
 
 	up_write(&pvr_dev->reset_sem);
-
-	pvr_queue_reset_release(rel);
 
 	pvr_power_put(pvr_dev);
 
@@ -564,12 +598,10 @@ err_device_lost:
 	/* Leave IRQs disabled if the device is lost. */
 
 	if (queues_disabled)
-		rel = pvr_queue_device_post_reset(pvr_dev);
+		pvr_queue_device_post_reset(pvr_dev);
 
 err_up_write:
 	up_write(&pvr_dev->reset_sem);
-
-	pvr_queue_reset_release(rel);
 
 	pvr_power_put(pvr_dev);
 
@@ -584,4 +616,111 @@ void
 pvr_watchdog_fini(struct pvr_device *pvr_dev)
 {
 	cancel_delayed_work_sync(&pvr_dev->watchdog.work);
+}
+
+int pvr_power_domains_init(struct pvr_device *pvr_dev)
+{
+	static const char *const ROGUE_PD_NAMES[] = { "a", "b", "c", "d", "e" };
+
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
+	struct device *dev = drm_dev->dev;
+
+	struct dev_pm_domain_list *domains = NULL;
+	struct device_link **domain_links = NULL;
+	int domain_count;
+	int link_count;
+
+	int err;
+	int i;
+
+	domain_count = of_count_phandle_with_args(dev->of_node, "power-domains",
+						  "#power-domain-cells");
+	if (domain_count < 0) {
+		err = domain_count;
+		goto out;
+	}
+
+	if (domain_count <= 1) {
+		err = 0;
+		goto out;
+	}
+
+	if (domain_count > ARRAY_SIZE(ROGUE_PD_NAMES)) {
+		drm_err(drm_dev, "%s() only supports %zu domains on Rogue",
+			__func__, ARRAY_SIZE(ROGUE_PD_NAMES));
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+
+	link_count = domain_count - 1;
+
+	domain_links = kzalloc_objs(*domain_links, link_count);
+	if (!domain_links) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	const struct dev_pm_domain_attach_data pd_attach_data = {
+		.pd_names = ROGUE_PD_NAMES,
+		.num_pd_names = domain_count,
+		.pd_flags = 0,
+	};
+
+	err = dev_pm_domain_attach_list(dev, &pd_attach_data, &domains);
+	if (err < 0)
+		goto err_free_links;
+
+	for (i = 0; i < link_count; i++) {
+		struct device_link *link;
+
+		link = device_link_add(domains->pd_devs[i + 1],
+				       domains->pd_devs[i],
+				       DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME);
+		if (!link) {
+			err = -ENODEV;
+			goto err_unlink;
+		}
+
+		domain_links[i] = link;
+	}
+
+	err = 0;
+	goto out;
+
+err_unlink:
+	while (--i >= 0)
+		device_link_del(domain_links[i]);
+
+	dev_pm_domain_detach_list(domains);
+	domains = NULL;
+
+err_free_links:
+	kfree(domain_links);
+	domain_links = NULL;
+
+out:
+	pvr_dev->power = (struct pvr_device_power){
+		.domains = domains,
+		.domain_links = domain_links,
+	};
+
+	return err;
+}
+
+void pvr_power_domains_fini(struct pvr_device *pvr_dev)
+{
+	struct pvr_device_power *pvr_power = &pvr_dev->power;
+
+	if (!pvr_power->domains)
+		goto out;
+
+	for (int i = (int)pvr_power->domains->num_pds - 2; i >= 0; --i)
+		device_link_del(pvr_power->domain_links[i]);
+
+	dev_pm_domain_detach_list(pvr_power->domains);
+
+	kfree(pvr_power->domain_links);
+
+out:
+	*pvr_power = (struct pvr_device_power){ 0 };
 }

@@ -54,11 +54,6 @@ struct pvr_job {
 	 */
 	struct pvr_job *paired_job;
 
-	/* Scheduled fence of the fragment job queued before the paired one.
-	 * It orders CCCB submission only, so it gets no firmware wait.
-	 */
-	struct dma_fence *frag_order_fence;
-
 	/** @cccb_fence: Fence used to wait for CCCB space. */
 	struct dma_fence *cccb_fence;
 
@@ -73,9 +68,6 @@ struct pvr_job {
 
 	/** @ctx: Pointer to owning context. */
 	struct pvr_context *ctx;
-
-	/** @guilty_gen: @ctx's guilty reset count when the job was created. */
-	u32 guilty_gen;
 
 	/** @cmd: Command data. Format depends on @type. */
 	void *cmd;

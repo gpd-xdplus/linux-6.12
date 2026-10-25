@@ -73,24 +73,12 @@ process_static_context_state(struct pvr_device *pvr_dev, const struct pvr_stream
 	void *stream;
 	int err;
 
-	stream = kzalloc(stream_size, GFP_KERNEL);
-	if (!stream)
-		return -ENOMEM;
-
-	if (copy_from_user(stream, u64_to_user_ptr(stream_user_ptr), stream_size)) {
-		err = -EFAULT;
-		goto err_free;
-	}
+	stream = memdup_user(u64_to_user_ptr(stream_user_ptr), stream_size);
+	if (IS_ERR(stream))
+		return PTR_ERR(stream);
 
 	err = pvr_stream_process(pvr_dev, cmd_defs, stream, stream_size, dest);
-	if (err)
-		goto err_free;
 
-	kfree(stream);
-
-	return 0;
-
-err_free:
 	kfree(stream);
 
 	return err;
@@ -306,7 +294,7 @@ int pvr_context_create(struct pvr_file *pvr_file, struct drm_pvr_ioctl_create_co
 	if (ctx_size < 0)
 		return ctx_size;
 
-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;
 
@@ -403,38 +391,6 @@ pvr_context_release(struct kref *ref_count)
 	kfree(ctx->data);
 	pvr_vm_context_put(ctx->vm_ctx);
 	kfree(ctx);
-}
-
-/**
- * pvr_context_reset_notify() - Record a FW context reset notification
- * @pvr_dev: Device pointer.
- * @ctx_id: FW context ID from the notification.
- * @reason: ROGUE_CONTEXT_RESET_REASON_* value.
- * @flags: ROGUE_FWIF_FWCCB_CMD_CONTEXT_RESET_FLAG_* bits.
- *
- * Only the context the FW blames is marked; innocent contexts and
- * all-context resets leave every context usable.
- */
-void
-pvr_context_reset_notify(struct pvr_device *pvr_dev, u32 ctx_id, u32 reason,
-			 u32 flags)
-{
-	struct pvr_context *ctx;
-
-	if (flags & ROGUE_FWIF_FWCCB_CMD_CONTEXT_RESET_FLAG_ALL_CTXS)
-		return;
-
-	if (reason != ROGUE_CONTEXT_RESET_REASON_GUILTY_LOCKUP &&
-	    reason != ROGUE_CONTEXT_RESET_REASON_GUILTY_OVERRUNING)
-		return;
-
-	/* Release erases the ID before freeing, so the lock keeps ctx alive. */
-	xa_lock(&pvr_dev->ctx_ids);
-	ctx = xa_load(&pvr_dev->ctx_ids, ctx_id);
-	/* Jobs queued before this reset are dropped; later ones run. */
-	if (ctx)
-		atomic_inc(&ctx->guilty_resets);
-	xa_unlock(&pvr_dev->ctx_ids);
 }
 
 /**

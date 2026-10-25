@@ -95,7 +95,8 @@ free_list_create_kernel_structure(struct pvr_file *pvr_file,
 	free_list->obj = free_list_obj;
 	free_list->free_list_gpu_addr = args->free_list_gpu_addr;
 	free_list->initial_num_pages = args->initial_num_pages;
-	free_list->vm_ctx = vm_ctx;
+
+	pvr_vm_context_put(vm_ctx);
 
 	return 0;
 
@@ -114,7 +115,6 @@ free_list_destroy_kernel_structure(struct pvr_free_list *free_list)
 	WARN_ON(!list_empty(&free_list->hwrt_list));
 
 	pvr_gem_object_put(free_list->obj);
-	pvr_vm_context_put(free_list->vm_ctx);
 }
 
 /**
@@ -238,11 +238,10 @@ pvr_free_list_insert_pages_locked(struct pvr_free_list *free_list,
 		dma_addr_t dma_addr = sg_page_iter_dma_address(&dma_iter);
 		u64 dma_pfn = dma_addr >>
 			       ROGUE_BIF_PM_PHYSICAL_PAGE_ALIGNSHIFT;
-		u32 dma_addr_offset;
 
 		BUILD_BUG_ON(ROGUE_BIF_PM_PHYSICAL_PAGE_SIZE > PAGE_SIZE);
 
-		for (dma_addr_offset = 0; dma_addr_offset < PAGE_SIZE;
+		for (u32 dma_addr_offset = 0; dma_addr_offset < PAGE_SIZE;
 		     dma_addr_offset += ROGUE_BIF_PM_PHYSICAL_PAGE_SIZE) {
 			WARN_ON_ONCE(dma_pfn >> 32);
 
@@ -309,7 +308,7 @@ pvr_free_list_grow(struct pvr_free_list *free_list, u32 num_pages)
 		goto err_unlock;
 	}
 
-	free_list_node = kzalloc(sizeof(*free_list_node), GFP_KERNEL);
+	free_list_node = kzalloc_obj(*free_list_node);
 	if (!free_list_node) {
 		err = -ENOMEM;
 		goto err_unlock;
@@ -417,7 +416,7 @@ pvr_free_list_create(struct pvr_file *pvr_file,
 	int err;
 
 	/* Create and fill out the kernel structure */
-	free_list = kzalloc(sizeof(*free_list), GFP_KERNEL);
+	free_list = kzalloc_obj(*free_list);
 
 	if (!free_list)
 		return ERR_PTR(-ENOMEM);
@@ -559,11 +558,15 @@ void pvr_free_list_remove_hwrt(struct pvr_free_list *free_list, struct pvr_hwrt_
 }
 
 static void
-pvr_free_list_reconstruct(struct pvr_free_list *free_list)
+pvr_free_list_reconstruct(struct pvr_device *pvr_dev, u32 freelist_id)
 {
+	struct pvr_free_list *free_list = pvr_free_list_lookup_id(pvr_dev, freelist_id);
 	struct pvr_free_list_node *free_list_node;
 	struct rogue_fwif_freelist *fw_data;
 	struct pvr_hwrt_data *hwrt_data;
+
+	if (!free_list)
+		return;
 
 	mutex_lock(&free_list->lock);
 
@@ -597,47 +600,8 @@ pvr_free_list_reconstruct(struct pvr_free_list *free_list)
 	}
 
 	mutex_unlock(&free_list->lock);
-}
 
-static bool
-pvr_free_list_id_listed(u32 id, const u32 *ids, u32 count)
-{
-	for (u32 i = 0; i < count; i++) {
-		if (ids[i] == id)
-			return true;
-	}
-
-	return false;
-}
-
-/*
- * A local free list must be rebuilt when its global free list is, even if the
- * FW did not list it: its HWRTs still hold PM pages the global list gives out again.
- */
-static bool
-pvr_free_list_needs_reconstruct(struct pvr_free_list *free_list, const u32 *ids, u32 count)
-{
-	struct pvr_hwrt_data *hwrt_data;
-	bool ret = false;
-
-	if (pvr_free_list_id_listed(free_list->fw_id, ids, count))
-		return true;
-
-	mutex_lock(&free_list->lock);
-
-	list_for_each_entry(hwrt_data, &free_list->hwrt_list, freelist_node) {
-		struct pvr_free_list *global =
-			hwrt_data->hwrt_dataset->free_lists[ROGUE_FW_GLOBAL_FREELIST];
-
-		if (global && pvr_free_list_id_listed(global->fw_id, ids, count)) {
-			ret = true;
-			break;
-		}
-	}
-
-	mutex_unlock(&free_list->lock);
-
-	return ret;
+	pvr_free_list_put(free_list);
 }
 
 void
@@ -649,9 +613,8 @@ pvr_free_list_process_reconstruct_req(struct pvr_device *pvr_dev,
 	};
 	struct rogue_fwif_freelists_reconstruction_data *resp =
 		&resp_cmd.cmd_data.free_lists_reconstruction_data;
-	u32 count = min_t(u32, req->freelist_count, ARRAY_SIZE(req->freelist_ids));
-	struct pvr_free_list *free_list;
-	unsigned long id;
+	u32 count = min_t(u32, req->freelist_count,
+			  ARRAY_SIZE(req->freelist_ids));
 
 	if (count != req->freelist_count) {
 		drm_warn_once(from_pvr_device(pvr_dev),
@@ -659,19 +622,8 @@ pvr_free_list_process_reconstruct_req(struct pvr_device *pvr_dev,
 			      req->freelist_count, count);
 	}
 
-	xa_lock(&pvr_dev->free_list_ids);
-	xa_for_each(&pvr_dev->free_list_ids, id, free_list) {
-		if (!kref_get_unless_zero(&free_list->ref_count))
-			continue;
-		xa_unlock(&pvr_dev->free_list_ids);
-
-		if (pvr_free_list_needs_reconstruct(free_list, req->freelist_ids, count))
-			pvr_free_list_reconstruct(free_list);
-		pvr_free_list_put(free_list);
-
-		xa_lock(&pvr_dev->free_list_ids);
-	}
-	xa_unlock(&pvr_dev->free_list_ids);
+	for (u32 i = 0; i < count; i++)
+		pvr_free_list_reconstruct(pvr_dev, req->freelist_ids[i]);
 
 	resp->freelist_count = count;
 	memcpy(resp->freelist_ids, req->freelist_ids,

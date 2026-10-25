@@ -19,12 +19,16 @@
 #include <linux/log2.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
+#include <linux/property.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
 
 static void pvr_gem_object_free(struct drm_gem_object *obj)
 {
-	drm_gem_shmem_object_free(obj);
+	struct drm_gem_shmem_object *shmem_obj = to_drm_gem_shmem_obj(obj);
+
+	shmem_obj->pages_mark_dirty_on_put = true;
+	drm_gem_shmem_free(shmem_obj);
 }
 
 static struct dma_buf *pvr_gem_export(struct drm_gem_object *obj, int flags)
@@ -48,13 +52,6 @@ static int pvr_gem_mmap(struct drm_gem_object *gem_obj, struct vm_area_struct *v
 	return drm_gem_shmem_mmap(shmem_obj, vma);
 }
 
-static enum drm_gem_object_status pvr_gem_status(struct drm_gem_object *obj)
-{
-	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
-
-	return (obj->import_attach || shmem->pages) ? DRM_GEM_OBJECT_RESIDENT : 0;
-}
-
 static const struct drm_gem_object_funcs pvr_gem_object_funcs = {
 	.free = pvr_gem_object_free,
 	.print_info = drm_gem_shmem_object_print_info,
@@ -66,7 +63,6 @@ static const struct drm_gem_object_funcs pvr_gem_object_funcs = {
 	.vunmap = drm_gem_shmem_object_vunmap,
 	.mmap = pvr_gem_mmap,
 	.vm_ops = &drm_gem_shmem_vm_ops,
-	.status = pvr_gem_status,
 };
 
 /**
@@ -95,8 +91,6 @@ pvr_gem_object_flags_validate(u64 flags)
 		 DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS),
 	};
 
-	int i;
-
 	/*
 	 * Check for bits set in undefined regions. Reserved regions refer to
 	 * options that can only be set by the kernel. These are explicitly
@@ -110,7 +104,7 @@ pvr_gem_object_flags_validate(u64 flags)
 	 * Check for all combinations of flags marked as invalid in the array
 	 * above.
 	 */
-	for (i = 0; i < ARRAY_SIZE(invalid_combinations); ++i) {
+	for (int i = 0; i < ARRAY_SIZE(invalid_combinations); ++i) {
 		u64 combo = invalid_combinations[i];
 
 		if ((flags & combo) == combo)
@@ -222,7 +216,7 @@ pvr_gem_object_vmap(struct pvr_gem_object *pvr_obj)
 
 	dma_resv_lock(obj->resv, NULL);
 
-	err = drm_gem_shmem_vmap(shmem_obj, &map);
+	err = drm_gem_shmem_vmap_locked(shmem_obj, &map);
 	if (err)
 		goto err_unlock;
 
@@ -276,76 +270,9 @@ pvr_gem_object_vunmap(struct pvr_gem_object *pvr_obj)
 			dma_sync_sgtable_for_device(dev, shmem_obj->sgt, DMA_BIDIRECTIONAL);
 	}
 
-	drm_gem_shmem_vunmap(shmem_obj, &map);
+	drm_gem_shmem_vunmap_locked(shmem_obj, &map);
 
 	dma_resv_unlock(obj->resv);
-}
-
-/**
- * pvr_gem_object_sync() - Makes a range of a CPU-cached object consistent with memory.
- * @pvr_obj: Target PowerVR GEM object.
- * @offset: Start of the range, in bytes from the start of the object.
- * @size: Length of the range in bytes; 0 reaches the end of the object.
- * @for_cpu: Invalidate the CPU caches, before the CPU reads device writes.
- * @for_device: Clean the CPU caches, before the device reads CPU writes.
- *
- * Only the range is touched: an invalidate discards dirty lines, so a
- * whole-object sync would lose another thread's unflushed writes elsewhere in
- * the object. Objects mapped write-combined, or not yet backed for the device,
- * need nothing.
- *
- * Return:
- *  * 0 on success, or
- *  * -%EINVAL if the range lies outside the object.
- */
-int
-pvr_gem_object_sync(struct pvr_gem_object *pvr_obj, u64 offset, u64 size,
-		    bool for_cpu, bool for_device)
-{
-	struct drm_gem_shmem_object *shmem_obj = shmem_gem_from_pvr_gem(pvr_obj);
-	struct drm_gem_object *obj = gem_from_pvr_gem(pvr_obj);
-	struct device *dev = shmem_obj->base.dev->dev;
-	struct scatterlist *sg;
-	u64 end, pos = 0;
-	unsigned int i;
-
-	if (offset > obj->size)
-		return -EINVAL;
-	if (!size)
-		size = obj->size - offset;
-	else if (size > obj->size - offset)
-		return -EINVAL;
-	end = offset + size;
-
-	if (!(pvr_obj->flags & PVR_BO_CPU_CACHED) || !size)
-		return 0;
-
-	dma_resv_lock(obj->resv, NULL);
-	if (shmem_obj->sgt) {
-		for_each_sgtable_dma_sg(shmem_obj->sgt, sg, i) {
-			const u64 len = sg_dma_len(sg);
-			const u64 from = max(offset, pos);
-			const u64 to = min(end, pos + len);
-
-			if (from < to) {
-				const dma_addr_t addr = sg_dma_address(sg) + (from - pos);
-
-				if (for_device)
-					dma_sync_single_for_device(dev, addr, to - from,
-								   DMA_BIDIRECTIONAL);
-				if (for_cpu)
-					dma_sync_single_for_cpu(dev, addr, to - from,
-								DMA_BIDIRECTIONAL);
-			}
-
-			pos += len;
-			if (pos >= end)
-				break;
-		}
-	}
-	dma_resv_unlock(obj->resv);
-
-	return 0;
 }
 
 /**
@@ -390,7 +317,7 @@ struct drm_gem_object *pvr_gem_create_object(struct drm_device *drm_dev, size_t 
 	struct drm_gem_object *gem_obj;
 	struct pvr_gem_object *pvr_obj;
 
-	pvr_obj = kzalloc(sizeof(*pvr_obj), GFP_KERNEL);
+	pvr_obj = kzalloc_obj(*pvr_obj);
 	if (!pvr_obj)
 		return ERR_PTR(-ENOMEM);
 
@@ -422,6 +349,7 @@ struct drm_gem_object *pvr_gem_create_object(struct drm_device *drm_dev, size_t 
 struct pvr_gem_object *
 pvr_gem_object_create(struct pvr_device *pvr_dev, size_t size, u64 flags)
 {
+	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 	struct drm_gem_shmem_object *shmem_obj;
 	struct pvr_gem_object *pvr_obj;
 	struct sg_table *sgt;
@@ -431,11 +359,13 @@ pvr_gem_object_create(struct pvr_device *pvr_dev, size_t size, u64 flags)
 	if (size == 0 || !pvr_gem_object_flags_validate(flags))
 		return ERR_PTR(-EINVAL);
 
-	shmem_obj = drm_gem_shmem_create(from_pvr_device(pvr_dev), size);
+	if (device_get_dma_attr(drm_dev->dev) == DEV_DMA_COHERENT)
+		flags |= PVR_BO_CPU_CACHED;
+
+	shmem_obj = drm_gem_shmem_create(drm_dev, size);
 	if (IS_ERR(shmem_obj))
 		return ERR_CAST(shmem_obj);
 
-	shmem_obj->pages_mark_dirty_on_put = true;
 	shmem_obj->map_wc = !(flags & PVR_BO_CPU_CACHED);
 	pvr_obj = shmem_gem_to_pvr_gem(shmem_obj);
 	pvr_obj->flags = flags;
@@ -446,8 +376,7 @@ pvr_gem_object_create(struct pvr_device *pvr_dev, size_t size, u64 flags)
 		goto err_shmem_object_free;
 	}
 
-	dma_sync_sgtable_for_device(shmem_obj->base.dev->dev, sgt,
-				    DMA_BIDIRECTIONAL);
+	dma_sync_sgtable_for_device(drm_dev->dev, sgt, DMA_BIDIRECTIONAL);
 
 	/*
 	 * Do this last because pvr_gem_object_zero() requires a fully
