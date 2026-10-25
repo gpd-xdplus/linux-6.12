@@ -20,6 +20,34 @@
 
 static int mtk_gem_object_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma);
 
+/* @mmap_pages: our own allocations' pages, for mapping them on fault. */
+struct mtk_gem_obj {
+	struct drm_gem_dma_object dma;
+	struct page **mmap_pages;
+};
+
+#define to_mtk_gem_obj(x) container_of(to_drm_gem_dma_obj(x), struct mtk_gem_obj, dma)
+
+/* CPU mappings are filled a page at a time, as the pages are touched. */
+static vm_fault_t mtk_gem_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct drm_gem_object *obj = vma->vm_private_data;
+	struct mtk_gem_obj *mtk_gem = to_mtk_gem_obj(obj);
+	pgoff_t off = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
+
+	if (!mtk_gem->mmap_pages || off >= obj->size >> PAGE_SHIFT)
+		return VM_FAULT_SIGBUS;
+
+	return vmf_insert_page(vma, vmf->address, mtk_gem->mmap_pages[off]);
+}
+
+static const struct vm_operations_struct mtk_gem_vm_ops = {
+	.fault = mtk_gem_fault,
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
 static void mtk_gem_free_object(struct drm_gem_object *obj)
 {
 	struct drm_gem_dma_object *dma_obj = to_drm_gem_dma_obj(obj);
@@ -34,7 +62,8 @@ static void mtk_gem_free_object(struct drm_gem_object *obj)
 	/* release file pointer to gem object. */
 	drm_gem_object_release(obj);
 
-	kfree(dma_obj);
+	kvfree(to_mtk_gem_obj(obj)->mmap_pages);
+	kfree(to_mtk_gem_obj(obj));
 }
 
 /*
@@ -71,12 +100,13 @@ static const struct drm_gem_object_funcs mtk_gem_object_funcs = {
 	.get_sg_table = mtk_gem_prime_get_sg_table,
 	.vmap = drm_gem_dma_object_vmap,
 	.mmap = mtk_gem_object_mmap,
-	.vm_ops = &drm_gem_dma_vm_ops,
+	.vm_ops = &mtk_gem_vm_ops,
 };
 
 static struct drm_gem_dma_object *mtk_gem_init(struct drm_device *dev,
 					unsigned long size, bool private)
 {
+	struct mtk_gem_obj *mtk_gem;
 	struct drm_gem_dma_object *dma_obj;
 	int ret;
 
@@ -85,9 +115,10 @@ static struct drm_gem_dma_object *mtk_gem_init(struct drm_device *dev,
 	if (size == 0)
 		return ERR_PTR(-EINVAL);
 
-	dma_obj = kzalloc(sizeof(*dma_obj), GFP_KERNEL);
-	if (!dma_obj)
+	mtk_gem = kzalloc(sizeof(*mtk_gem), GFP_KERNEL);
+	if (!mtk_gem)
 		return ERR_PTR(-ENOMEM);
+	dma_obj = &mtk_gem->dma;
 
 	dma_obj->base.funcs = &mtk_gem_object_funcs;
 
@@ -99,7 +130,7 @@ static struct drm_gem_dma_object *mtk_gem_init(struct drm_device *dev,
 	}
 	if (ret) {
 		DRM_ERROR("failed to initialize gem object\n");
-		kfree(dma_obj);
+		kfree(mtk_gem);
 		return ERR_PTR(ret);
 	}
 
@@ -136,7 +167,7 @@ static struct drm_gem_dma_object *mtk_gem_create(struct drm_device *dev, size_t 
 
 err_gem_free:
 	drm_gem_object_release(obj);
-	kfree(dma_obj);
+	kfree(to_mtk_gem_obj(obj));
 	return ERR_PTR(ret);
 }
 
@@ -200,6 +231,31 @@ static int mtk_gem_object_mmap(struct drm_gem_object *obj,
 
 	vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
 	vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
+
+	/*
+	 * Our own allocations are mapped on fault: mapping every page up front
+	 * cost a 2 MB codec bitstream buffer 512 PTEs per frame for a few KB read.
+	 */
+	if (!dma_obj->sgt && !to_mtk_gem_obj(obj)->mmap_pages) {
+		unsigned int npages = obj->size >> PAGE_SHIFT;
+		struct sg_table sgt;
+		struct page **pages;
+
+		pages = kvcalloc(npages, sizeof(*pages), GFP_KERNEL);
+		if (pages && !dma_get_sgtable(priv->dma_dev, &sgt, dma_obj->vaddr,
+					      dma_obj->dma_addr, obj->size)) {
+			ret = drm_prime_sg_to_page_array(&sgt, pages, npages);
+			sg_free_table(&sgt);
+			if (!ret && cmpxchg(&to_mtk_gem_obj(obj)->mmap_pages, NULL, pages) == NULL)
+				pages = NULL;
+		}
+		kvfree(pages);
+	}
+	if (!dma_obj->sgt && to_mtk_gem_obj(obj)->mmap_pages) {
+		/* vm_insert_page() from the fault handler needs it set up front. */
+		vm_flags_set(vma, VM_MIXEDMAP);
+		return 0;
+	}
 
 	ret = dma_mmap_wc(priv->dma_dev, vma, dma_obj->vaddr,
 			  dma_obj->dma_addr, obj->size);
