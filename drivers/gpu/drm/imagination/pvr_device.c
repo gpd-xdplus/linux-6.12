@@ -569,6 +569,8 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
 	case PVR_PACKED_BVNC(33, 15, 11, 3):
 	case PVR_PACKED_BVNC(36, 52, 104, 182):
 	case PVR_PACKED_BVNC(36, 53, 104, 796):
+	/* MT8173 GX6250: conformant on this device's Mesa stack. */
+	case PVR_PACKED_BVNC(4, 40, 2, 51):
 		return PVR_GPU_SUPPORTED;
 
 	default:
