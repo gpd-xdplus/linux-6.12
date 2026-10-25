@@ -873,10 +873,7 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 
 	pr_info("XDTRACE dsi: output_enable entry data_rate=%u lanes=%u\n",
 		dsi->data_rate, dsi->lanes);
-	mtk_dsi_lane_ready(dsi);
 	mtk_dsi_set_mode(dsi);
-	mtk_dsi_clk_hs_mode(dsi, 1);
-
 	mtk_dsi_start(dsi);
 	{
 		u32 mc = readl(dsi->regs + DSI_MODE_CTRL);
@@ -958,6 +955,9 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 	ret = mtk_dsi_poweron(dsi);
 	if (ret < 0)
 		DRM_ERROR("failed to power on dsi\n");
+
+	mtk_dsi_lane_ready(dsi);
+	mtk_dsi_clk_hs_mode(dsi, 1);
 }
 
 static void mtk_dsi_bridge_atomic_post_disable(struct drm_bridge *bridge,
