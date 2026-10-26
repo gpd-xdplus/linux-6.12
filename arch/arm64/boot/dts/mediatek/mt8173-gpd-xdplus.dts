@@ -473,10 +473,6 @@
 	};
 };
 
-&mfg_async {
-	domain-supply = <&da9212_vgpu_reg>;
-};
-
 /* Kernel power-off above the 85 C control point, well below the SoC's 115 C
  * (no hardware thermal reset on this kernel).
  */
