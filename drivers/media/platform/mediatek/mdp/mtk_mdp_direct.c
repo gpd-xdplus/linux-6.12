@@ -207,6 +207,10 @@ static bool direct_dual = true;
 module_param(direct_dual, bool, 0644);
 MODULE_PARM_DESC(direct_dual, "Split YUV conversions across both MDP pipes");
 
+static bool direct_dual_rgb = true;
+module_param(direct_dual_rgb, bool, 0644);
+MODULE_PARM_DESC(direct_dual_rgb, "Split RGB conversions across both MDP pipes too");
+
 static int direct_mutex0 = 6;
 module_param(direct_mutex0, int, 0644);
 MODULE_PARM_DESC(direct_mutex0, "MDP mutex used by pipe 0 (5-9)");
@@ -961,7 +965,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	u32 mout, sel_rsz, sel_wrot, mod, sof, limit, n, k, x0, x1;
 	u32 route0[ARRAY_SIZE(mdp_pipe0_route)], mod0 = 0, sof0 = 0;
 	int id = direct_mutex, id0 = direct_mutex0, ret, ret0, i;
-	bool use_gce, dual = false;
+	bool use_gce, dual_rgb, dual = false;
 
 	if (!d)
 		return -ENODEV;
@@ -971,8 +975,11 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	ret = mdp_direct_setup(ctx, &j);
 	if (ret)
 		return ret;
+	/* Two pipes end their tiles by polling: the GCE event is pipe 1's only. */
+	dual_rgb = direct_dual && direct_dual_rgb && !j.blk && !j.yuv &&
+		   !direct_tile_us && id0 >= 5 && id0 < MUTEX_NUM && id0 != id;
 	/* The GCE clock runs only while the mailbox is busy. */
-	use_gce = d->gce && direct_gce && !j.yuv;
+	use_gce = d->gce && direct_gce && !j.yuv && !dual_rgb;
 	if (use_gce && clk_prepare_enable(d->gce_clk))
 		return -EIO;
 
@@ -997,9 +1004,10 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	mdp_direct_reset(d);
 	mdp_direct_frame(d, &j);
 
-	/* Block-mode YUV: pipe 0 takes every other tile. */
-	if (direct_dual && j.blk && j.yuv && !use_gce && !direct_tile_us &&
-	    id0 >= 5 && id0 < MUTEX_NUM && id0 != id && mdp_pipe0_get(d)) {
+	/* Block-mode YUV, and RGB: pipe 0 takes every other tile. */
+	if (((direct_dual && j.blk && j.yuv && !use_gce && !direct_tile_us &&
+	      id0 >= 5 && id0 < MUTEX_NUM && id0 != id) || dual_rgb) &&
+	    mdp_pipe0_get(d)) {
 		dual = true;
 		for (i = 0; i < ARRAY_SIZE(mdp_pipe0_route); i++) {
 			route0[i] = readl(d->mmsys + mdp_pipe0_route[i][0]);
