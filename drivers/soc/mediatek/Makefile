@@ -4,6 +4,7 @@ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
 obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
 obj-$(CONFIG_MTK_MTBOOT) += mtk-mt8173-mtboot.o
 obj-$(CONFIG_MTK_MT8173_DCM) += mtk-mt8173-dcm.o
+obj-$(CONFIG_MTK_MT8173_SERIALNO) += mtk-mt8173-serialno.o
 obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
 obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
 obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o

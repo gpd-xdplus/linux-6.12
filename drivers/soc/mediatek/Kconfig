@@ -52,6 +52,14 @@ config MTK_MT8173_DCM
 	  Enables the MT8173 CPU cluster, bus fabric, CCI and infra/peri
 	  clock gating at boot, as the vendor kernel programs it.
 
+config MTK_MT8173_SERIALNO
+	bool "MediaTek MT8173 per-device serial number"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select CRYPTO_LIB_SHA256
+	help
+	  Replaces the stock bootloader's fixed androidboot.serialno
+	  placeholder with a value derived from the efuse hardware ID.
+
 config MTK_PMIC_WRAP
 	tristate "MediaTek PMIC Wrapper Support"
 	depends on RESET_CONTROLLER
