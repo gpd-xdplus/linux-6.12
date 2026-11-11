@@ -169,7 +169,9 @@ static int mtk_mdp_probe(struct platform_device *pdev)
 	/* Optional: without it the RGB formats fail their jobs. */
 	mtk_mdp_direct_init(mdp);
 
-	mdp->job_wq = create_singlethread_workqueue(MTK_MDP_MODULE_NAME);
+	/* A conversion is part of a display frame: its worker must not queue behind normal tasks. */
+	mdp->job_wq = alloc_ordered_workqueue(MTK_MDP_MODULE_NAME,
+					      WQ_MEM_RECLAIM | WQ_HIGHPRI);
 	if (!mdp->job_wq) {
 		dev_err(&pdev->dev, "unable to alloc job workqueue\n");
 		ret = -ENOMEM;
