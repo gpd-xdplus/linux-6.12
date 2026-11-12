@@ -1269,10 +1269,19 @@ static int ili9881c_send_cmd_data(struct ili9881c *ctx, u8 cmd, u8 data)
 	return 0;
 }
 
+/* XD+ panel readbacks: each DCS read holds the power-up ~17 ms. */
+static bool xd_panel_debug;
+module_param(xd_panel_debug, bool, 0644);
+MODULE_PARM_DESC(xd_panel_debug, "Log XD+ panel state readbacks at power-up");
+
 static void ili9881c_xd_pm(struct ili9881c *ctx, const char *when)
 {
 	u8 mode = 0xee;
-	int ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
+	int ret;
+
+	if (!xd_panel_debug)
+		return;
+	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
 
 	dev_info(&ctx->dsi->dev, "XDPANEL %s: power mode ret=%d val=0x%02x\n",
 		 when, ret, mode);
@@ -1399,7 +1408,7 @@ static int ili9881c_enable(struct drm_panel *panel)
 	mipi_dsi_dcs_set_display_on(ctx->dsi);
 	msleep(20);
 	ili9881c_xd_pm(ctx, "after-display-on");
-	{
+	if (xd_panel_debug) {
 		u8 v[4] = { 0xee, 0xee, 0xee, 0xee };
 
 		mipi_dsi_dcs_read(ctx->dsi, 0x0b, &v[0], 1);
