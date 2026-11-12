@@ -385,6 +385,17 @@
 		compatible = "mediatek,mt8173-mcucfg", "syscon";
 		reg = <0 0x10200000 0 0x1000>;
 	};
+
+	/*
+	 * The infra TRNG seeds the CRNG before init, which otherwise blocks
+	 * on it for seconds. Its gate is not modelled and is left ungated.
+	 */
+	rng: rng@1020f000 {
+		compatible = "mediatek,mt8173-rng", "mediatek,mt7623-rng";
+		reg = <0 0x1020f000 0 0x100>;
+		clocks = <&clk26m>;
+		clock-names = "rng";
+	};
 };
 
 /*
