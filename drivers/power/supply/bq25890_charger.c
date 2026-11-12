@@ -125,6 +125,8 @@ struct bq25890_device {
 	bool skip_reset;
 	bool read_back_init_data;
 	bool force_hiz;
+	int ichg_user;		/* requested charge current, uA */
+	int ichg_limit;		/* thermal cap step, see bq25890_ichg_limit_ua */
 	u32 pump_express_vbus_max;
 	u32 iinlim_percentage;
 	enum bq25890_chip_version chip_version;
@@ -485,6 +487,18 @@ static void bq25890_update_state(struct bq25890_device *bq,
 			ret, !ret, 25000, 1000000);
 }
 
+/* Charge current caps by charge_control_limit step: the thermal side's lever. */
+static const int bq25890_ichg_limit_ua[] = { INT_MAX, 1500000, 1000000, 500000, 0 };
+
+/* The chip charges at the lower of the request and the thermal cap. */
+static int bq25890_apply_ichg(struct bq25890_device *bq)
+{
+	int maxval = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
+	int val = min3(bq->ichg_user, maxval, bq25890_ichg_limit_ua[bq->ichg_limit]);
+
+	return bq25890_field_write(bq, F_ICHG, bq25890_find_idx(val, TBL_ICHG));
+}
+
 static int bq25890_power_supply_get_property(struct power_supply *psy,
 					     enum power_supply_property psp,
 					     union power_supply_propval *val)
@@ -594,10 +608,8 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 		 * The POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX is the
 		 * maximum value of this property.
 		 */
-		ret = bq25890_field_read(bq, F_ICHG);
-		if (ret < 0)
-			return ret;
-		val->intval = bq25890_find_val(ret, TBL_ICHG);
+		/* The request, not the capped hardware value: a toggle reads back what it wrote. */
+		val->intval = bq->ichg_user;
 
 		/* When temperature is too low, charge current is decreased */
 		if (bq->state.ntc_fault == NTC_FAULT_COOL) {
@@ -610,6 +622,14 @@ static int bq25890_power_supply_get_property(struct power_supply *psy,
 			else
 				val->intval /= 2;
 		}
+		break;
+
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		val->intval = bq->ichg_limit;
+		break;
+
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
+		val->intval = ARRAY_SIZE(bq25890_ichg_limit_ua) - 1;
 		break;
 
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:	/* I_BAT max */
@@ -696,8 +716,13 @@ static int bq25890_power_supply_set_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 		maxval = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
-		lval = bq25890_find_idx(min(val->intval, maxval), TBL_ICHG);
-		return bq25890_field_write(bq, F_ICHG, lval);
+		bq->ichg_user = clamp(val->intval, 0, maxval);
+		return bq25890_apply_ichg(bq);
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
+		if (val->intval < 0 || val->intval >= ARRAY_SIZE(bq25890_ichg_limit_ua))
+			return -EINVAL;
+		bq->ichg_limit = val->intval;
+		return bq25890_apply_ichg(bq);
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 		maxval = bq25890_find_val(bq->init_data.vreg, TBL_VREG);
 		lval = bq25890_find_idx(min(val->intval, maxval), TBL_VREG);
@@ -724,6 +749,7 @@ static int bq25890_power_supply_property_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_ONLINE:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
 		return true;
 	default:
 		return false;
@@ -997,6 +1023,8 @@ static const enum power_supply_property bq25890_power_supply_props[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
@@ -1522,6 +1550,7 @@ static int bq25890_probe(struct i2c_client *client)
 		dev_err(dev, "Cannot initialize the chip: %d\n", ret);
 		return ret;
 	}
+	bq->ichg_user = bq25890_find_val(bq->init_data.ichg, TBL_ICHG);
 
 	if (client->irq <= 0)
 		client->irq = bq25890_irq_probe(bq);
