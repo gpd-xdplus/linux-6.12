@@ -518,6 +518,9 @@
 		reg = <0x6b>;
 		interrupt-parent = <&pio>;
 		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&bq25892_int_pins>;
+		wakeup-source;
 		/*
 		 * Values from the vendor bq25892 driver's init, which the
 		 * mainline driver requires all of or refuses to probe.
@@ -1100,6 +1103,15 @@
 };
 
 &pio {
+	/* The charger's INT is open-drain: without the pull it never edges. */
+	bq25892_int_pins: bq25892-int-pins {
+		pins-int {
+			pinmux = <MT8173_PIN_9_EINT9__FUNC_GPIO9>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
 	usb_id_pins_float: usb-iddig-pull-up-pins {
 		pins-iddig {
 			pinmux = <MT8173_PIN_16_IDDIG__FUNC_IDDIG>;
