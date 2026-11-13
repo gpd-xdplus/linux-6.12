@@ -215,6 +215,9 @@ module_param(direct_pack_mat, uint, 0644);
 /* Bring-up knobs for the packed output: chroma order, RDMA source and WROT control bits. */
 static bool direct_pack_swap;
 static unsigned int direct_pack_src_xor, direct_pack_ctrl_xor;
+static unsigned int direct_pack_rsz_xor, direct_pack_rdmacon_xor;
+module_param(direct_pack_rsz_xor, uint, 0644);
+module_param(direct_pack_rdmacon_xor, uint, 0644);
 module_param(direct_pack_src_xor, uint, 0644);
 module_param(direct_pack_ctrl_xor, uint, 0644);
 module_param(direct_pack_swap, bool, 0644);
@@ -280,6 +283,9 @@ struct mdp_direct_job {
 	u32 yuv;		/* WROT YUV format code; 0 writes RGB */
 	bool pack;		/* packed 4:2:0 out: two passes of alternate lines */
 	bool odd;		/* the pass writing the odd lines, with Cr */
+	bool alt;		/* each pass reads every other source line */
+	u32 src_line;		/* bytes of one source line, for the odd pass */
+	u32 v_ofs, h_ofs;	/* odd pass: source phase, RSZ units */
 	u32 bpp;		/* bytes a destination column */
 	u32 dst_c, dst_v, dst_pitch_c;
 	u32 src_uv;
@@ -524,6 +530,8 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	mdp_wr(d->rsz, RSZ_HORI_STEP, j->step_x, 0x7fffff);
 	mdp_wr(d->rsz, RSZ_VERT_STEP, j->step_y, 0x7fffff);
 	mdp_wr(d->rsz, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
+	if (j->pack && direct_pack_rsz_xor)
+		writel(readl(d->rsz + RSZ_CONTROL) ^ direct_pack_rsz_xor, d->rsz + RSZ_CONTROL);
 
 	/*
 	 * WROT1: 32-bit RGB out, rotation and flip in CTRL. Its converter
@@ -555,7 +563,8 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 static void mdp_direct_tile(struct mtk_mdp_direct *d,
 			    const struct mdp_direct_job *j, u32 o0, u32 o1)
 {
-	u64 pos0 = (u64)o0 * j->step_x, pos1 = (u64)o1 * j->step_x;
+	u64 pos0 = (u64)o0 * j->step_x + (j->odd ? j->h_ofs : 0);
+	u64 pos1 = (u64)o1 * j->step_x + (j->odd ? j->h_ofs : 0);
 	u32 i0, i1, ofs, xint, xsub, tw = o1 - o0 + 1, iw;
 
 	/* Input columns the 6-tap filter needs for outputs o0..o1. */
@@ -602,12 +611,12 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	       0xdfff1fff);
 	mdp_wr(d->rsz, RSZ_LUMA_H_INT, xint, 0x1fff);
 	mdp_wr(d->rsz, RSZ_LUMA_H_SUB, xsub, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_LUMA_V_INT, 0, 0x1fff);
-	mdp_wr(d->rsz, RSZ_LUMA_V_SUB, 0, 0x1fffff);
+	mdp_wr(d->rsz, RSZ_LUMA_V_INT, j->odd ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
+	mdp_wr(d->rsz, RSZ_LUMA_V_SUB, j->odd ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
 	mdp_wr(d->rsz, RSZ_CHROMA_H_INT, xint, 0x1fff);
 	mdp_wr(d->rsz, RSZ_CHROMA_H_SUB, xsub, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_CHROMA_V_INT, 0, 0x1fff);
-	mdp_wr(d->rsz, RSZ_CHROMA_V_SUB, 0, 0x1fffff);
+	mdp_wr(d->rsz, RSZ_CHROMA_V_INT, j->odd ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
+	mdp_wr(d->rsz, RSZ_CHROMA_V_SUB, j->odd ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
 	mdp_wr(d->rsz, RSZ_OUTPUT_IMAGE,
 	       tw | j->h << 16 | (o1 < j->w - 1 ? BIT(31) : 0), 0x9fff1fff);
 
@@ -637,6 +646,8 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	}
 	mdp_wr(d->rdma, RDMA_EN, 1, 1);
 	mdp_wr(d->rdma, RDMA_CON, 0x1010, 0x1110);
+	if (j->pack && direct_pack_rdmacon_xor)
+		writel(readl(d->rdma + RDMA_CON) ^ direct_pack_rdmacon_xor, d->rdma + RDMA_CON);
 	/* NV12: one byte of luma and one CbCr byte per column. */
 	writel(j->nv12 ? i0 : i0 * 4, d->rdma + RDMA_SRC_OFFSET_0);
 	writel(j->nv12 ? i0 : 0, d->rdma + RDMA_SRC_OFFSET_1);
@@ -950,6 +961,18 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 		return -EINVAL;
 	}
 
+	/*
+	 * Packed 4:2:0: each pass writes every other line. At 2x or more down a
+	 * pass reads every other source line; below, the odd pass starts one
+	 * output line further down the source.
+	 */
+	if (j->pack && (j->rot == 0 || j->rot == 180) && j->in_h >= 2 * j->h) {
+		j->alt = true;
+		j->src_line = j->src_pitch;
+		j->src_pitch *= 2;
+		j->in_h /= 2;
+	}
+
 	j->rsz_ctrl = BIT(0) | BIT(1);
 	ret = mdp_rsz_axis(j->in_w, j->w, false, &j->step_x, &j->rsz_ctrl);
 	if (!ret)
@@ -959,6 +982,14 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 		dev_err(dev, "direct path scales at most 2x down: %ux%u to %ux%u\n",
 			j->in_w, j->in_h, j->w, j->h);
 		return ret;
+	}
+
+	if (j->pack && !j->alt) {
+		/* A quarter turn makes destination lines scaler columns. */
+		if (j->rot == 90 || j->rot == 270)
+			j->h_ofs = j->step_x / 2;
+		else
+			j->v_ofs = j->step_y / 2;
 	}
 
 	if (direct_debug)
@@ -1090,6 +1121,8 @@ again:
 	if (j.pack && !j.odd && !ret) {
 		j.odd = true;
 		j.dst += j.dst_pitch / 2;
+		if (j.alt)
+			j.src += j.src_line;
 		mdp_direct_frame(d, &j);
 		if (dual)
 			mdp_direct_frame(d->p0, &j);

@@ -21,6 +21,7 @@
 
 #include "mtk_crtc.h"
 #include "mtk_ddp_comp.h"
+#include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
 #include "xd612_dispdump.h"
 #include "mtk_gem.h"
@@ -340,6 +341,22 @@ ddp_cmdq_cb_out:
 }
 #endif
 
+/*
+ * A pipeline run at half the mode's columns carries packed YCbCr 4:2:0: its
+ * background must be black in that layout (bytes Y 16, C 128, Y 16).
+ */
+static void mtk_crtc_set_bgclr(struct mtk_crtc *mtk_crtc)
+{
+	struct drm_crtc_state *st = mtk_crtc->base.state;
+	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+	bool halved;
+
+	if (!st || (comp->id != DDP_COMPONENT_OVL0 && comp->id != DDP_COMPONENT_OVL1))
+		return;
+	halved = st->adjusted_mode.clock * 2 == st->mode.clock;
+	mtk_ovl_set_bgclr(comp->dev, halved ? 0xff108010 : 0);
+}
+
 static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
@@ -414,6 +431,7 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
 		mtk_mutex_add_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
 	mtk_mutex_enable(mtk_crtc->mutex);
 
+	mtk_crtc_set_bgclr(mtk_crtc);
 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
 
@@ -508,6 +526,7 @@ static void mtk_crtc_ddp_config(struct drm_crtc *crtc,
 	 * queue update module registers on vblank.
 	 */
 	if (state->pending_config) {
+		mtk_crtc_set_bgclr(mtk_crtc);
 		mtk_ddp_comp_config(comp, state->pending_width,
 				    state->pending_height,
 				    state->pending_vrefresh, 0,
