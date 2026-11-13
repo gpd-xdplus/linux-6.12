@@ -189,6 +189,17 @@ static void mtk_plane_update_new_state(struct drm_plane_state *new_state,
 	mtk_plane_state->pending.height = drm_rect_height(&new_state->dst);
 	mtk_plane_state->pending.rotation = new_state->rotation;
 	mtk_plane_state->pending.color_encoding = new_state->color_encoding;
+
+	/* A bridge may run the pipeline narrower than the mode: stay inside it. */
+	if (new_state->crtc && new_state->crtc->state) {
+		unsigned int hw_w = new_state->crtc->state->adjusted_mode.hdisplay;
+		struct mtk_plane_pending_state *p = &mtk_plane_state->pending;
+
+		if (p->x >= hw_w)
+			p->enable = false;
+		else if (p->x + p->width > hw_w)
+			p->width = hw_w - p->x;
+	}
 }
 
 static void mtk_plane_atomic_async_update(struct drm_plane *plane,
