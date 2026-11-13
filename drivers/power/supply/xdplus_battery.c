@@ -40,6 +40,7 @@ struct xdplus_battery {
 	bool coulomb;
 	int saved_cap;		/* level last written to the PMIC, -1 if none */
 	unsigned long reanchor_at;	/* jiffies of the last re-anchor */
+	ktime_t rest_since;		/* boottime the battery went quiet, 0 if not */
 	struct device *dev;
 	struct regmap *pmic;
 	void __iomem *u2phy;
@@ -69,6 +70,8 @@ struct xdplus_battery {
 #define XDPLUS_REST_UA		60000
 #define XDPLUS_DRIFT_POINTS	10
 #define XDPLUS_REANCHOR_GAP	(60 * HZ)
+/* Terminal voltage only nears OCV after this long quiet, suspend included. */
+#define XDPLUS_REST_MIN		(10 * 60)
 
 /*
  * The charger's own battery ADC steps 20 mV, and the OCV curve is flat
@@ -182,8 +185,8 @@ static void xdplus_battery_reanchor(struct xdplus_battery *bat, int cap,
 
 /*
  * Terminal voltage sits above the cell's open-circuit voltage while current
- * flows, so a voltage estimate is only trustworthy at rest. Both rules below
- * are gated on that, and the charger's own "full" is trusted outright.
+ * flows, so a voltage estimate is only trusted after a long rest off the
+ * charger. The charger's own "full" is trusted outright.
  */
 static void xdplus_battery_check_anchor(struct xdplus_battery *bat, int coulomb,
 					int uah)
@@ -207,7 +210,14 @@ static void xdplus_battery_check_anchor(struct xdplus_battery *bat, int coulomb,
 						  &v))
 		return;
 	ua = v.intval < 0 ? -v.intval : v.intval;
-	if (ua > XDPLUS_REST_UA)
+	if (ua > XDPLUS_REST_UA || bat->online) {
+		bat->rest_since = 0;
+		return;
+	}
+	if (!bat->rest_since)
+		bat->rest_since = ktime_get_boottime();
+	if (ktime_ms_delta(ktime_get_boottime(), bat->rest_since) <
+	    XDPLUS_REST_MIN * MSEC_PER_SEC)
 		return;
 
 	if (xdplus_battery_capacity(bat, &rest_cap))
