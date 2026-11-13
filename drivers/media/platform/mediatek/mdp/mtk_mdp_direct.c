@@ -175,6 +175,7 @@
 /* WROT YUV outputs, and the firmware's tile width for them */
 #define WROT_FMT_NV12			0xc
 #define WROT_FMT_I420			0x8
+#define WROT_FMT_YUYV			0x5	/* with the swap bit: YVYU */
 #define WROT_TILE_W_YUV			320
 
 #define RSZ_UNIT			0x8000
@@ -206,6 +207,17 @@ MODULE_PARM_DESC(direct_drain_us, "Wait after RDMA idle for WROT to finish, with
 static bool direct_dual = true;
 module_param(direct_dual, bool, 0644);
 MODULE_PARM_DESC(direct_dual, "Split YUV conversions across both MDP pipes");
+
+/* RDMA RGB to YUV table for the packed 4:2:0 output. */
+static unsigned int direct_pack_mat = 2;
+module_param(direct_pack_mat, uint, 0644);
+
+/* Bring-up knobs for the packed output: chroma order, RDMA source and WROT control bits. */
+static bool direct_pack_swap;
+static unsigned int direct_pack_src_xor, direct_pack_ctrl_xor;
+module_param(direct_pack_src_xor, uint, 0644);
+module_param(direct_pack_ctrl_xor, uint, 0644);
+module_param(direct_pack_swap, bool, 0644);
 
 static bool direct_dual_rgb = true;
 module_param(direct_dual_rgb, bool, 0644);
@@ -266,6 +278,9 @@ struct mdp_direct_job {
 	bool blk;		/* UFO MT21C source, block mode */
 	u32 src_len, src_uv_len;	/* UFO length tables */
 	u32 yuv;		/* WROT YUV format code; 0 writes RGB */
+	bool pack;		/* packed 4:2:0 out: two passes of alternate lines */
+	bool odd;		/* the pass writing the odd lines, with Cr */
+	u32 bpp;		/* bytes a destination column */
 	u32 dst_c, dst_v, dst_pitch_c;
 	u32 src_uv;
 	u32 crop_x, crop_y;	/* block mode: the visible rectangle's left/top */
@@ -371,7 +386,7 @@ static u32 mdp_wrot_main_buf(u32 h)
 /* Offset of the first written byte of a tile; reversed writes end-1. */
 static u32 mdp_wrot_tile_addr(const struct mdp_direct_job *j, u32 x0)
 {
-	const u32 bpp = 4, p = j->dst_pitch, w = j->w, h = j->h;
+	const u32 bpp = j->bpp, p = j->dst_pitch, w = j->w, h = j->h;
 
 	switch (j->rot) {
 	case 90:
@@ -466,18 +481,26 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 			     const struct mdp_direct_job *j)
 {
 	u32 fmt = DP_COLOR_FMT(DP_COLOR_RGBA8888);
+	u32 out = j->pack ? WROT_FMT_YUYV : fmt;
 	u32 rot_enc = (j->rot / 90) << 20;
+	bool csc = direct_csc || j->pack;
 
 	if (j->blk) {
 		mdp_direct_frame_blk(d, j);
 		return;
 	}
 
-	/* RDMA1: linear source, no UFO, no block mode. */
+	/*
+	 * RDMA1: linear source, no UFO, no block mode. Bit 14 is the red/blue
+	 * order its RGB to YUV matrix needs; a packed quarter turn stalls WROT
+	 * with control bit 31 set.
+	 */
 	mdp_wr(d->rdma, RDMA_DMABUF_CON_2, 0, 0x7);
 	mdp_wr(d->rdma, RDMA_GMCIF_CON, 0x10071, 0x30071);
 	mdp_wr(d->rdma, RDMA_SRC_CON,
-	       j->nv12 ? RDMA_SRC_CON_NV12 : 0x80000 | 0x600 | fmt, 0x3c8fe0f);
+	       j->nv12 ? RDMA_SRC_CON_NV12 :
+	       (0x80000 | 0x600 | fmt) ^ (j->pack ? BIT(14) ^ direct_pack_src_xor : 0),
+	       0x3c8fe0f);
 	writel(j->src, d->rdma + RDMA_SRC_BASE_0);
 	writel(j->nv12 ? j->src_uv : 0, d->rdma + RDMA_SRC_BASE_1);
 	writel(0, d->rdma + RDMA_SRC_BASE_2);
@@ -489,7 +512,7 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	       0x1fffff);
 	/* RGB to BT.601 YUV is table 2 with the transform bit; YUV reads raw. */
 	mdp_wr(d->rdma, RDMA_TRANSFORM_0,
-	       direct_csc && !j->nv12 ? (BIT(16) | (2 << 24)) : 0, 0xf110000);
+	       csc && !j->nv12 ? (BIT(16) | (direct_pack_mat << 24)) : 0, 0xf110000);
 	writel(0x8080808, d->rdma + RDMA_ULTRA_TH_HIGH_CON_0);
 	writel(0x4040404, d->rdma + RDMA_DMABUF_CON_1);
 	writel(0x4040404, d->rdma + RDMA_ULTRA_TH_LOW_CON_1);
@@ -507,8 +530,12 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	 * writes B, G, R; the swap bit restores R, G, B for a YUV source.
 	 */
 	mdp_wr(d->wrot, VIDO_CTRL,
-	       0x4000 | rot_enc | (j->flip ? BIT(24) : 0) | BIT(31) |
-	       BIT(29) | 0x1000 | (j->nv12 ? BIT(8) : 0) | fmt, 0xf131510f);
+	       0x4000 | rot_enc | (j->flip ? BIT(24) : 0) |
+	       (j->pack && (j->rot == 90 || j->rot == 270) ? 0 : BIT(31)) |
+	       BIT(29) | 0x1000 | ((j->pack ? j->odd != direct_pack_swap : j->nv12) ? BIT(8) : 0) | out,
+	       0xf131510f);
+	if (j->pack && direct_pack_ctrl_xor)
+		writel(readl(d->wrot + VIDO_CTRL) ^ direct_pack_ctrl_xor, d->wrot + VIDO_CTRL);
 	mdp_wr(d->wrot, VIDO_DMA_PREULTRA, 0x6005c, 0xffffff);
 	mdp_wr(d->wrot, VIDO_STRIDE, j->dst_pitch, 0xffff);
 	mdp_wr(d->wrot, VIDO_STRIDE_C, 0, 0xffff);
@@ -516,7 +543,7 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	mdp_wr(d->wrot, VIDO_DMA_PERF, 0x7000000, 0x1f000000);
 	/* YUV to RGB: matrix by source profile; bit 0 enables it. */
 	mdp_wr(d->wrot, VIDO_MAT_CTRL,
-	       j->nv12 ? (1 | (j->mat << 4)) :
+	       j->pack ? 0 : j->nv12 ? (1 | (j->mat << 4)) :
 	       direct_csc ? (1 | (WROT_MAT_BT601 << 4)) : 0, 0xf3);
 	mdp_wr(d->wrot, VIDO_DITHER, 0xff000000, 0xff000000);
 	mdp_wr(d->wrot, VIDO_RSV_1, BIT(31), BIT(31));
@@ -831,12 +858,20 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	struct mtk_mdp_frame *s = &ctx->s_frame, *t = &ctx->d_frame;
 	struct device *dev = &ctx->mdp_dev->pdev->dev;
 	dma_addr_t src, dst;
+	u32 th;
 	int ret;
 
 	j->nv12 = s->fmt->pixelformat == V4L2_PIX_FMT_NV12M &&
 		  mtk_mdp_direct_fmt(t->fmt);
 	if (mdp_direct_blk_job(ctx))
 		return mdp_direct_setup_blk(ctx, j);
+	j->pack = t->fmt->pixelformat == MTK_MDP_PIX_FMT_HDMI420;
+	j->bpp = j->pack ? 2 : 4;
+	if (j->pack && (j->nv12 || (t->crop.height & 1) || (t->crop.top & 1) ||
+			(t->crop.left & 1) || (t->crop.width & 1))) {
+		dev_err(dev, "packed 4:2:0 needs an RGB source and an even rectangle\n");
+		return -EINVAL;
+	}
 	if ((!mtk_mdp_direct_fmt(s->fmt) && !j->nv12) ||
 	    !mtk_mdp_direct_fmt(t->fmt)) {
 		dev_err(dev, "direct path needs RGB, or NV12 into RGB\n");
@@ -887,14 +922,16 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	}
 	j->src_end = s->addr.addr[0] + s->pitch[0] * s->height;
 
-	j->dst_pitch = t->pitch[0];
-	dst = t->addr.addr[0] + t->crop.top * t->pitch[0] + t->crop.left * 4;
+	/* Packed 4:2:0: each pass writes every other line, half as many. */
+	th = j->pack ? t->crop.height / 2 : t->crop.height;
+	j->dst_pitch = j->pack ? 2 * t->pitch[0] : t->pitch[0];
+	dst = t->addr.addr[0] + t->crop.top * t->pitch[0] + t->crop.left * j->bpp;
 	if (j->rot == 90 || j->rot == 270) {
-		j->w = t->crop.height;
+		j->w = th;
 		j->h = t->crop.width;
 	} else {
 		j->w = t->crop.width;
-		j->h = t->crop.height;
+		j->h = th;
 	}
 
 	if (upper_32_bits(src) || upper_32_bits(dst) ||
@@ -1031,6 +1068,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 		n = max(n, DIV_ROUND_UP(j.in_w, RDMA_TILE_IN_NV12 - 32));
 #define TILE_X0(k)	round_down((k) * j.w / n, 16)
 #define TILE_X1(k)	((k) + 1 == n ? j.w - 1 : round_down(((k) + 1) * j.w / n, 16) - 1)
+again:
 	for (k = 0; k < n && !ret; k += dual ? 2 : 1) {
 		x0 = TILE_X0(k);
 		x1 = TILE_X1(k);
@@ -1047,6 +1085,15 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 		ret = mdp_direct_finish(d, id);
 		ret0 = k + 1 < n ? mdp_direct_finish(d->p0, id0) : 0;
 		ret = ret ?: ret0;
+	}
+	/* Packed 4:2:0: the odd lines, one line down, chroma swapped. */
+	if (j.pack && !j.odd && !ret) {
+		j.odd = true;
+		j.dst += j.dst_pitch / 2;
+		mdp_direct_frame(d, &j);
+		if (dual)
+			mdp_direct_frame(d->p0, &j);
+		goto again;
 	}
 #undef TILE_X0
 #undef TILE_X1

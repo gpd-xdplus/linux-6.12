@@ -57,6 +57,13 @@ struct mtk_mdp_pix_align {
  *	   MTK_MDP_FMT_FLAG_CAPTURE is used in CAPTURE stream
  * @align: pointer to a pixel alignment struct, NULL if using default value
  */
+/*
+ * YCbCr 4:2:0 packed the way HDMI carries it, for a display that scans it out
+ * as 32-bit pixels: two bytes a column, Y0 Cb Y1 x on even lines and
+ * Y0 Cr Y1 x on odd ones.
+ */
+#define MTK_MDP_PIX_FMT_HDMI420	v4l2_fourcc('H', '4', '2', '0')
+
 struct mtk_mdp_fmt {
 	u32	pixelformat;
 	u16	num_planes;
