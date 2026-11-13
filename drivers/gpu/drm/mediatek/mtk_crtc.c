@@ -216,9 +216,10 @@ static void mtk_crtc_mode_set_nofb(struct drm_crtc *crtc)
 {
 	struct mtk_crtc_state *state = to_mtk_crtc_state(crtc->state);
 
-	state->pending_width = crtc->mode.hdisplay;
-	state->pending_height = crtc->mode.vdisplay;
-	state->pending_vrefresh = drm_mode_vrefresh(&crtc->mode);
+	/* The adjusted mode: a bridge may run the pipeline narrower than the sink's mode. */
+	state->pending_width = crtc->state->adjusted_mode.hdisplay;
+	state->pending_height = crtc->state->adjusted_mode.vdisplay;
+	state->pending_vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
 	wmb();	/* Make sure the above parameters are set before update */
 	state->pending_config = true;
 }

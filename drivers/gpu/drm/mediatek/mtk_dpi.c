@@ -78,6 +78,7 @@ struct mtk_dpi {
 	enum mtk_dpi_out_yc_map yc_map;
 	enum mtk_dpi_out_bit_num bit_num;
 	enum mtk_dpi_out_channel_swap channel_swap;
+	bool yuv420;
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pins_gpio;
 	struct pinctrl_state *pins_dpi;
@@ -162,6 +163,8 @@ struct mtk_dpi_conf {
 	u32 csc_enable_bit;
 	u32 input_2p_en_bit;
 	u32 pixels_per_iter;
+	/* The next bridge halves a YCbCr 4:2:0 mode: columns and clock. */
+	bool yuv420_halved;
 	bool edge_cfg_in_mmsys;
 };
 
@@ -635,6 +638,9 @@ static int mtk_dpi_set_display_mode(struct mtk_dpi *dpi,
 	mtk_dpi_config_bit_num(dpi, dpi->bit_num);
 	mtk_dpi_config_channel_swap(dpi, dpi->channel_swap);
 	mtk_dpi_config_color_format(dpi, dpi->color_format);
+	/* After the colour format, which sets its own channel order. */
+	if (dpi->yuv420)
+		mtk_dpi_config_channel_swap(dpi, MTK_DPI_OUT_CHANNEL_SWAP_BRG);
 	if (dpi->conf->support_direct_pin) {
 		mtk_dpi_config_yc_map(dpi, dpi->yc_map);
 		mtk_dpi_config_2n_h_fre(dpi);
@@ -745,6 +751,8 @@ static void mtk_dpi_bridge_mode_set(struct drm_bridge *bridge,
 	struct mtk_dpi *dpi = bridge_to_dpi(bridge);
 
 	drm_mode_copy(&dpi->mode, adjusted_mode);
+	/* A halved mode is a packed YCbCr 4:2:0 frame: luma pair and chroma to their lanes. */
+	dpi->yuv420 = mode->clock == 2 * adjusted_mode->clock;
 }
 
 static void mtk_dpi_bridge_disable(struct drm_bridge *bridge)
@@ -776,7 +784,10 @@ mtk_dpi_bridge_mode_valid(struct drm_bridge *bridge,
 {
 	struct mtk_dpi *dpi = bridge_to_dpi(bridge);
 
-	if (mode->clock > dpi->conf->max_clock_khz)
+	/* A YCbCr 4:2:0 mode runs the interface at half the mode's clock. */
+	if (mode->clock > dpi->conf->max_clock_khz &&
+	    (!dpi->conf->yuv420_halved || mode->clock > 2 * dpi->conf->max_clock_khz ||
+	     !drm_mode_is_420(info, mode)))
 		return MODE_CLOCK_HIGH;
 
 	return MODE_OK;
@@ -850,6 +861,7 @@ static int mtk_dpi_bind(struct device *dev, struct device *master, void *data)
 		ret = PTR_ERR(dpi->connector);
 		goto err_cleanup;
 	}
+	dpi->connector->ycbcr_420_allowed = dpi->conf->yuv420_halved;
 	drm_connector_attach_encoder(dpi->connector, &dpi->encoder);
 
 	return 0;
@@ -910,6 +922,7 @@ static const struct mtk_dpi_conf mt8173_conf = {
 	.output_fmts = mt8173_output_fmts,
 	.num_output_fmts = ARRAY_SIZE(mt8173_output_fmts),
 	.pixels_per_iter = 1,
+	.yuv420_halved = true,
 	.is_ck_de_pol = true,
 	.swap_input_support = true,
 	.support_direct_pin = true,

@@ -151,6 +151,9 @@ struct mtk_hdmi_conf {
 	unsigned long max_mode_clock;
 };
 
+/* Highest TMDS character rate the transmitter is run at. */
+#define MTK_HDMI_MAX_TMDS_KHZ	297000
+
 struct mtk_hdmi {
 	struct drm_bridge bridge;
 	struct drm_bridge *next_bridge;
@@ -162,6 +165,9 @@ struct mtk_hdmi {
 	struct i2c_adapter *ddc_adpt;
 	struct clk *clk[MTK_HDMI_CLK_COUNT];
 	struct drm_display_mode mode;
+	/* The mode as the sink names it, when sent as YCbCr 4:2:0. */
+	struct drm_display_mode sink_mode;
+	bool yuv420;
 	bool dvi_mode;
 	u32 min_clock;
 	u32 max_clock;
@@ -970,12 +976,20 @@ static int mtk_hdmi_setup_avi_infoframe(struct mtk_hdmi *hdmi,
 	u8 buffer[HDMI_INFOFRAME_HEADER_SIZE + HDMI_AVI_INFOFRAME_SIZE];
 	ssize_t err;
 
+	if (hdmi->yuv420)
+		mode = &hdmi->sink_mode;
+
 	err = drm_hdmi_avi_infoframe_from_display_mode(&frame,
 						       hdmi->curr_conn, mode);
 	if (err < 0) {
 		dev_err(hdmi->dev,
 			"Failed to get AVI infoframe from mode: %zd\n", err);
 		return err;
+	}
+
+	if (hdmi->yuv420) {
+		frame.colorspace = HDMI_COLORSPACE_YUV420;
+		frame.colorimetry = HDMI_COLORIMETRY_ITU_709;
 	}
 
 	err = hdmi_avi_infoframe_pack(&frame, buffer, sizeof(buffer));
@@ -1225,7 +1239,9 @@ mtk_hdmi_bridge_mode_valid(struct drm_bridge *bridge,
 
 	if (mode->clock < 27000)
 		return MODE_CLOCK_LOW;
-	if (mode->clock > 297000)
+	/* Above the link's rate a mode goes out as YCbCr 4:2:0, at half the clock. */
+	if (mode->clock > MTK_HDMI_MAX_TMDS_KHZ &&
+	    (mode->clock > 2 * MTK_HDMI_MAX_TMDS_KHZ || !drm_mode_is_420(info, mode)))
 		return MODE_CLOCK_HIGH;
 
 	return drm_mode_validate_size(mode, 0x1fff, 0x1fff);
@@ -1306,6 +1322,19 @@ static bool mtk_hdmi_bridge_mode_fixup(struct drm_bridge *bridge,
 				       const struct drm_display_mode *mode,
 				       struct drm_display_mode *adjusted_mode)
 {
+	/*
+	 * YCbCr 4:2:0 carries two luma samples a character: the pipeline runs
+	 * half the columns at half the clock and scans out a packed frame.
+	 */
+	if (mode->clock > MTK_HDMI_MAX_TMDS_KHZ) {
+		adjusted_mode->clock = mode->clock / 2;
+		adjusted_mode->hdisplay = mode->hdisplay / 2;
+		adjusted_mode->hsync_start = mode->hsync_start / 2;
+		adjusted_mode->hsync_end = mode->hsync_end / 2;
+		adjusted_mode->htotal = mode->htotal / 2;
+		drm_mode_set_crtcinfo(adjusted_mode, 0);
+	}
+
 	return true;
 }
 
@@ -1360,6 +1389,8 @@ static void mtk_hdmi_bridge_mode_set(struct drm_bridge *bridge,
 		adjusted_mode->vscan, adjusted_mode->flags);
 
 	drm_mode_copy(&hdmi->mode, adjusted_mode);
+	drm_mode_copy(&hdmi->sink_mode, mode);
+	hdmi->yuv420 = mode->clock > MTK_HDMI_MAX_TMDS_KHZ;
 }
 
 static void mtk_hdmi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
