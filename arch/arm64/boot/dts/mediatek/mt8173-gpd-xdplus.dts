@@ -195,29 +195,24 @@
 	};
 
 	/*
-	 * The board has no fuel gauge, so capacity is estimated from the
-	 * voltage the charger reports.
-	 *
-	 * ⚠ This OCV table is a generic 4.35 V Li-ion curve, not a measurement
-	 * of this pack. It is good enough to show a plausible charge level and
-	 * no better; refine it from a logged discharge against the vendor
-	 * kernel's own gauge, which reports capacity and voltage together.
+	 * The vendor kernel's profile for this pack ("p1v1_battery"): Qmax at
+	 * 25 C and its zero-current voltage curve at 25 C, resampled to 5 %.
 	 */
 	battery: battery {
 		compatible = "simple-battery";
 		device-chemistry = "lithium-ion-polymer";
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4352000>;
-		charge-full-design-microamp-hours = <6000000>;
-		ocv-capacity-celsius = <20>;
+		charge-full-design-microamp-hours = <5760000>;
+		ocv-capacity-celsius = <25>;
 		ocv-capacity-table-0 =
-			<4352000 100>, <4260000 95>, <4200000 90>,
-			<4150000 85>, <4110000 80>, <4070000 75>,
-			<4030000 70>, <3990000 65>, <3950000 60>,
-			<3910000 55>, <3870000 50>, <3840000 45>,
-			<3810000 40>, <3790000 35>, <3770000 30>,
-			<3750000 25>, <3730000 20>, <3700000 15>,
-			<3670000 10>, <3600000 5>, <3400000 0>;
+			<4327000 100>, <4242000 95>, <4180000 90>,
+			<4130000 85>, <4076000 80>, <4033000 75>,
+			<3968000 70>, <3930000 65>, <3890000 60>,
+			<3850000 55>, <3820000 50>, <3797000 45>,
+			<3777000 40>, <3762000 35>, <3746000 30>,
+			<3734000 25>, <3720000 20>, <3702000 15>,
+			<3676000 10>, <3658000 5>, <3531000 0>;
 	};
 
 	xdplus_battery: battery-gauge {
