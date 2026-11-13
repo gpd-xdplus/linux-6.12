@@ -277,25 +277,38 @@ struct chip_data {
 	int (*sleep_init)(struct mt6397_chip *chip);
 };
 
-/* MT6397 sleep handshake bits. Both only take effect once the SoC drives
- * SRCLKEN low, so they are inert until the platform actually suspends.
+/* MT6397 low-power setup, as the vendor kernel's PMIC probe left it: unused
+ * clocks gated, and the SMPS clock, 26 MHz DCXO LDOs, VA28 and VIO18 follow
+ * SRCLKEN into sleep. Only takes effect once the SoC drives SRCLKEN low.
  */
-#define MT6397_SRCLKPERI_HW_AUTO_EN	BIT(11)
-#define MT6397_VIO18_VSLEEP_EN		BIT(8)
+#define MT6397_DCXO_CON0	0x083a
+#define MT6397_BUCK_RSV		0x0206
+
+static const struct {
+	u16 reg, mask, val;
+} mt6397_sleep_bits[] = {
+	{ MT6397_TOP_CKPDN,	0x8080, 0x8080 },	/* strup 6M, boost driver 1M */
+	{ MT6397_TOP_CKPDN2,	0x0882, 0x0882 },	/* buck 32k, driver 32k, freq meter */
+	{ MT6397_TOP_CKCON1,	0x0a60, 0x0a00 },	/* SRCLK HW auto, SMPS auto-off */
+	{ MT6397_BUCK_RSV,	0x0060, 0x0060 },
+	{ MT6397_ANALDO_CON1,	0x0001, 0x0001 },	/* VA28 LP by SRCLKEN */
+	{ MT6397_DIGLDO_CON27,	0x0100, 0x0100 },
+	{ MT6397_VIO18_CON18,	0x0100, 0x0100 },	/* VIO18 sleep voltage */
+	{ MT6397_DCXO_CON0,	0x7000, 0x4000 },	/* DBB/RF1 LDOs under HW control */
+};
 
 static int mt6397_sleep_init(struct mt6397_chip *chip)
 {
-	int ret;
+	int i, ret;
 
-	ret = regmap_update_bits(chip->regmap, MT6397_TOP_CKCON1,
-				 MT6397_SRCLKPERI_HW_AUTO_EN,
-				 MT6397_SRCLKPERI_HW_AUTO_EN);
-	if (ret)
-		return ret;
-
-	return regmap_update_bits(chip->regmap, MT6397_VIO18_CON18,
-				  MT6397_VIO18_VSLEEP_EN,
-				  MT6397_VIO18_VSLEEP_EN);
+	for (i = 0; i < ARRAY_SIZE(mt6397_sleep_bits); i++) {
+		ret = regmap_update_bits(chip->regmap, mt6397_sleep_bits[i].reg,
+					 mt6397_sleep_bits[i].mask,
+					 mt6397_sleep_bits[i].val);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static const struct chip_data mt6323_core = {
