@@ -3,7 +3,8 @@
  * GPD XD Plus built-in gamepad.
  *
  * One input device for the whole controller: sixteen buttons on SoC GPIOs,
- * sampled every poll (they have no usable interrupt), and two analog sticks
+ * each on its own both-edge EINT, scanned together once an edge has settled
+ * for the debounce time; and two analog sticks
  * read from the stick microcontroller at i2c 0x46 as four bytes from register
  * 0x55. The MCU raises its interrupt only when a stick moves and answers only
  * after raising it: at rest it NAKs or returns 0xff, so the sticks are read
@@ -25,9 +26,10 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/property.h>
+#include <linux/workqueue.h>
 
 #define XDGP_REG_STICKS		0x55
-#define XDGP_POLL_MS		10
+#define XDGP_DEBOUNCE_MS	5
 /* Full deflection spans only about 56-199 of the byte; report 128 +- 68. */
 #define XDGP_AXIS_MIN		60
 #define XDGP_AXIS_MAX		196
@@ -47,6 +49,7 @@ static const char * const xdgp_profile_names[] = {
 struct xdgp_button {
 	struct gpio_desc *gpiod;
 	unsigned int code;
+	int irq;
 };
 
 struct xdgp {
@@ -56,6 +59,7 @@ struct xdgp {
 	unsigned int nbuttons;
 	enum xdgp_profile profile;
 	struct mutex lock;	/* serialises profile switches */
+	struct delayed_work scan;
 };
 
 /* MCU byte per stick axis; every byte runs opposite to its axis. */
@@ -135,9 +139,10 @@ static irqreturn_t xdgp_stick_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void xdgp_poll(struct input_dev *input)
+static void xdgp_scan(struct work_struct *work)
 {
-	struct xdgp *gp = input_get_drvdata(input);
+	struct xdgp *gp = container_of(to_delayed_work(work), struct xdgp, scan);
+	struct input_dev *input = gp->input;
 	int hat_x = 0, hat_y = 0;
 	unsigned int i;
 
@@ -164,6 +169,34 @@ static void xdgp_poll(struct input_dev *input)
 		input_report_abs(input, ABS_HAT0Y, hat_y);
 	}
 	input_sync(input);
+}
+
+static irqreturn_t xdgp_button_irq(int irq, void *data)
+{
+	struct xdgp *gp = data;
+
+	mod_delayed_work(system_wq, &gp->scan, msecs_to_jiffies(XDGP_DEBOUNCE_MS));
+	return IRQ_HANDLED;
+}
+
+/* Button edges off, and no scan left running against the input device. */
+static void xdgp_buttons_quiesce(struct xdgp *gp)
+{
+	unsigned int i;
+
+	for (i = 0; i < gp->nbuttons; i++)
+		disable_irq(gp->buttons[i].irq);
+	cancel_delayed_work_sync(&gp->scan);
+}
+
+static void xdgp_buttons_resume(struct xdgp *gp)
+{
+	unsigned int i;
+
+	for (i = 0; i < gp->nbuttons; i++)
+		enable_irq(gp->buttons[i].irq);
+	/* Report whatever changed while the edges were off. */
+	mod_delayed_work(system_wq, &gp->scan, 0);
 }
 
 static int xdgp_parse_buttons(struct xdgp *gp)
@@ -197,6 +230,11 @@ static int xdgp_parse_buttons(struct xdgp *gp)
 			fwnode_handle_put(child);
 			return dev_err_probe(dev, PTR_ERR(b->gpiod),
 					     "%s: no gpio\n", label);
+		}
+		b->irq = gpiod_to_irq(b->gpiod);
+		if (b->irq < 0) {
+			fwnode_handle_put(child);
+			return dev_err_probe(dev, b->irq, "%s: no irq\n", label);
 		}
 		n++;
 	}
@@ -251,11 +289,6 @@ static struct input_dev *xdgp_create_input(struct xdgp *gp)
 			input_set_capability(input, EV_KEY, xdgp_code(gp, code));
 	}
 
-	ret = input_setup_polling(input, xdgp_poll);
-	if (ret)
-		goto err;
-	input_set_poll_interval(input, XDGP_POLL_MS);
-
 	ret = input_register_device(input);
 	if (ret)
 		goto err;
@@ -290,8 +323,9 @@ static ssize_t profile_store(struct device *dev, struct device_attribute *attr,
 	if (p == gp->profile)
 		return count;
 
-	/* The stick thread must never see a device being torn down. */
+	/* Neither the stick thread nor a scan may see a device being torn down. */
 	disable_irq(gp->client->irq);
+	xdgp_buttons_quiesce(gp);
 	input_unregister_device(gp->input);
 	old = gp->profile;
 	gp->profile = p;
@@ -304,10 +338,12 @@ static ssize_t profile_store(struct device *dev, struct device_attribute *attr,
 			dev_err(dev, "gamepad lost: %ld\n", PTR_ERR(input));
 			return PTR_ERR(input);
 		}
+		xdgp_buttons_resume(gp);
 		enable_irq(gp->client->irq);
 		return PTR_ERR(input);
 	}
 	gp->input = input;
+	xdgp_buttons_resume(gp);
 	enable_irq(gp->client->irq);
 	return count;
 }
@@ -323,6 +359,7 @@ static void xdgp_unregister(void *data)
 {
 	struct xdgp *gp = data;
 
+	cancel_delayed_work_sync(&gp->scan);
 	if (gp->input)
 		input_unregister_device(gp->input);
 }
@@ -331,6 +368,7 @@ static int xdgp_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct xdgp *gp;
+	unsigned int i;
 	int ret;
 
 	if (!client->irq)
@@ -345,6 +383,7 @@ static int xdgp_probe(struct i2c_client *client)
 	gp->client = client;
 	gp->profile = XDGP_NATIVE;
 	mutex_init(&gp->lock);
+	INIT_DELAYED_WORK(&gp->scan, xdgp_scan);
 	i2c_set_clientdata(client, gp);
 
 	ret = xdgp_parse_buttons(gp);
@@ -358,21 +397,40 @@ static int xdgp_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	return devm_request_threaded_irq(dev, client->irq, NULL,
-					 xdgp_stick_irq, IRQF_ONESHOT,
-					 "xdplus-gamepad", gp);
+	ret = devm_request_threaded_irq(dev, client->irq, NULL,
+					xdgp_stick_irq, IRQF_ONESHOT,
+					"xdplus-gamepad", gp);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < gp->nbuttons; i++) {
+		ret = devm_request_irq(dev, gp->buttons[i].irq, xdgp_button_irq,
+				       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
+				       "xdplus-gamepad-btn", gp);
+		if (ret)
+			return dev_err_probe(dev, ret, "button irq %d\n",
+					     gp->buttons[i].irq);
+	}
+	mod_delayed_work(system_wq, &gp->scan, 0);
+	return 0;
 }
 
-/* The lid presses the sticks when shut; they must not wake the SoC. */
+/* The lid presses the sticks and buttons when shut; they must not wake the SoC. */
 static int xdgp_suspend(struct device *dev)
 {
-	disable_irq(to_i2c_client(dev)->irq);
+	struct xdgp *gp = i2c_get_clientdata(to_i2c_client(dev));
+
+	disable_irq(gp->client->irq);
+	xdgp_buttons_quiesce(gp);
 	return 0;
 }
 
 static int xdgp_resume(struct device *dev)
 {
-	enable_irq(to_i2c_client(dev)->irq);
+	struct xdgp *gp = i2c_get_clientdata(to_i2c_client(dev));
+
+	xdgp_buttons_resume(gp);
+	enable_irq(gp->client->irq);
 	return 0;
 }
 

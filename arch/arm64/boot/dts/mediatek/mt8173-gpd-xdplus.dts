@@ -265,9 +265,8 @@
 
 	/* Back, Tasks and the "Gamepad Mapper" key; named as on the vendor kernel. */
 	nav_keys: nav-keys {
-		compatible = "gpio-keys-polled";
+		compatible = "gpio-keys";
 		label = "mtk-kpd";
-		poll-interval = <20>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&nav_keys_pins>;
 
@@ -595,8 +594,8 @@
 	status = "okay";
 
 	/*
-	 * The whole controller: buttons on SoC GPIOs, polled every 10 ms, and the
-	 * stick MCU, read when it pulls GPIO104 low (it answers only then).
+	 * The whole controller: buttons on SoC GPIOs, each on its own EINT, and
+	 * the stick MCU, read when it pulls GPIO104 low (it answers only then).
 	 */
 	gamepad: gamepad@46 {
 		compatible = "gpd,xdplus-gamepad";
