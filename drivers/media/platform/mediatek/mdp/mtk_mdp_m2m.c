@@ -107,6 +107,14 @@ static const struct mtk_mdp_fmt mtk_mdp_formats[] = {
 		.flags		= MTK_MDP_FMT_FLAG_OUTPUT |
 				  MTK_MDP_FMT_FLAG_CAPTURE |
 				  MTK_MDP_FMT_FLAG_DIRECT,
+	}, {
+		.pixelformat	= MTK_MDP_PIX_FMT_HDMI420,
+		.depth		= { 16 },
+		.row_depth	= { 16 },
+		.num_planes	= 1,
+		.num_comp	= 1,
+		.flags		= MTK_MDP_FMT_FLAG_CAPTURE |
+				  MTK_MDP_FMT_FLAG_DIRECT,
 	}
 };
 
