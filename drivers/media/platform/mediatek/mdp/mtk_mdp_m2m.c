@@ -374,12 +374,11 @@ static int mtk_mdp_try_crop(struct mtk_mdp_ctx *ctx, u32 type,
 		mtk_mdp_check_crop_change(new_w, new_h,
 					  &r->width, &r->height);
 
-	/* adjust left/top if cropping rectangle is out of bounds */
-	/* Need to add code to algin left value with 2's multiple */
-	if (r->left + new_w > max_w)
-		r->left = max_w - new_w;
-	if (r->top + new_h > max_h)
-		r->top = max_h - new_h;
+	/* Keep the rectangle inside the frame, in the frame's own axes. */
+	if (r->left + r->width > frame->width)
+		r->left = frame->width - r->width;
+	if (r->top + r->height > frame->height)
+		r->top = frame->height - r->height;
 
 	if (r->left & 1)
 		r->left -= 1;

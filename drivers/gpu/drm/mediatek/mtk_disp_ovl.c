@@ -169,7 +169,16 @@ struct mtk_disp_ovl {
 	const struct mtk_disp_ovl_data	*data;
 	void				(*vblank_cb)(void *data);
 	void				*vblank_cb_data;
+	/* Background colour; 0 keeps opaque black. */
+	u32				bgclr;
 };
+
+void mtk_ovl_set_bgclr(struct device *dev, u32 argb)
+{
+	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
+
+	ovl->bgclr = argb;
+}
 
 static irqreturn_t mtk_disp_ovl_irq_handler(int irq, void *dev_id)
 {
@@ -344,8 +353,8 @@ void mtk_ovl_config(struct device *dev, unsigned int w,
 	 * The background color must be opaque black (ARGB),
 	 * otherwise the alpha blending will have no effect
 	 */
-	mtk_ddp_write_relaxed(cmdq_pkt, OVL_COLOR_ALPHA, &ovl->cmdq_reg,
-			      ovl->regs, DISP_REG_OVL_ROI_BGCLR);
+	mtk_ddp_write_relaxed(cmdq_pkt, ovl->bgclr ?: OVL_COLOR_ALPHA,
+			      &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_ROI_BGCLR);
 
 	mtk_ddp_write(cmdq_pkt, 0x1, &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RST);
 	mtk_ddp_write(cmdq_pkt, 0x0, &ovl->cmdq_reg, ovl->regs, DISP_REG_OVL_RST);
