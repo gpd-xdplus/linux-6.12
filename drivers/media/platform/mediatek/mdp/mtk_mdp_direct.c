@@ -184,6 +184,9 @@
 #define WROT_TILE_W_YUV			320
 
 #define RSZ_UNIT			0x8000
+/* Coefficient tables of a 1:1 or enlarging axis */
+#define RSZ_TBL_H_INTERP		0x1bU
+#define RSZ_TBL_V_INTERP		0x36U
 #define WROT_TILE_W			480
 #define WROT_TILE_W_ROT			256
 #define MDP_MAX_DIM			8191
@@ -284,6 +287,10 @@ module_param(direct_pack_ostd_rd, uint, 0644);
 static unsigned int direct_pack_rgb_ostd = 2;
 module_param(direct_pack_rgb_ostd, uint, 0644);
 static unsigned long mdp_pack_seen;
+/* A packed pass that drops lines below 2x interpolates them, without the
+ * shrinking filter: the two passes together still enlarge the picture. */
+static bool direct_pack_interp = true;
+module_param(direct_pack_interp, bool, 0644);
 
 /* larb, port: MDP_RDMA0, MDP_WROT0 on larb0; MDP_RDMA1, MDP_WROT1 on larb4. */
 static const u8 mdp_ostd_ports[][2] = { { 0, 5 }, { 0, 7 }, { 4, 4 }, { 4, 5 } };
@@ -1019,10 +1026,17 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 
 	if (j->pack && !j->alt) {
 		/* A quarter turn makes destination lines scaler columns. */
-		if (j->rot == 90 || j->rot == 270)
+		if (j->rot == 90 || j->rot == 270) {
 			j->h_ofs = j->step_x / 2;
-		else
+			if (direct_pack_interp && j->step_x > RSZ_UNIT)
+				j->rsz_ctrl = (j->rsz_ctrl & ~(0x1fU << 16)) |
+					      RSZ_TBL_H_INTERP << 16;
+		} else {
 			j->v_ofs = j->step_y / 2;
+			if (direct_pack_interp && j->step_y > RSZ_UNIT)
+				j->rsz_ctrl = (j->rsz_ctrl & ~(0x1fU << 21)) |
+					      RSZ_TBL_V_INTERP << 20;
+		}
 	}
 
 	if (direct_debug)
