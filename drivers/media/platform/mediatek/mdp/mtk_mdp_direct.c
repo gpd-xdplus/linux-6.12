@@ -369,7 +369,8 @@ static u32 mdp_direct_yuv_out(const struct mtk_mdp_fmt *fmt)
 static bool mdp_direct_blk_job(struct mtk_mdp_ctx *ctx)
 {
 	return direct_blk && ctx->s_frame.fmt->pixelformat == V4L2_PIX_FMT_MT21C &&
-	       mdp_direct_yuv_out(ctx->d_frame.fmt);
+	       (mdp_direct_yuv_out(ctx->d_frame.fmt) ||
+		ctx->d_frame.fmt->pixelformat == MTK_MDP_PIX_FMT_HDMI420);
 }
 
 bool mtk_mdp_direct_job(struct mtk_mdp_ctx *ctx)
@@ -508,6 +509,10 @@ static void mdp_direct_frame_blk(struct mtk_mdp_direct *d,
 	mdp_wr(d->rsz, RSZ_VERT_STEP, j->step_y, 0x7fffff);
 	mdp_wr(d->rsz, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
 
+	/* A packed frame: WROT is programmed as for any packed job. */
+	if (j->pack)
+		return;
+
 	writel(0x1000 | j->yuv, d->wrot + VIDO_CTRL);
 	writel(0x7000000, d->wrot + VIDO_DMA_PERF);
 	writel(j->dst_pitch, d->wrot + VIDO_STRIDE);
@@ -531,7 +536,9 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 
 	if (j->blk) {
 		mdp_direct_frame_blk(d, j);
-		return;
+		if (!j->pack)
+			return;
+		goto wrot;
 	}
 
 	/*
@@ -568,6 +575,7 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	mdp_wr(d->rsz, RSZ_VERT_STEP, j->step_y, 0x7fffff);
 	mdp_wr(d->rsz, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
 
+wrot:
 	/*
 	 * WROT1: 32-bit RGB out, rotation and flip in CTRL. Its converter
 	 * writes B, G, R; the swap bit restores R, G, B for a YUV source.
@@ -819,8 +827,22 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 
 	u32 sw = s->crop.width, sh = s->crop.height, w = t->crop.width, h = t->crop.height;
 
+	j->pack = t->fmt->pixelformat == MTK_MDP_PIX_FMT_HDMI420;
+	if (j->pack && ((w | h | t->crop.left | t->crop.top | sw | sh) & 1)) {
+		dev_err(dev, "packed 4:2:0 needs an even rectangle\n");
+		return -EINVAL;
+	}
+	/* Each packed pass writes every other line, from at most twice as many. */
+	if (j->pack) {
+		h /= 2;
+		if (h < 2 || sh > 2 * h) {
+			dev_err(dev, "packed 4:2:0 from MT21C: %u lines into %u\n", sh, 2 * h);
+			return -EINVAL;
+		}
+	}
+
 	/* Odd sizes: the decoder's padding is converted too while the planes have room. */
-	if ((w | h) & 1) {
+	if (!j->pack && ((w | h) & 1)) {
 		u32 cw = ALIGN(w, 2), ch = ALIGN(h, 2);
 
 		if (t->pitch[0] < cw || t->payload[0] < (unsigned long)t->pitch[0] * ch ||
@@ -845,13 +867,13 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 		sw = w;
 	if (sh & 1 && sh + 1 == h)
 		sh = h;
-	if ((sw | sh | w | h) & 1) {
+	if ((sw | sh | w | (j->pack ? 0 : h)) & 1) {
 		dev_err(dev, "direct MT21C scales even sizes only: %ux%u -> %ux%u\n",
 			sw, sh, w, h);
 		return -EINVAL;
 	}
-	if (t->crop.left || t->crop.top || ctx->rotation || ctx->hflip || ctx->vflip ||
-	    (s->crop.left | s->crop.top) & 1) {
+	if ((!j->pack && (t->crop.left || t->crop.top)) || ctx->rotation ||
+	    ctx->hflip || ctx->vflip || (s->crop.left | s->crop.top) & 1) {
 		dev_err(dev, "direct MT21C needs an even crop, no rotation\n");
 		return -EINVAL;
 	}
@@ -880,7 +902,14 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	j->dst = lower_32_bits(t->addr.addr[0]);
 	j->dst_pitch = t->pitch[0];
 	j->dst_pitch_c = t->pitch[1];
-	if (t->fmt->pixelformat == V4L2_PIX_FMT_YVU420M) {
+	if (j->pack) {
+		j->yuv = 0;
+		j->bpp = 2;
+		j->dst += t->crop.top * t->pitch[0] + t->crop.left * j->bpp;
+		j->dst_pitch = 2 * t->pitch[0];
+		if (j->dst_pitch > 0xffff)
+			return -EINVAL;
+	} else if (t->fmt->pixelformat == V4L2_PIX_FMT_YVU420M) {
 		j->dst_c = lower_32_bits(t->addr.addr[2]);
 		j->dst_v = lower_32_bits(t->addr.addr[1]);
 	} else {
@@ -890,12 +919,25 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 
 	j->rsz_ctrl = BIT(0) | BIT(1);
 	ret = mdp_rsz_axis(j->in_w, j->w, false, &j->step_x, &j->rsz_ctrl);
-	if (!ret)
+	/* The two passes' lines together span the source: twice the frame's step. */
+	if (!ret && j->pack)
+		ret = mdp_rsz_axis(min(j->in_h, 2 * (j->h - 1)), j->h, true,
+				   &j->step_y, &j->rsz_ctrl);
+	else if (!ret)
 		ret = mdp_rsz_axis(j->in_h, j->h, true, &j->step_y, &j->rsz_ctrl);
-	if (ret)
+	if (ret) {
 		dev_err(dev, "direct path scales at most 2x down: %ux%u -> %ux%u\n",
 			j->in_w, j->in_h, j->w, j->h);
-	return ret;
+		return ret;
+	}
+	if (j->pack) {
+		j->step_y = div_u64((u64)(j->in_h - 1) * 2 * RSZ_UNIT, 2 * j->h - 1);
+		j->v_ofs = j->step_y / 2;
+		if (direct_pack_interp && j->step_y > RSZ_UNIT)
+			j->rsz_ctrl = (j->rsz_ctrl & ~(0x1fU << 21)) |
+				      RSZ_TBL_V_INTERP << 20;
+	}
+	return 0;
 }
 
 static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
@@ -1091,10 +1133,10 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	if (ret)
 		return ret;
 	/* Two pipes end their tiles by polling: the GCE event is pipe 1's only. */
-	dual_rgb = direct_dual && direct_dual_rgb && !j.blk && !j.yuv &&
+	dual_rgb = direct_dual && direct_dual_rgb && (!j.blk || j.pack) && !j.yuv &&
 		   !direct_tile_us && id0 >= 5 && id0 < MUTEX_NUM && id0 != id;
 	/* The GCE clock runs only while the mailbox is busy. */
-	use_gce = d->gce && direct_gce && !j.yuv && !dual_rgb;
+	use_gce = d->gce && direct_gce && !j.yuv && !j.blk && !dual_rgb;
 	if (use_gce && clk_prepare_enable(d->gce_clk))
 		return -EIO;
 
@@ -1150,6 +1192,9 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	/* NV12 also caps each tile's input width (plus the filter's margin). */
 	if (j.nv12)
 		n = max(n, DIV_ROUND_UP(j.in_w, RDMA_TILE_IN_NV12 - 32));
+	/* A block-mode source is read in tiles as narrow as its YUV jobs'. */
+	if (j.blk && j.pack)
+		n = max(n, DIV_ROUND_UP(j.in_w, WROT_TILE_W_YUV - 32));
 #define TILE_X0(k)	round_down((k) * j.w / n, 16)
 #define TILE_X1(k)	((k) + 1 == n ? j.w - 1 : round_down(((k) + 1) * j.w / n, 16) - 1)
 again:
