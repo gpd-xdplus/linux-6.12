@@ -45,6 +45,9 @@
 #define MDP_RSZ0_PA			0x14003000
 #define MDP_WROT0_PA			0x14007000
 #define SMI_LARB0_PA			0x14021000
+#define SMI_LARB4_PA			0x14027000
+#define SMI_LARB_OSTD(p)		(0x200 + 4 * (p))
+#define SMI_LARB_OSTD_RESET		0x1f
 #define SMI_LARB_MMU_EN			0xf00
 #define LARB0_MDP_PORTS			(BIT(5) | BIT(7))	/* MDP_RDMA0, MDP_WROT0 */
 
@@ -271,7 +274,39 @@ struct mtk_mdp_direct {
 	u32		rst;		/* this pipe's MMSYS_SW0_RST_B bits */
 	struct mtk_mdp_direct *p0;	/* pipe 0 view: RDMA0 -> RSZ0 -> WROT0 */
 	void __iomem	*larb0;
+	void __iomem	*larb4;
 };
+
+/*
+ * A packed 4K frame is written while the HDMI overlay on the same larbs reads
+ * a 4K plane: unlimited, the MDP ports starve it and the sink shows short
+ * green runs. One outstanding transaction each costs the MDP nothing.
+ */
+static unsigned int direct_pack_ostd = 1;
+module_param(direct_pack_ostd, uint, 0644);
+/* Other jobs while a packed display is live (a packed job in the last 100 ms). */
+static unsigned int direct_pack_rgb_ostd = 2;
+module_param(direct_pack_rgb_ostd, uint, 0644);
+static unsigned long mdp_pack_seen;
+
+/* larb, port: MDP_RDMA0, MDP_WROT0 on larb0; MDP_RDMA1, MDP_WROT1 on larb4. */
+static const u8 mdp_ostd_ports[][2] = { { 0, 5 }, { 0, 7 }, { 4, 4 }, { 4, 5 } };
+
+static void mdp_direct_ostd(struct mtk_mdp_direct *d, u32 limit)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(mdp_ostd_ports); i++) {
+		void __iomem *larb = mdp_ostd_ports[i][0] ? d->larb4 : d->larb0;
+		u32 off = SMI_LARB_OSTD(mdp_ostd_ports[i][1]);
+
+		if (!larb)
+			continue;
+		/* A read can come back 0 while the larb powers up: restore the
+		 * reset value, never a read. */
+		writel(limit, larb + off);
+	}
+}
 
 struct mdp_direct_job {
 	u32 src;		/* IOVA of the first source pixel */
@@ -1031,7 +1066,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	struct mtk_mdp_direct *d = ctx->mdp_dev->direct;
 	struct mdp_direct_job j = { };
 	u32 mout, sel_rsz, sel_wrot, mod, sof, limit, n, k, x0, x1;
-	u32 route0[ARRAY_SIZE(mdp_pipe0_route)], mod0 = 0, sof0 = 0;
+	u32 route0[ARRAY_SIZE(mdp_pipe0_route)], mod0 = 0, sof0 = 0, ostd;
 	int id = direct_mutex, id0 = direct_mutex0, ret, ret0, i;
 	bool use_gce, dual_rgb, dual = false;
 
@@ -1069,6 +1104,12 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	writel(MUTEX_MOD_MDP, d->mutex + MUTEX_MOD(id));
 	writel(0, d->mutex + MUTEX_SOF(id));
 
+	if (j.pack)
+		mdp_pack_seen = jiffies;
+	ostd = j.pack ? direct_pack_ostd :
+	       time_before(jiffies, mdp_pack_seen + HZ / 10) ? direct_pack_rgb_ostd : 0;
+	if (ostd)
+		mdp_direct_ostd(d, ostd);
 	mdp_direct_reset(d);
 	mdp_direct_frame(d, &j);
 
@@ -1150,6 +1191,8 @@ again:
 
 	if (ret)
 		mdp_direct_reset(d);
+	if (ostd)
+		mdp_direct_ostd(d, SMI_LARB_OSTD_RESET);
 	if (use_gce)
 		clk_disable_unprepare(d->gce_clk);
 	return ret;
@@ -1280,8 +1323,9 @@ int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
 		if (!d->p0->rdma || !d->p0->rsz || !d->p0->wrot)
 			d->p0 = NULL;
 	}
-	/* Read only: larb0 belongs to mtk-smi. */
+	/* larb0 and larb4 belong to mtk-smi: only the MDP ports' limits change. */
 	d->larb0 = devm_ioremap(dev, SMI_LARB0_PA, SZ_4K);
+	d->larb4 = devm_ioremap(dev, SMI_LARB4_PA, SZ_4K);
 	mdp->direct = d;
 	dev_info(dev, "direct RGB path: RDMA1 -> RSZ2 -> WROT1%s\n",
 		 d->p0 ? ", YUV also on RDMA0 -> RSZ0 -> WROT0" : "");
