@@ -211,14 +211,18 @@ static bool direct_dual = true;
 module_param(direct_dual, bool, 0644);
 MODULE_PARM_DESC(direct_dual, "Split YUV conversions across both MDP pipes");
 
-/* RDMA RGB to YUV table for the packed 4:2:0 output. */
-static unsigned int direct_pack_mat = 2;
+/* RDMA RGB to YUV table for the packed output: 3 is BT.709 limited, as the
+ * AVI InfoFrame says (2 is BT.601 limited, 0 and 8+ other or broken). */
+static unsigned int direct_pack_mat = 3;
 module_param(direct_pack_mat, uint, 0644);
 
 /* Bring-up knobs for the packed output: chroma order, RDMA source and WROT control bits. */
 static bool direct_pack_swap;
 static unsigned int direct_pack_src_xor, direct_pack_ctrl_xor;
 static unsigned int direct_pack_rsz_xor, direct_pack_rdmacon_xor;
+/* WROT chroma filter bits of VIDO_MAIN_BUF_SIZE (mask 0x77) for packed jobs. */
+static unsigned int direct_pack_filter;
+module_param(direct_pack_filter, uint, 0644);
 module_param(direct_pack_rsz_xor, uint, 0644);
 module_param(direct_pack_rdmacon_xor, uint, 0644);
 module_param(direct_pack_src_xor, uint, 0644);
@@ -634,7 +638,9 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 		mdp_wr(d->wrot, VIDO_OFST_ADDR, mdp_wrot_tile_addr(j, o0), 0xfffffff);
 		mdp_wr(d->wrot, VIDO_OFST_ADDR_C, 0, 0xfffffff);
 		mdp_wr(d->wrot, VIDO_OFST_ADDR_V, 0, 0xfffffff);
-		mdp_wr(d->wrot, VIDO_MAIN_BUF_SIZE, mdp_wrot_main_buf(tw), 0x1fff7f00);
+		mdp_wr(d->wrot, VIDO_MAIN_BUF_SIZE,
+		       mdp_wrot_main_buf(tw) | (j->pack ? direct_pack_filter & 0x77 : 0),
+		       j->pack ? 0x1fff7f77 : 0x1fff7f00);
 	}
 	mdp_wr(d->wrot, VIDO_IN_SIZE, tw | j->h << 16, 0x1fff1fff);
 	mdp_wr(d->wrot, VIDO_TAR_SIZE, tw | j->h << 16, 0x1fff1fff);
