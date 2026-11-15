@@ -13,6 +13,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cleanup.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/init.h>
@@ -21,6 +22,7 @@
 #include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
@@ -36,11 +38,15 @@ struct xdplus_battery {
 	struct power_supply *fg;
 	struct iio_channel *vbat;
 	struct iio_channel *ocv;
+	struct mutex lock;	/* the zero moves under the capacity readers */
 	int charge_offset_uah;	/* counter reading that means "empty" */
 	bool coulomb;
 	int saved_cap;		/* level last written to the PMIC, -1 if none */
 	unsigned long reanchor_at;	/* jiffies of the last re-anchor */
 	ktime_t rest_since;		/* boottime the battery went quiet, 0 if not */
+	unsigned long low_at;		/* jiffies of the last read at the empty voltage */
+	int low_reads;			/* consecutive reads there, off the charger */
+	bool empty;			/* the voltage said empty: 0 % may be reported */
 	struct device *dev;
 	struct regmap *pmic;
 	void __iomem *u2phy;
@@ -72,6 +78,9 @@ struct xdplus_battery {
 #define XDPLUS_REANCHOR_GAP	(60 * HZ)
 /* Terminal voltage only nears OCV after this long quiet, suspend included. */
 #define XDPLUS_REST_MIN		(10 * 60)
+/* Empty is the design minimum under load, as the vendor gauge had it. */
+#define XDPLUS_EMPTY_READS	2
+#define XDPLUS_EMPTY_GAP	(10 * HZ)
 
 /*
  * The charger's own battery ADC steps 20 mV, and the OCV curve is flat
@@ -113,6 +122,7 @@ static enum power_supply_property xdplus_battery_props[] = {
 	POWER_SUPPLY_PROP_TEMP,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
 };
 
 /* Pass a property straight through from the charger. */
@@ -184,6 +194,62 @@ static void xdplus_battery_reanchor(struct xdplus_battery *bat, int cap,
 }
 
 /*
+ * Off the charger, the design minimum read twice some seconds apart means
+ * empty, whatever the counter says: one load spike must not end the battery.
+ */
+static bool xdplus_battery_check_empty(struct xdplus_battery *bat)
+{
+	int uv;
+
+	if (bat->online) {
+		bat->low_reads = 0;
+		bat->empty = false;
+		return false;
+	}
+	if (bat->empty)
+		return true;
+	if (xdplus_battery_voltage(bat, &uv) ||
+	    uv > bat->info->voltage_min_design_uv) {
+		bat->low_reads = 0;
+		return false;
+	}
+	if (bat->low_reads && time_before(jiffies, bat->low_at + XDPLUS_EMPTY_GAP))
+		return false;
+	bat->low_at = jiffies;
+	if (++bat->low_reads < XDPLUS_EMPTY_READS)
+		return false;
+	bat->empty = true;
+	return true;
+}
+
+/*
+ * Keep the counter inside what it can mean: never past full, never at 100 %
+ * before the charger says full, never at 0 % before the voltage says empty.
+ * Moving the zero keeps the overshoot from piling up on the far side.
+ */
+static void xdplus_battery_clip(struct xdplus_battery *bat, int *uah)
+{
+	int full = bat->info->charge_full_design_uah;
+	union power_supply_propval v;
+	int hi = full, lo = full / 100;
+
+	if (bat->online &&
+	    !power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS, &v) &&
+	    v.intval != POWER_SUPPLY_STATUS_FULL)
+		hi = full - full / 100;
+	if (bat->empty)
+		lo = 0;
+
+	if (*uah > hi) {
+		bat->charge_offset_uah += *uah - hi;
+		*uah = hi;
+	} else if (*uah < lo) {
+		bat->charge_offset_uah -= lo - *uah;
+		*uah = lo;
+	}
+}
+
+/*
  * Terminal voltage sits above the cell's open-circuit voltage while current
  * flows, so a voltage estimate is only trusted after a long rest off the
  * charger. The charger's own "full" is trusted outright.
@@ -200,8 +266,16 @@ static void xdplus_battery_check_anchor(struct xdplus_battery *bat, int coulomb,
 
 	if (!power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS,
 				       &v) &&
-	    v.intval == POWER_SUPPLY_STATUS_FULL && coulomb < 99) {
+	    v.intval == POWER_SUPPLY_STATUS_FULL &&
+	    abs(uah - bat->info->charge_full_design_uah) >
+	    bat->info->charge_full_design_uah / 100) {
 		xdplus_battery_reanchor(bat, 100, uah, "charger reports full");
+		return;
+	}
+
+	if (xdplus_battery_check_empty(bat)) {
+		if (coulomb > 0)
+			xdplus_battery_reanchor(bat, 0, uah, "empty by voltage");
 		return;
 	}
 
@@ -277,13 +351,21 @@ static int xdplus_battery_capacity_now(struct xdplus_battery *bat, int *capacity
 	if (!bat->coulomb || full <= 0)
 		return xdplus_battery_capacity(bat, capacity);
 
+	guard(mutex)(&bat->lock);
 	ret = xdplus_battery_charge(bat, &uah);
 	if (ret)
 		return xdplus_battery_capacity(bat, capacity);
 
 	*capacity = clamp(DIV_ROUND_CLOSEST(uah / 100, full / 10000), 0, 100);
-
 	xdplus_battery_check_anchor(bat, *capacity, uah);
+
+	/* An anchor moved the zero: read the counter against it again. */
+	ret = xdplus_battery_charge(bat, &uah);
+	if (ret)
+		return ret;
+	xdplus_battery_clip(bat, &uah);
+	*capacity = clamp(DIV_ROUND_CLOSEST(uah / 100, full / 10000), 0, 100);
+
 	xdplus_battery_save(bat, *capacity);
 	return 0;
 }
@@ -307,7 +389,14 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 			return -ENODATA;
 		return power_supply_get_property(bat->fg, psp, val);
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		return xdplus_battery_charge(bat, &val->intval);
+		ret = xdplus_battery_charge(bat, &val->intval);
+		if (!ret && bat->coulomb)
+			val->intval = clamp(val->intval, 0,
+					    bat->info->charge_full_design_uah);
+		return ret;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = bat->info->charge_full_design_uah;
+		return 0;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		return xdplus_battery_capacity_now(bat, &val->intval);
 	case POWER_SUPPLY_PROP_PRESENT:
@@ -578,6 +667,9 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	bat = devm_kzalloc(dev, sizeof(*bat), GFP_KERNEL);
 	if (!bat)
 		return -ENOMEM;
+	ret = devm_mutex_init(dev, &bat->lock);
+	if (ret)
+		return ret;
 
 	/*
 	 * Deliberately not "power-supplies": that name makes the core register
