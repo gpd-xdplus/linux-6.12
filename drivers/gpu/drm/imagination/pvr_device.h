@@ -27,6 +27,7 @@
 #include <linux/timer.h>
 #include <linux/types.h>
 #include <linux/wait.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 #include "pvr_compat_612.h"
@@ -247,6 +248,23 @@ struct pvr_device {
 		/** @queues.recheck_left: Rechecks left for the last event. */
 		atomic_t recheck_left;
 	} queues;
+
+	/** @util: GPU utilisation from the firmware counters, and its devfreq device. */
+	struct {
+		/** @util.lock: Serialises the host's accesses to the utilisation buffer. */
+		spinlock_t lock;
+		/** @util.corr_at: OS time of the last timer correlation, ns. */
+		u64 corr_at;
+		/** @util.prev_busy, @util.prev_total, @util.load: last "load" window. */
+		u64 prev_busy, prev_total;
+		u32 load;
+		/** @util.df_busy, @util.df_total: last devfreq status sample. */
+		u64 df_busy, df_total;
+		/** @util.devfreq: Devfreq device, or NULL. */
+		struct devfreq *devfreq;
+		/** @util.opp_rate: Rate of the OPP added for it. */
+		unsigned long opp_rate;
+	} util;
 
 	/**
 	 * @watchdog: Watchdog for communications with firmware.

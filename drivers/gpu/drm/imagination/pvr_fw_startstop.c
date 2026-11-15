@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
+#include "pvr_devfreq.h"
 #include "pvr_device.h"
 #include "pvr_fw.h"
 #include "pvr_fw_meta.h"
@@ -175,6 +176,9 @@ pvr_fw_start(struct pvr_device *pvr_dev)
 		/* Initialise BIF. */
 		rogue_bif_init(pvr_dev);
 	}
+
+	/* The FW stamps its first state changes against this. */
+	pvr_util_time_corr(pvr_dev);
 
 	/* Need to wait for at least 16 cycles before taking the FW processor out of reset ... */
 	udelay(3);

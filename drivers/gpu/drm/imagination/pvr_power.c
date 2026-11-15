@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /* Copyright (c) 2023 Imagination Technologies Ltd. */
 
+#include "pvr_devfreq.h"
 #include "pvr_device.h"
 #include "pvr_fw.h"
 #include "pvr_fw_startstop.h"
@@ -162,6 +163,8 @@ pvr_power_fw_disable(struct pvr_device *pvr_dev, bool hard_reset, bool rpm_suspe
 	}
 
 	err = pvr_fw_stop(pvr_dev, hard_reset);
+	if (!err)
+		pvr_util_power_off(pvr_dev);
 	if (err) {
 		pvr_power_log_state(pvr_dev, "FW stop", err);
 		dev_warn(from_pvr_device(pvr_dev)->dev,
@@ -278,6 +281,8 @@ pvr_watchdog_worker(struct work_struct *work)
 
 	if (!READ_ONCE(pvr_dev->fw_dev.initialised))
 		goto out_pm_runtime_put;
+
+	pvr_util_time_corr_refresh(pvr_dev);
 
 	stalled = pvr_watchdog_kccb_stalled(pvr_dev);
 
