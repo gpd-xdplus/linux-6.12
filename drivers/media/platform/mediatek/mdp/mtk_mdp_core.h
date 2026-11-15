@@ -201,6 +201,9 @@ struct mtk_mdp_dev {
 	struct mutex			origin_lock;
 	struct mtk_mdp_origin		*origins;
 	unsigned int			origin_next;
+	/* buffers noted without a picture; when a reader last asked for pictures */
+	atomic_t			origin_unconverted;
+	unsigned long			origin_wanted;
 };
 
 /**

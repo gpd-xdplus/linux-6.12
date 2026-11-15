@@ -1026,6 +1026,8 @@ int mtk_vcodec_dec_queue_init(void *priv, struct vb2_queue *src_vq,
 	}
 	dst_vq->type		= V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	dst_vq->io_modes	= VB2_DMABUF | VB2_MMAP;
+	/* A converter downstream may keep frames a display still reads. */
+	dst_vq->max_num_buffers	= 64;
 	dst_vq->drv_priv	= ctx;
 	dst_vq->buf_struct_size = sizeof(struct mtk_video_dec_buf);
 	dst_vq->ops		= ctx->dev->vdec_pdata->vdec_vb2_ops;
