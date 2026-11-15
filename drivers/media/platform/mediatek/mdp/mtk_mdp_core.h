@@ -93,7 +93,27 @@ struct mtk_mdp_ctrls {
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vflip;
 	struct v4l2_ctrl *global_alpha;
+	struct v4l2_ctrl *origin_mode;
+	struct v4l2_ctrl *origin_state;
+	struct v4l2_ctrl *origin_settle;
 };
+
+/*
+ * A converter of decoder frames can leave, with each buffer it converts into,
+ * a note of the MT21C frame it came from. A later job that reads the converted
+ * buffer may then read the decoder's frame in its place; while such readers
+ * exist the converter may skip its own conversion altogether.
+ */
+#define MTK_MDP_CID_ORIGIN_MODE		(V4L2_CID_USER_BASE + 0x1f00)
+#define MTK_MDP_CID_ORIGIN_STATE	(V4L2_CID_USER_BASE + 0x1f01)
+#define MTK_MDP_CID_ORIGIN_SETTLE	(V4L2_CID_USER_BASE + 0x1f02)
+#define MTK_MDP_ORIGIN_OFF		0
+#define MTK_MDP_ORIGIN_NOTE		1	/* convert and note the origin */
+#define MTK_MDP_ORIGIN_ONLY		2	/* note the origin, convert nothing */
+#define MTK_MDP_ORIGIN_STATE_PACKING	BIT(0)	/* a packed display is being fed */
+#define MTK_MDP_ORIGIN_STATE_READ	BIT(1)	/* this context's origins are read */
+#define MTK_MDP_ORIGIN_STATE_WANTED	BIT(2)	/* a reader needed the converted picture */
+#define MTK_MDP_ORIGINS			64
 
 /**
  * struct mtk_mdp_frame - source/target frame properties
@@ -137,6 +157,8 @@ struct mtk_mdp_variant {
 	u16				v_scale_down_max;
 };
 
+struct mtk_mdp_origin;
+
 /**
  * struct mtk_mdp_dev - abstraction for image processor entity
  * @lock:	the mutex protecting this data structure
@@ -176,6 +198,9 @@ struct mtk_mdp_dev {
 	struct workqueue_struct		*wdt_wq;
 	struct work_struct		wdt_work;
 	struct mtk_mdp_direct		*direct;
+	struct mutex			origin_lock;
+	struct mtk_mdp_origin		*origins;
+	unsigned int			origin_next;
 };
 
 /**
@@ -228,6 +253,29 @@ struct mtk_mdp_ctx {
 	struct mtk_mdp_vpu		vpu;
 	struct mutex			slock;
 	struct work_struct		work;
+	int				origin_mode;
+	unsigned long			origin_read;
+	unsigned long			origin_wanted;
+};
+
+struct dma_buf;
+
+/**
+ * struct mtk_mdp_origin - the decoder frame behind a converted buffer
+ * @dst:	the converted buffer, held
+ * @owner:	the context that converted it; its queue keeps @src mapped
+ * @src:	the MT21C frame as the owner queued it
+ * @dst_frame:	the converted frame's layout, for a conversion made later
+ * @dst_offset:	where each of its planes starts in @dst
+ * @unconverted: @dst holds no picture yet, only this note
+ */
+struct mtk_mdp_origin {
+	struct dma_buf			*dst;
+	struct mtk_mdp_ctx		*owner;
+	struct mtk_mdp_frame		src;
+	struct mtk_mdp_frame		dst_frame;
+	u32				dst_offset[3];
+	bool				unconverted;
 };
 
 extern int mtk_mdp_dbg_level;
