@@ -287,6 +287,11 @@ module_param(direct_pack_ostd_rd, uint, 0644);
 static unsigned int direct_pack_rgb_ostd = 2;
 module_param(direct_pack_rgb_ostd, uint, 0644);
 static unsigned long mdp_pack_seen;
+
+bool mtk_mdp_direct_packing(void)
+{
+	return mdp_pack_seen && time_before(jiffies, mdp_pack_seen + HZ / 5);
+}
 /* A packed pass that drops lines below 2x interpolates them, without the
  * shrinking filter: the two passes together still enlarge the picture. */
 static bool direct_pack_interp = true;
@@ -815,9 +820,10 @@ static int mdp_direct_kick(struct mtk_mdp_direct *d, int id, bool use_gce)
 }
 
 /* A decoder frame: whole MT21C planes in, same-size NV12M/YUV420M out. */
-static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
+static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j,
+				const struct mtk_mdp_frame *s)
 {
-	struct mtk_mdp_frame *s = &ctx->s_frame, *t = &ctx->d_frame;
+	struct mtk_mdp_frame *t = &ctx->d_frame;
 	struct device *dev = &ctx->mdp_dev->pdev->dev;
 	u64 y = s->addr.addr[0], c = s->addr.addr[1];
 	/* The length tables sit after planes padded to 64x64 blocks. */
@@ -951,7 +957,7 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	j->nv12 = s->fmt->pixelformat == V4L2_PIX_FMT_NV12M &&
 		  mtk_mdp_direct_fmt(t->fmt);
 	if (mdp_direct_blk_job(ctx))
-		return mdp_direct_setup_blk(ctx, j);
+		return mdp_direct_setup_blk(ctx, j, s);
 	j->pack = t->fmt->pixelformat == MTK_MDP_PIX_FMT_HDMI420;
 	j->bpp = j->pack ? 2 : 4;
 	if (j->pack && ((t->crop.height & 1) || (t->crop.top & 1) ||
@@ -1008,6 +1014,26 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 				ctx->quant == V4L2_QUANTIZATION_FULL_RANGE)) {
 			dev_err(dev, "packed 4:2:0 from YUV needs limited BT.709\n");
 			return -EINVAL;
+		}
+		/* The decoder's own frame, when this buffer has one noted. */
+		if (j->pack && !j->rot && !j->flip && direct_blk) {
+			const struct mtk_mdp_frame *o = mtk_mdp_origin_find(ctx, true);
+
+			if (o && (s->crop.left + s->crop.width > o->crop.width ||
+				  s->crop.top + s->crop.height > o->crop.height))
+				o = mtk_mdp_origin_find(ctx, false);
+			if (o) {
+				struct mtk_mdp_frame f = *o;
+
+				f.crop.left += s->crop.left;
+				f.crop.top += s->crop.top;
+				f.crop.width = s->crop.width;
+				f.crop.height = s->crop.height;
+				*j = (struct mdp_direct_job){ };
+				return mdp_direct_setup_blk(ctx, j, &f);
+			}
+		} else {
+			mtk_mdp_origin_find(ctx, false);
 		}
 	} else {
 		src = s->addr.addr[0] + s->crop.top * s->pitch[0] +

@@ -17,6 +17,8 @@ void mtk_mdp_direct_snapshot(struct mtk_mdp_dev *mdp);
 bool mtk_mdp_direct_fmt(const struct mtk_mdp_fmt *fmt);
 bool mtk_mdp_direct_job(struct mtk_mdp_ctx *ctx);
 int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx);
+bool mtk_mdp_direct_packing(void);
+const struct mtk_mdp_frame *mtk_mdp_origin_find(struct mtk_mdp_ctx *ctx, bool usable);
 
 extern struct platform_driver mtk_mdp_pipe0_driver;
 

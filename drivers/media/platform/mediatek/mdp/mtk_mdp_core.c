@@ -121,6 +121,11 @@ static int mtk_mdp_probe(struct platform_device *pdev)
 	INIT_LIST_HEAD(&mdp->ctx_list);
 
 	mutex_init(&mdp->lock);
+	mutex_init(&mdp->origin_lock);
+	mdp->origins = devm_kcalloc(dev, MTK_MDP_ORIGINS, sizeof(*mdp->origins),
+				    GFP_KERNEL);
+	if (!mdp->origins)
+		return -ENOMEM;
 	mutex_init(&mdp->vpulock);
 
 	/* Old dts had the components as child nodes */
