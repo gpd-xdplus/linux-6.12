@@ -614,6 +614,9 @@ static int mtk_iommu_config(struct mtk_iommu_data *data, struct device *dev,
 			larb_mmu->mmu |= portid_msk;
 		else
 			larb_mmu->mmu &= ~portid_msk;
+		/* A larb already on never reruns its resume: push the bits now. */
+		if (larb_mmu->dev)
+			mtk_smi_larb_sync_ports(larb_mmu->dev);
 		pr_info("XDTRACE m4u config %s: larb%u ports 0x%lx enable=%d mmu now 0x%x larbdev %s rpm=%d\n",
 			dev_name(dev), larbid, portid_msk, enable, larb_mmu->mmu,
 			larb_mmu->dev ? dev_name(larb_mmu->dev) : "none",
