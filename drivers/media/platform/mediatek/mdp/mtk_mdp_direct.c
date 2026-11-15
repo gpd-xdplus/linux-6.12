@@ -434,6 +434,15 @@ static u32 mdp_wrot_main_buf(u32 h)
 	return (h << 16) | (cand << 8);
 }
 
+/*
+ * Of a packed frame's two passes, the one showing the lower source position:
+ * the odd lines, or the even ones when WROT writes the lines bottom-up.
+ */
+static bool mdp_pack_lower(const struct mdp_direct_job *j)
+{
+	return j->odd != (j->rot == 180 || j->rot == 270);
+}
+
 /* Offset of the first written byte of a tile; reversed writes end-1. */
 static u32 mdp_wrot_tile_addr(const struct mdp_direct_job *j, u32 x0)
 {
@@ -613,8 +622,8 @@ wrot:
 static void mdp_direct_tile(struct mtk_mdp_direct *d,
 			    const struct mdp_direct_job *j, u32 o0, u32 o1)
 {
-	u64 pos0 = (u64)o0 * j->step_x + (j->odd ? j->h_ofs : 0);
-	u64 pos1 = (u64)o1 * j->step_x + (j->odd ? j->h_ofs : 0);
+	u64 pos0 = (u64)o0 * j->step_x + (mdp_pack_lower(j) ? j->h_ofs : 0);
+	u64 pos1 = (u64)o1 * j->step_x + (mdp_pack_lower(j) ? j->h_ofs : 0);
 	u32 i0, i1, ofs, xint, xsub, tw = o1 - o0 + 1, iw;
 
 	/* Input columns the 6-tap filter needs for outputs o0..o1. */
@@ -661,12 +670,12 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	       0xdfff1fff);
 	mdp_wr(d->rsz, RSZ_LUMA_H_INT, xint, 0x1fff);
 	mdp_wr(d->rsz, RSZ_LUMA_H_SUB, xsub, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_LUMA_V_INT, j->odd ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
-	mdp_wr(d->rsz, RSZ_LUMA_V_SUB, j->odd ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
+	mdp_wr(d->rsz, RSZ_LUMA_V_INT, mdp_pack_lower(j) ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
+	mdp_wr(d->rsz, RSZ_LUMA_V_SUB, mdp_pack_lower(j) ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
 	mdp_wr(d->rsz, RSZ_CHROMA_H_INT, xint, 0x1fff);
 	mdp_wr(d->rsz, RSZ_CHROMA_H_SUB, xsub, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_CHROMA_V_INT, j->odd ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
-	mdp_wr(d->rsz, RSZ_CHROMA_V_SUB, j->odd ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
+	mdp_wr(d->rsz, RSZ_CHROMA_V_INT, mdp_pack_lower(j) ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
+	mdp_wr(d->rsz, RSZ_CHROMA_V_SUB, mdp_pack_lower(j) ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
 	mdp_wr(d->rsz, RSZ_OUTPUT_IMAGE,
 	       tw | j->h << 16 | (o1 < j->w - 1 ? BIT(31) : 0), 0x9fff1fff);
 
@@ -1115,6 +1124,9 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 		j->src_line = j->src_pitch;
 		j->src_pitch *= 2;
 		j->in_h /= 2;
+		/* Written bottom-up, the even lines are the lower ones. */
+		if (j->rot == 180)
+			j->src += j->src_line;
 	}
 
 	j->rsz_ctrl = BIT(0) | BIT(1);
@@ -1282,7 +1294,7 @@ again:
 		j.odd = true;
 		j.dst += j.dst_pitch / 2;
 		if (j.alt)
-			j.src += j.src_line;
+			j.src += mdp_pack_lower(&j) ? j.src_line : -j.src_line;
 		mdp_direct_frame(d, &j);
 		if (dual)
 			mdp_direct_frame(d->p0, &j);
