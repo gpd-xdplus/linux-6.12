@@ -450,8 +450,26 @@ static void *mtk_mdp_m2m_buf_remove(struct mtk_mdp_ctx *ctx,
 		return v4l2_m2m_dst_buf_remove(ctx->m2m_ctx);
 }
 
-static void mtk_mdp_origin_drop(struct mtk_mdp_origin *o)
+/* A reader asked for pictures lately: this converter's own, or anybody's. */
+static bool mtk_mdp_origin_wanted(struct mtk_mdp_ctx *ctx)
 {
+	unsigned long all = READ_ONCE(ctx->mdp_dev->origin_wanted);
+
+	return (ctx->origin_wanted && time_before(jiffies, ctx->origin_wanted + HZ / 2)) ||
+	       (all && time_before(jiffies, all + HZ / 2));
+}
+
+static void mtk_mdp_origin_set_unconverted(struct mtk_mdp_dev *mdp,
+					   struct mtk_mdp_origin *o, bool unconverted)
+{
+	if (o->unconverted != unconverted)
+		atomic_add(unconverted ? 1 : -1, &mdp->origin_unconverted);
+	o->unconverted = unconverted;
+}
+
+static void mtk_mdp_origin_drop(struct mtk_mdp_dev *mdp, struct mtk_mdp_origin *o)
+{
+	mtk_mdp_origin_set_unconverted(mdp, o, false);
 	if (o->dst)
 		dma_buf_put(o->dst);
 	memset(o, 0, sizeof(*o));
@@ -492,7 +510,7 @@ static int mtk_mdp_origin_convert(struct mtk_mdp_dev *mdp, struct mtk_mdp_origin
 		pm_runtime_put(dev);
 	}
 	if (!ret)
-		o->unconverted = false;
+		mtk_mdp_origin_set_unconverted(mdp, o, false);
 unmap:
 	kfree(c);
 	dma_buf_unmap_attachment_unlocked(att, sgt, DMA_BIDIRECTIONAL);
@@ -528,6 +546,13 @@ static void mtk_mdp_origin_settle(struct mtk_mdp_ctx *ctx, bool all)
 {
 	struct mtk_mdp_dev *mdp = ctx->mdp_dev;
 
+	/* The lock is a running job's for its whole length: a display asking
+	 * every frame takes it only when a picture is really missing. */
+	if (all) {
+		WRITE_ONCE(mdp->origin_wanted, jiffies);
+		if (!atomic_read(&mdp->origin_unconverted))
+			return;
+	}
 	mutex_lock(&mdp->origin_lock);
 	mtk_mdp_origin_settle_locked(mdp, all ? NULL : ctx);
 	mutex_unlock(&mdp->origin_lock);
@@ -556,6 +581,16 @@ const struct mtk_mdp_frame *mtk_mdp_origin_find(struct mtk_mdp_ctx *ctx, bool us
 			mtk_mdp_origin_settle_locked(mdp, o->owner);
 			return NULL;
 		}
+		/*
+		 * While another reader keeps the pictures being made, a buffer
+		 * is the cheaper source of a packed job when the decoder frame
+		 * is large: block mode reads all of it in each of the two passes.
+		 */
+		if (!o->unconverted && mtk_mdp_origin_wanted(o->owner) &&
+		    ctx->d_frame.fmt->pixelformat == MTK_MDP_PIX_FMT_HDMI420 &&
+		    (u64)o->src.crop.width * o->src.crop.height * 2 >
+		    (u64)ctx->d_frame.crop.width * ctx->d_frame.crop.height)
+			return NULL;
 		o->owner->origin_read = jiffies;
 		return &o->src;
 	}
@@ -572,7 +607,7 @@ static void mtk_mdp_origin_purge(struct mtk_mdp_ctx *ctx)
 	mtk_mdp_origin_settle_locked(mdp, ctx);
 	for (i = 0; i < MTK_MDP_ORIGINS; i++)
 		if (mdp->origins[i].owner == ctx)
-			mtk_mdp_origin_drop(&mdp->origins[i]);
+			mtk_mdp_origin_drop(mdp, &mdp->origins[i]);
 	mutex_unlock(&mdp->origin_lock);
 }
 
@@ -587,6 +622,7 @@ static bool mtk_mdp_origin_note(struct mtk_mdp_ctx *ctx)
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->m2m_ctx);
 	struct dma_buf *dbuf = dst->vb2_buf.planes[0].dbuf;
 	struct mtk_mdp_origin *o = NULL;
+	bool skip;
 	u32 mode;
 	int i;
 
@@ -595,8 +631,7 @@ static bool mtk_mdp_origin_note(struct mtk_mdp_ctx *ctx)
 	div_u64_rem(src->vb2_buf.timestamp, NSEC_PER_SEC, &mode);
 	mode = min_t(u32, mode / NSEC_PER_USEC, ctx->origin_mode);
 	/* Someone just needed pictures: no skipping until that is long past. */
-	if (mode == MTK_MDP_ORIGIN_ONLY && ctx->origin_wanted &&
-	    time_before(jiffies, ctx->origin_wanted + HZ / 2))
+	if (mode == MTK_MDP_ORIGIN_ONLY && mtk_mdp_origin_wanted(ctx))
 		mode = MTK_MDP_ORIGIN_NOTE;
 
 	if (ctx->s_frame.fmt->pixelformat != V4L2_PIX_FMT_MT21C || !dbuf)
@@ -606,12 +641,12 @@ static bool mtk_mdp_origin_note(struct mtk_mdp_ctx *ctx)
 			o = &mdp->origins[i];
 	if (mode == MTK_MDP_ORIGIN_OFF) {
 		if (o)
-			mtk_mdp_origin_drop(o);
+			mtk_mdp_origin_drop(mdp, o);
 		return false;
 	}
 	if (!o) {
 		o = &mdp->origins[mdp->origin_next++ % MTK_MDP_ORIGINS];
-		mtk_mdp_origin_drop(o);
+		mtk_mdp_origin_drop(mdp, o);
 		get_dma_buf(dbuf);
 		o->dst = dbuf;
 	}
@@ -619,17 +654,18 @@ static bool mtk_mdp_origin_note(struct mtk_mdp_ctx *ctx)
 	o->src = ctx->s_frame;
 	o->dst_frame = ctx->d_frame;
 	/* A conversion can be made up later only into one dma-buf. */
-	o->unconverted = mode == MTK_MDP_ORIGIN_ONLY;
+	skip = mode == MTK_MDP_ORIGIN_ONLY;
 	for (i = 0; i < ARRAY_SIZE(o->dst_offset); i++) {
 		if (i < dst->vb2_buf.num_planes) {
 			o->dst_offset[i] = dst->vb2_buf.planes[i].data_offset;
 			if (dst->vb2_buf.planes[i].dbuf != dbuf)
-				o->unconverted = false;
+				skip = false;
 		} else {
 			o->dst_offset[i] = 0;
 		}
 	}
-	return o->unconverted;
+	mtk_mdp_origin_set_unconverted(mdp, o, skip);
+	return skip;
 }
 
 /* A source buffer is being freed: its mapping, which origins point into, goes. */
@@ -1212,6 +1248,8 @@ static int mtk_mdp_m2m_queue_init(void *priv, struct vb2_queue *src_vq,
 	src_vq->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src_vq->dev = &ctx->mdp_dev->pdev->dev;
+	/* One slot for each buffer of the decoder that feeds this queue. */
+	src_vq->max_num_buffers = 64;
 	src_vq->lock = &ctx->mdp_dev->lock;
 
 	ret = vb2_queue_init(src_vq);
@@ -1288,9 +1326,7 @@ static int mtk_mdp_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 		    (ctx->origin_read &&
 		     time_before(jiffies, ctx->origin_read + HZ / 5) ?
 		     MTK_MDP_ORIGIN_STATE_READ : 0) |
-		    (ctx->origin_wanted &&
-		     time_before(jiffies, ctx->origin_wanted + HZ / 2) ?
-		     MTK_MDP_ORIGIN_STATE_WANTED : 0);
+		    (mtk_mdp_origin_wanted(ctx) ? MTK_MDP_ORIGIN_STATE_WANTED : 0);
 	return 0;
 }
 
