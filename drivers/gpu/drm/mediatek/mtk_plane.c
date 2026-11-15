@@ -8,6 +8,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_fb_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -199,6 +200,13 @@ static void mtk_plane_update_new_state(struct drm_plane_state *new_state,
 			p->enable = false;
 		else if (p->x + p->width > hw_w)
 			p->width = hw_w - p->x;
+
+		/* The kernel console is RGB: in a packed 4:2:0 mode leave the background. */
+		if (new_state->crtc->state->adjusted_mode.clock * 2 ==
+		    new_state->crtc->state->mode.clock &&
+		    new_state->plane->dev->fb_helper &&
+		    fb == new_state->plane->dev->fb_helper->fb)
+			p->enable = false;
 	}
 }
 
