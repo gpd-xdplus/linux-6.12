@@ -674,6 +674,8 @@ int mtk_smi_larb_sync_ports(struct device *larbdev)
 
 	if (!larb || !larb->larb_gen || !larb->larb_gen->config_port)
 		return -ENODEV;
+	if (!larb->mmu)
+		return 0;	/* not bound to the IOMMU yet */
 	if (pm_runtime_get_if_active(larbdev) <= 0)
 		return 0;	/* off: the next resume pushes them */
 	ret = larb->larb_gen->config_port(larbdev);
