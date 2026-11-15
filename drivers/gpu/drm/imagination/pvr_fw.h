@@ -361,6 +361,9 @@ struct pvr_fw_device {
 	/** @power_sync: Pointer to CPU mapping of power sync state. */
 	u32 *power_sync;
 
+	/** @gpu_util_fwcb: Pointer to CPU mapping of the GPU utilisation buffer. */
+	struct rogue_fwif_gpu_util_fwcb *gpu_util_fwcb;
+
 	/** @fw_trace: Device firmware trace buffer state. */
 	struct pvr_fw_trace fw_trace;
 

@@ -419,7 +419,8 @@ fw_gpu_util_fwcb_init(void *cpu_ptr, void *priv)
 {
 	struct rogue_fwif_gpu_util_fwcb *gpu_util_fwcb = cpu_ptr;
 
-	gpu_util_fwcb->last_word = PVR_FWIF_GPU_UTIL_STATE_IDLE;
+	gpu_util_fwcb->last_word = (ktime_get_ns() & ~(u64)PVR_FWIF_GPU_UTIL_STATE_MASK) |
+				  PVR_FWIF_GPU_UTIL_STATE_IDLE;
 }
 
 static int
@@ -489,11 +490,15 @@ pvr_fw_create_structures(struct pvr_device *pvr_dev)
 		goto err_release_sysdata;
 	}
 
-	err = pvr_fw_object_create(pvr_dev, sizeof(struct rogue_fwif_gpu_util_fwcb),
-				   PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
-				   fw_gpu_util_fwcb_init, pvr_dev, &fw_mem->gpu_util_fwcb_obj);
-	if (err) {
+	fw_dev->gpu_util_fwcb = pvr_fw_object_create_and_map(pvr_dev,
+							     sizeof(*fw_dev->gpu_util_fwcb),
+							     PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
+							     fw_gpu_util_fwcb_init, pvr_dev,
+							     &fw_mem->gpu_util_fwcb_obj);
+	if (IS_ERR(fw_dev->gpu_util_fwcb)) {
 		drm_err(drm_dev, "Unable to allocate GPU util FWCB\n");
+		err = PTR_ERR(fw_dev->gpu_util_fwcb);
+		fw_dev->gpu_util_fwcb = NULL;
 		goto err_release_fault_page;
 	}
 
@@ -559,7 +564,8 @@ err_release_runtime_cfg:
 	pvr_fw_object_destroy(fw_mem->runtime_cfg_obj);
 
 err_release_gpu_util_fwcb:
-	pvr_fw_object_destroy(fw_mem->gpu_util_fwcb_obj);
+	pvr_fw_object_unmap_and_destroy(fw_mem->gpu_util_fwcb_obj);
+	fw_dev->gpu_util_fwcb = NULL;
 
 err_release_fault_page:
 	pvr_fw_object_destroy(fw_mem->fault_page_obj);
@@ -590,7 +596,8 @@ pvr_fw_destroy_structures(struct pvr_device *pvr_dev)
 
 	pvr_fw_trace_fini(pvr_dev);
 	pvr_fw_object_destroy(fw_mem->runtime_cfg_obj);
-	pvr_fw_object_destroy(fw_mem->gpu_util_fwcb_obj);
+	pvr_fw_object_unmap_and_destroy(fw_mem->gpu_util_fwcb_obj);
+	fw_dev->gpu_util_fwcb = NULL;
 	pvr_fw_object_destroy(fw_mem->fault_page_obj);
 	pvr_fw_object_unmap_and_destroy(fw_mem->sysdata_obj);
 	pvr_fw_object_unmap_and_destroy(fw_mem->sysinit_obj);

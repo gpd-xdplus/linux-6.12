@@ -3,6 +3,7 @@
 
 #include "pvr_context.h"
 #include "pvr_debugfs.h"
+#include "pvr_devfreq.h"
 #include "pvr_device.h"
 #include "pvr_drv.h"
 #include "pvr_free_list.h"
@@ -1514,6 +1515,7 @@ pvr_probe(struct platform_device *plat_dev)
 		return err;
 
 	init_rwsem(&pvr_dev->reset_sem);
+	spin_lock_init(&pvr_dev->util.lock);
 
 	pvr_context_device_init(pvr_dev);
 
@@ -1539,6 +1541,8 @@ pvr_probe(struct platform_device *plat_dev)
 	xa_init_flags(&pvr_dev->free_list_ids, XA_FLAGS_ALLOC1);
 	xa_init_flags(&pvr_dev->job_ids, XA_FLAGS_ALLOC1);
 
+	pvr_devfreq_init(pvr_dev);
+
 	return 0;
 
 err_device_fini:
@@ -1561,6 +1565,8 @@ static void pvr_remove(struct platform_device *plat_dev)
 {
 	struct drm_device *drm_dev = platform_get_drvdata(plat_dev);
 	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
+
+	pvr_devfreq_fini(pvr_dev);
 
 	WARN_ON(!xa_empty(&pvr_dev->job_ids));
 	WARN_ON(!xa_empty(&pvr_dev->free_list_ids));
