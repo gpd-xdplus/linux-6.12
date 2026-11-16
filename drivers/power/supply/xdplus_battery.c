@@ -72,6 +72,13 @@ struct xdplus_battery {
 #define XDPLUS_BR_WDT_BY_PASS_PWK	4
 #define XDPLUS_BR_2SEC_REBOOT		6
 
+/*
+ * After a cold power-on the saved level wins over the latch unless they are
+ * this far apart or the latch says nearly empty, as the vendor gauge had it.
+ */
+#define XDPLUS_SAVED_TRUST	45
+#define XDPLUS_SAVED_LOW	5
+
 /* At rest, how far the counter may drift from the voltage estimate. */
 #define XDPLUS_REST_UA		60000
 #define XDPLUS_DRIFT_POINTS	10
@@ -329,6 +336,14 @@ static int xdplus_battery_saved(struct xdplus_battery *bat)
 	if (val < 1 || val > 101)
 		return -ENODATA;
 	return val - 1;
+}
+
+static bool xdplus_battery_charger_online(struct xdplus_battery *bat)
+{
+	union power_supply_propval v;
+
+	return !power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_ONLINE,
+					  &v) && v.intval;
 }
 
 static bool xdplus_battery_warm_reset(void)
@@ -621,12 +636,22 @@ static void xdplus_battery_seed(struct xdplus_battery *bat)
 	 * A warm reset leaves the latch at whatever the last power-on saw,
 	 * so the level reported just before the reset is the better seed.
 	 */
-	saved = xdplus_battery_warm_reset() ? xdplus_battery_saved(bat) : -ENODATA;
-	if (saved >= 0) {
+	saved = xdplus_battery_saved(bat);
+	if (saved >= 0 && xdplus_battery_warm_reset()) {
 		dev_info(dev, "warm reset: last reported %d%%, power-on latch says %d%%\n",
 			 saved, cap);
 		cap = saved;
 		from = "boot OCV, level kept over the reset";
+	} else if (saved > 0 && abs(saved - cap) <= XDPLUS_SAVED_TRUST &&
+		   (cap > XDPLUS_SAVED_LOW || xdplus_battery_charger_online(bat))) {
+		/*
+		 * A cold power-on latches a cell still sagging from its last
+		 * load, low by many points on the flat middle of the curve.
+		 */
+		dev_info(dev, "power-on: last reported %d%%, power-on latch says %d%%\n",
+			 saved, cap);
+		cap = saved;
+		from = "boot OCV, saved level kept";
 	}
 
 	/*
