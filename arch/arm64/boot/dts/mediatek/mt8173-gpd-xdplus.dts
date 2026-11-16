@@ -795,6 +795,8 @@
 };
 
 &cec {
+	pinctrl-names = "default";
+	pinctrl-0 = <&cec_pins>;
 	status = "okay";
 };
 
@@ -1102,6 +1104,13 @@
 };
 
 &pio {
+	/* HDMI CEC line; the bootloader leaves it muxed, claim it anyway. */
+	cec_pins: cec-pins {
+		pins-cec {
+			pinmux = <MT8173_PIN_18_CEC__FUNC_CEC>;
+		};
+	};
+
 	/* The charger's INT is open-drain: without the pull it never edges. */
 	bq25892_int_pins: bq25892-int-pins {
 		pins-int {

@@ -27,6 +27,7 @@
 #include <drm/drm_bridge.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_edid.h>
+#include <media/cec-notifier.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 
@@ -169,6 +170,7 @@ struct mtk_hdmi {
 	struct drm_display_mode sink_mode;
 	bool yuv420;
 	bool dvi_mode;
+	struct cec_notifier *cec_notifier;
 	u32 min_clock;
 	u32 max_clock;
 	u32 max_hdisplay;
@@ -1255,6 +1257,8 @@ static void mtk_hdmi_hpd_event(bool hpd, struct device *dev)
 		static enum drm_connector_status status;
 
 		status = mtk_hdmi_detect(hdmi);
+		if (status == connector_status_disconnected)
+			cec_notifier_phys_addr_invalidate(hdmi->cec_notifier);
 		drm_helper_hpd_irq_event(hdmi->bridge.encoder->dev);
 		drm_bridge_hpd_notify(&hdmi->bridge, status);
 	}
@@ -1289,6 +1293,7 @@ static const struct drm_edid *mtk_hdmi_bridge_edid_read(struct drm_bridge *bridg
 		const struct edid *edid = drm_edid_raw(drm_edid);
 
 		hdmi->dvi_mode = !drm_detect_monitor_audio(edid);
+		cec_notifier_set_phys_addr_from_edid(hdmi->cec_notifier, edid);
 	}
 
 	return drm_edid;
@@ -1770,6 +1775,9 @@ static int mtk_hdmi_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "Failed to register audio driver\n");
 
+	/* The CEC block's adapter finds the sink's address through this. */
+	hdmi->cec_notifier = cec_notifier_conn_register(dev, NULL, NULL);
+
 	hdmi->bridge.funcs = &mtk_hdmi_bridge_funcs;
 	hdmi->bridge.of_node = pdev->dev.of_node;
 	hdmi->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID
@@ -1780,6 +1788,7 @@ static int mtk_hdmi_probe(struct platform_device *pdev)
 	ret = mtk_hdmi_clk_enable_audio(hdmi);
 	if (ret) {
 		drm_bridge_remove(&hdmi->bridge);
+		cec_notifier_conn_unregister(hdmi->cec_notifier);
 		return dev_err_probe(dev, ret,
 				     "Failed to enable audio clocks\n");
 	}
@@ -1792,6 +1801,7 @@ static void mtk_hdmi_remove(struct platform_device *pdev)
 	struct mtk_hdmi *hdmi = platform_get_drvdata(pdev);
 
 	drm_bridge_remove(&hdmi->bridge);
+	cec_notifier_conn_unregister(hdmi->cec_notifier);
 	mtk_hdmi_clk_disable_audio(hdmi);
 }
 
