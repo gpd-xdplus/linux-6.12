@@ -1428,6 +1428,10 @@ static void mtk_hdmi_bridge_atomic_enable(struct drm_bridge *bridge,
 	/* Retrieve the connector through the atomic state. */
 	hdmi->curr_conn = drm_atomic_get_new_connector_for_encoder(state,
 								   bridge->encoder);
+	/* A later bridge (hdmi-connector with DDC) may own the EDID read. */
+	if (hdmi->curr_conn)
+		cec_notifier_set_phys_addr(hdmi->cec_notifier,
+			hdmi->curr_conn->display_info.source_physical_address);
 
 	mtk_hdmi_output_set_display_mode(hdmi, &hdmi->mode);
 	clk_prepare_enable(hdmi->clk[MTK_HDMI_CLK_HDMI_PLL]);
