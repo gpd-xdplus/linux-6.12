@@ -23,6 +23,8 @@
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 
+#include "mt6397_fgadc.h"
+
 /* FGADC_CON0 high byte: the command field, written as a whole */
 #define MT6397_FG_CMD			GENMASK(15, 8)
 #define MT6397_FG_CHARGE_RST		BIT(14)
@@ -119,6 +121,49 @@ release:
 	mt6397_fgadc_cmd(fg, 0);
 	return ret;
 }
+
+/*
+ * The vendor gauge drives the counter itself: a command byte, and a latch
+ * cycle reading the current and the three charge registers as raw values.
+ */
+int mt6397_fgadc_vendor_cmd(struct power_supply *psy, u16 cmd)
+{
+	struct mt6397_fgadc *fg = power_supply_get_drvdata(psy);
+
+	guard(mutex)(&fg->lock);
+	return mt6397_fgadc_cmd(fg, cmd);
+}
+EXPORT_SYMBOL_GPL(mt6397_fgadc_vendor_cmd);
+
+int mt6397_fgadc_vendor_latch(struct power_supply *psy, u16 cmd, u16 regs[4])
+{
+	struct mt6397_fgadc *fg = power_supply_get_drvdata(psy);
+	unsigned int addr[] = { MT6397_FGADC_CON8, MT6397_FGADC_CON1,
+				MT6397_FGADC_CON2, MT6397_FGADC_CON3 };
+	unsigned int val;
+	int i, ret, latched;
+
+	guard(mutex)(&fg->lock);
+
+	ret = mt6397_fgadc_cmd(fg, cmd);
+	if (ret)
+		return ret;
+	/* On a timeout the vendor reads the registers anyway. */
+	latched = mt6397_fgadc_wait_latch(fg, true);
+	for (i = 0; i < 4; i++) {
+		ret = regmap_read(fg->regmap, addr[i], &val);
+		if (ret)
+			goto release;
+		regs[i] = val;
+	}
+	ret = mt6397_fgadc_cmd(fg, MT6397_FG_SW_CLEAR);
+	if (!ret)
+		ret = mt6397_fgadc_wait_latch(fg, false);
+release:
+	mt6397_fgadc_cmd(fg, 0);
+	return ret ? ret : latched;
+}
+EXPORT_SYMBOL_GPL(mt6397_fgadc_vendor_latch);
 
 /* Apply the board's sense resistor and per-pack gain to a hardware LSB. */
 static s64 mt6397_fgadc_scale(struct mt6397_fgadc *fg, s64 counts, u32 lsb_n)
