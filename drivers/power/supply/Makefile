@@ -45,7 +45,9 @@ obj-$(CONFIG_BATTERY_SBS)	+= sbs-battery.o
 obj-$(CONFIG_CHARGER_SBS)	+= sbs-charger.o
 obj-$(CONFIG_MANAGER_SBS)	+= sbs-manager.o
 obj-$(CONFIG_BATTERY_MT6397_FGADC)	+= mt6397_fgadc.o
-obj-$(CONFIG_BATTERY_XDPLUS)	+= xdplus_battery.o
+obj-$(CONFIG_BATTERY_XDPLUS)	+= xdplus-battery.o
+# The vendor MT8173 gauge (mtkfg_*), kept identical to its host replay harness.
+xdplus-battery-y		:= xdplus_battery.o mtkfg_core.o mtkfg_mt6397.o mtkfg_data_p1v1.o
 obj-$(CONFIG_BATTERY_BQ27XXX)	+= bq27xxx_battery.o
 obj-$(CONFIG_BATTERY_BQ27XXX_I2C) += bq27xxx_battery_i2c.o
 obj-$(CONFIG_BATTERY_BQ27XXX_HDQ) += bq27xxx_battery_hdq.o

@@ -219,8 +219,9 @@
 		compatible = "gpd,xdplus-battery";
 		gpd,charger = <&bq25892>;
 		monitored-battery = <&battery>;
-		io-channels = <&pmic_auxadc 0>, <&pmic_auxadc 8>;
-		io-channel-names = "batsns", "batsns_ocv";
+		io-channels = <&pmic_auxadc 0>, <&pmic_auxadc 1>,
+			      <&pmic_auxadc 2>, <&pmic_auxadc 3>;
+		io-channel-names = "batsns", "isense", "vcdt", "baton";
 		gpd,fuel-gauge = <&pmic_fgadc>;
 		/* BC1.1 charger-type detection: PMIC block, PHY D+/D- switch */
 		gpd,pmic = <&pmic>;

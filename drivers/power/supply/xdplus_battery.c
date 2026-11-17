@@ -1,26 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Voltage-derived battery gauge for the GPD XD+.
+ * Battery gauge for the GPD XD+: MediaTek's own MT8173 fuel gauge.
  *
- * The board has a charger (bq25892) but no fuel gauge: the vendor kernel
- * reads charge level through the PMIC's own ADC, which has no mainline
- * driver. The charger does report battery voltage, so capacity is derived
- * from that against the OCV table in the battery node.
- *
- * This is an estimate, not a coulomb counter. It is least accurate while
- * charging, when terminal voltage sits above the cell's open-circuit
- * voltage and the reading reads high.
+ * The level comes from the vendor kernel's HW_FG algorithm with this board's
+ * battery data (mtkfg_*, extracted from the vendor 3.18 driver and kept
+ * identical to a host replay harness): the PMIC coulomb counter against a
+ * depth of discharge seeded at boot from the RTC-saved level or an OCV
+ * estimate, the vendor's UI-level tracking, and the level saved to the RTC
+ * spare bits every 10 s. This file is the hardware side the algorithm expects
+ * (struct mtkfg_hal), the 10 s thread, charger-type detection (the PMIC's
+ * BC1.1 block) and the power_supply the rest of the system reads.
  */
 
 #include <linux/bitfield.h>
 #include <linux/cleanup.h>
+#include <linux/debugfs.h>
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/iio/consumer.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
-#include <linux/math64.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -28,94 +29,377 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
+
+#include "mt6397_fgadc.h"
+#include "mtkfg_core.h"
+
+#define MT6397_CHR_CON0			0x0000
+#define  RGS_CHRDET			BIT(5)
+/* AUXADC_ADC20: the switching-charger power-on VBAT latch, trimmed. */
+#define MT6397_AUXADC_ADC20		0x053c
+#define  ADC20_OUT			GENMASK(9, 0)
+#define XDPLUS_RTC_BASE			0xe000
+#define XDPLUS_RTC_BBPU			0xe000
+#define  XDPLUS_RTC_BBPU_CBUSY		BIT(6)
+#define XDPLUS_RTC_WRTGR		0xe03c
+
+/* The vendor's PMIC_IMM_GetOneChannelValue() channels and dividers. */
+enum { ADC_VSENSE, ADC_ISENSE, ADC_VCDT, ADC_BATON, ADC_NUM };
+static const char * const xdplus_adc_names[ADC_NUM] = {
+	"batsns", "isense", "vcdt", "baton",
+};
+static const int xdplus_adc_r[ADC_NUM] = {
+	4, 4, ((330 + 39) * 100) / 39, 1,
+};
+
+#define XDPLUS_TICK			msecs_to_jiffies(1000)
 
 struct xdplus_battery {
 	struct power_supply *psy;
 	struct power_supply *charger;
-	struct power_supply_battery_info *info;
 	struct power_supply *fg;
-	struct iio_channel *vbat;
-	struct iio_channel *ocv;
-	struct mutex lock;	/* the zero moves under the capacity readers */
-	int charge_offset_uah;	/* counter reading that means "empty" */
-	bool coulomb;
-	int saved_cap;		/* level last written to the PMIC, -1 if none */
-	unsigned long reanchor_at;	/* jiffies of the last re-anchor */
-	ktime_t rest_since;		/* boottime the battery went quiet, 0 if not */
-	unsigned long low_at;		/* jiffies of the last read at the empty voltage */
-	int low_reads;			/* consecutive reads there, off the charger */
-	bool empty;			/* the voltage said empty: 0 % may be reported */
+	struct power_supply_battery_info *info;
+	struct iio_channel *adc[ADC_NUM];
+	struct mutex lock;		/* the gauge core is not reentrant */
 	struct device *dev;
 	struct regmap *pmic;
 	void __iomem *u2phy;
 	struct notifier_block nb;
 	struct delayed_work bc12_work;
+	struct delayed_work gauge_work;
+	struct work_struct chrdet_work;
 	bool online;
+	int chr_type;
+	bool chrdet;
+	int ichg_ua;			/* charge current to restore */
+	bool chg_off;
+	bool started;
 };
 
-/*
- * The reported level is kept in the spare bits of the RTC's alarm-hour
- * register, where the vendor kernel kept it too: the PMIC holds them through
- * a warm reset, and the RTC driver preserves them when it sets an alarm.
- * Stored as level + 1, so a register nobody wrote reads as "nothing".
- */
-#define XDPLUS_RTC_BBPU		0xe000
-#define XDPLUS_RTC_BBPU_CBUSY	BIT(6)
-#define XDPLUS_RTC_AL_HOU	0xe01c
-#define XDPLUS_RTC_SOC		GENMASK(14, 8)
-#define XDPLUS_RTC_WRTGR	0xe03c
+/* ---- the hardware side of the vendor gauge -------------------------- */
 
-/* The bootloader's boot_reason values that mean the PMIC stayed powered. */
-#define XDPLUS_BR_WDT			3
-#define XDPLUS_BR_WDT_BY_PASS_PWK	4
-#define XDPLUS_BR_2SEC_REBOOT		6
-
-/*
- * After a cold power-on the saved level wins over the latch unless they are
- * this far apart or the latch says nearly empty, as the vendor gauge had it.
- */
-#define XDPLUS_SAVED_TRUST	45
-#define XDPLUS_SAVED_LOW	5
-
-/* At rest, how far the counter may drift from the voltage estimate. */
-#define XDPLUS_REST_UA		60000
-#define XDPLUS_DRIFT_POINTS	10
-#define XDPLUS_REANCHOR_GAP	(60 * HZ)
-/* Terminal voltage only nears OCV after this long quiet, suspend included. */
-#define XDPLUS_REST_MIN		(10 * 60)
-/* Empty is the design minimum under load, as the vendor gauge had it. */
-#define XDPLUS_EMPTY_READS	2
-#define XDPLUS_EMPTY_GAP	(10 * HZ)
-
-/*
- * The charger's own battery ADC steps 20 mV, and the OCV curve is flat
- * enough here that one step moves the reported capacity by three points.
- * The PMIC's battery sense channel steps about 4.7 mV, so prefer it and
- * keep the charger only as a fallback.
- */
-static int xdplus_battery_voltage(struct xdplus_battery *bat, int *uv)
+static void xdplus_fg_hw_init(void *ctx)
 {
-	union power_supply_propval v;
-	int mv, ret;
+	struct xdplus_battery *bat = ctx;
 
-	if (bat->vbat) {
-		ret = iio_read_channel_processed(bat->vbat, &mv);
-		if (!ret) {
-			*uv = mv * 1000;
-			return 0;
-		}
+	/* The block is already on (mt6397_fgadc probe); reset it as the vendor does. */
+	mt6397_fgadc_vendor_cmd(bat->fg, 0x7100);
+}
+
+static void xdplus_fg_cmd(void *ctx, u16 cmd)
+{
+	struct xdplus_battery *bat = ctx;
+
+	mt6397_fgadc_vendor_cmd(bat->fg, cmd);
+}
+
+static bool xdplus_fg_latch_read(void *ctx, u16 cmd, struct mtkfg_fg_regs *regs)
+{
+	struct xdplus_battery *bat = ctx;
+	u16 r[4] = { };
+	int ret;
+
+	ret = mt6397_fgadc_vendor_latch(bat->fg, cmd, r);
+	regs->fg_current_out = r[0];
+	regs->fg_car_35_32 = r[1];
+	regs->fg_car_31_16 = r[2];
+	regs->fg_car_15_00 = r[3];
+	return ret == 0;
+}
+
+static u32 xdplus_hw_ocv_raw(void *ctx)
+{
+	struct xdplus_battery *bat = ctx;
+	unsigned int val = 0;
+
+	regmap_read(bat->pmic, MT6397_AUXADC_ADC20, &val);
+	return FIELD_GET(ADC20_OUT, val);
+}
+
+/* Mean of @times raw samples, then the vendor's per-channel scaling. */
+static s32 xdplus_auxadc_mv(void *ctx, int channel, int times)
+{
+	struct xdplus_battery *bat = ctx;
+	int i, raw, n = 0;
+	s64 sum = 0;
+
+	if (channel < 0 || channel >= ADC_NUM || !bat->adc[channel])
+		return 0;
+	if (times < 1)
+		times = 1;
+	for (i = 0; i < times; i++) {
+		if (iio_read_channel_raw(bat->adc[channel], &raw) < 0)
+			continue;
+		sum += raw;
+		n++;
 	}
+	if (!n)
+		return 0;
+	return div_s64(sum, n) * xdplus_adc_r[channel] * 1200 / 1024;
+}
 
-	ret = power_supply_get_property(bat->charger,
-					POWER_SUPPLY_PROP_VOLTAGE_NOW, &v);
-	if (ret)
-		return ret;
+static u16 xdplus_rtc_read(void *ctx, u16 reg)
+{
+	struct xdplus_battery *bat = ctx;
+	unsigned int val = 0;
 
-	*uv = v.intval;
+	regmap_read(bat->pmic, XDPLUS_RTC_BASE + reg, &val);
+	return val;
+}
+
+static void xdplus_rtc_write(void *ctx, u16 reg, u16 val)
+{
+	struct xdplus_battery *bat = ctx;
+
+	regmap_write(bat->pmic, XDPLUS_RTC_BASE + reg, val);
+}
+
+static void xdplus_rtc_write_trigger(void *ctx)
+{
+	struct xdplus_battery *bat = ctx;
+	unsigned int busy;
+
+	regmap_write(bat->pmic, XDPLUS_RTC_WRTGR, 1);
+	regmap_read_poll_timeout(bat->pmic, XDPLUS_RTC_BBPU, busy,
+				 !(busy & XDPLUS_RTC_BBPU_CBUSY), 100, 10000);
+}
+
+/* VBUS present, as the vendor read it: true in Hi-Z with the cable in. */
+static bool xdplus_chr_detect(void *ctx)
+{
+	struct xdplus_battery *bat = ctx;
+	unsigned int val = 0;
+
+	regmap_read(bat->pmic, MT6397_CHR_CON0, &val);
+	return val & RGS_CHRDET;
+}
+
+static bool xdplus_chr_charging_done(void *ctx)
+{
+	struct xdplus_battery *bat = ctx;
+	union power_supply_propval v;
+
+	return !power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS, &v) &&
+	       v.intval == POWER_SUPPLY_STATUS_FULL;
+}
+
+static int xdplus_chr_type(void *ctx)
+{
+	struct xdplus_battery *bat = ctx;
+
+	return xdplus_chr_detect(ctx) ? bat->chr_type : CHARGER_UNKNOWN;
+}
+
+static int xdplus_chr_battery_status(void *ctx)
+{
 	return 0;
 }
+
+static bool xdplus_chr_is_pcm_timer_trigger(void *ctx)
+{
+	return false;
+}
+
+/* Charging off is a zero charge current: the system stays on USB power. */
+static void xdplus_chr_enable(void *ctx, bool en)
+{
+	struct xdplus_battery *bat = ctx;
+	union power_supply_propval v = { .intval = en ? bat->ichg_ua : 0 };
+
+	if (bat->chg_off == !en)
+		return;
+	if (!power_supply_set_property(bat->charger,
+				       POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &v))
+		bat->chg_off = !en;
+}
+
+/* Power path off is Hi-Z: the battery carries the system (boot OCV estimate). */
+static void xdplus_chr_enable_power_path(void *ctx, bool en)
+{
+	struct xdplus_battery *bat = ctx;
+	union power_supply_propval v = { .intval = en };
+
+	power_supply_set_property(bat->charger, POWER_SUPPLY_PROP_ONLINE, &v);
+}
+
+static bool xdplus_usb_is_device(void *ctx)
+{
+	return true;
+}
+
+static int xdplus_cmdline_int(const char *key, int def)
+{
+	const char *p = strstr(saved_command_line, key);
+	int v;
+
+	if (!p || sscanf(p + strlen(key), "%d", &v) != 1)
+		return def;
+	return v;
+}
+
+static int xdplus_get_boot_reason(void *ctx)
+{
+	return xdplus_cmdline_int("boot_reason=", 0);
+}
+
+static int xdplus_get_boot_mode(void *ctx)
+{
+	if (strstr(saved_command_line, "androidboot.mode=charger"))
+		return KERNEL_POWER_OFF_CHARGING_BOOT;
+	return NORMAL_BOOT;
+}
+
+static void xdplus_msleep(void *ctx, unsigned int ms)
+{
+	msleep(ms);
+}
+
+static long xdplus_boottime_s(void *ctx)
+{
+	return ktime_get_boottime_seconds();
+}
+
+static void xdplus_power_off(void *ctx, bool reset)
+{
+	if (reset)
+		orderly_reboot();
+	else
+		orderly_poweroff(true);
+}
+
+static void xdplus_log(void *ctx, int level, const char *fmt, ...)
+{
+	struct xdplus_battery *bat = ctx;
+	char buf[192];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (level == BAT_LOG_ERROR)
+		dev_warn(bat->dev, "%s", buf);
+	else
+		dev_dbg(bat->dev, "%s", buf);
+}
+
+static struct mtkfg_hal xdplus_hal = {
+	.fg_hw_init = xdplus_fg_hw_init,
+	.fg_cmd = xdplus_fg_cmd,
+	.fg_latch_read = xdplus_fg_latch_read,
+	.hw_ocv_raw = xdplus_hw_ocv_raw,
+	.auxadc_mv = xdplus_auxadc_mv,
+	.rtc_read = xdplus_rtc_read,
+	.rtc_write = xdplus_rtc_write,
+	.rtc_write_trigger = xdplus_rtc_write_trigger,
+	.chr_detect = xdplus_chr_detect,
+	.chr_charging_done = xdplus_chr_charging_done,
+	.chr_type = xdplus_chr_type,
+	.chr_battery_status = xdplus_chr_battery_status,
+	.chr_is_pcm_timer_trigger = xdplus_chr_is_pcm_timer_trigger,
+	.chr_enable = xdplus_chr_enable,
+	.chr_enable_power_path = xdplus_chr_enable_power_path,
+	.usb_is_device = xdplus_usb_is_device,
+	.get_boot_reason = xdplus_get_boot_reason,
+	.get_boot_mode = xdplus_get_boot_mode,
+	.msleep = xdplus_msleep,
+	.boottime_s = xdplus_boottime_s,
+	.power_off = xdplus_power_off,
+	.log = xdplus_log,
+};
+
+static long xdplus_now_ms(void)
+{
+	return ktime_to_ms(ktime_get_boottime());
+}
+
+static void xdplus_observer(void *octx, long t_ms, char why)
+{
+	struct xdplus_battery *bat = octx;
+
+	if (bat->psy)
+		power_supply_changed(bat->psy);
+}
+
+static void xdplus_gauge_work(struct work_struct *work)
+{
+	struct xdplus_battery *bat = container_of(to_delayed_work(work),
+						  struct xdplus_battery, gauge_work);
+
+	scoped_guard(mutex, &bat->lock)
+		mtkfg_periodic(xdplus_now_ms());
+	queue_delayed_work(system_freezable_power_efficient_wq, &bat->gauge_work,
+			   XDPLUS_TICK);
+}
+
+/* The vendor's charger-detect interrupt: VBUS came or went. */
+static void xdplus_chrdet_work(struct work_struct *work)
+{
+	struct xdplus_battery *bat = container_of(work, struct xdplus_battery,
+						  chrdet_work);
+	bool now = xdplus_chr_detect(bat);
+
+	if (now == bat->chrdet)
+		return;
+	bat->chrdet = now;
+	scoped_guard(mutex, &bat->lock)
+		mtkfg_chrdet_irq();
+}
+
+/* The gauge's state, read-only, for checking it against the host replay. */
+static int xdplus_state_show(struct seq_file *m, void *unused)
+{
+	struct xdplus_battery *bat = dev_get_drvdata(m->private);
+	struct mtkfg_state *st;
+
+	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	if (!st)
+		return -ENOMEM;
+	scoped_guard(mutex, &bat->lock)
+		mtkfg_get_state(st);
+	seq_printf(m, "ui_soc %d soc_by_c %d soc_by_v %d dod0 %d dod1 %d columb_mah %d\n",
+		   st->BMT_status.UI_SOC, st->gFG_capacity_by_c, st->gFG_capacity_by_v,
+		   st->gFG_DOD0, st->gFG_DOD1, st->gFG_columb);
+	seq_printf(m, "current_0.1ma %d charging %d vbat_mv %d ocv_mv %d qmax_mah %d\n",
+		   st->gFG_current, st->gFG_Is_Charging, st->BMT_status.bat_vol,
+		   st->gFG_voltage, st->gFG_BATT_CAPACITY_aging);
+	seq_printf(m, "boot hw_ocv %d hw_soc %d sw_soc %d rtc_soc %d rtc_now %d resets %d\n",
+		   st->g_hw_ocv_debug, st->g_hw_soc_debug, st->g_sw_soc_debug,
+		   st->g_rtc_soc_debug, st->rtc_spare, st->reset_count);
+	seq_printf(m, "status %d charger_exist %d bat_full %d charging_state 0x%x\n",
+		   st->BAT_STATUS, st->BMT_status.charger_exist, st->BMT_status.bat_full,
+		   st->BMT_status.bat_charging_state);
+	kfree(st);
+	return 0;
+}
+
+/* Writing 1 forgets the saved level: the next boot seeds from the voltage. */
+static ssize_t xdplus_forget_write(struct file *file, const char __user *buf,
+				   size_t count, loff_t *ppos)
+{
+	struct xdplus_battery *bat = file->private_data;
+	bool yes;
+	u16 v;
+
+	if (kstrtobool_from_user(buf, count, &yes))
+		return -EINVAL;
+	if (yes) {
+		guard(mutex)(&bat->lock);
+		v = xdplus_rtc_read(bat, MTKFG_RTC_AL_HOU) & ~GENMASK(14, 8);
+		xdplus_rtc_write(bat, MTKFG_RTC_AL_HOU, v);
+		xdplus_rtc_write_trigger(bat);
+	}
+	return count;
+}
+
+static const struct file_operations xdplus_forget_fops = {
+	.open = simple_open,
+	.write = xdplus_forget_write,
+};
+
+/* ---- power_supply ---------------------------------------------------- */
 
 static enum power_supply_property xdplus_battery_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
@@ -132,257 +416,20 @@ static enum power_supply_property xdplus_battery_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 };
 
-/* Pass a property straight through from the charger. */
-static int xdplus_battery_from_charger(struct xdplus_battery *bat,
-				       enum power_supply_property psp,
-				       union power_supply_propval *val)
+static int xdplus_status(int s)
 {
-	return power_supply_get_property(bat->charger, psp, val);
-}
-
-static int xdplus_battery_charge(struct xdplus_battery *bat, int *uah)
-{
-	union power_supply_propval c;
-	int ret;
-
-	if (!bat->fg)
-		return -ENODATA;
-
-	ret = power_supply_get_property(bat->fg,
-					POWER_SUPPLY_PROP_CHARGE_COUNTER, &c);
-	if (ret)
-		return ret;
-
-	*uah = c.intval - bat->charge_offset_uah;
-	return 0;
-}
-
-/*
- * Coulomb counting once the counter has been seeded, because the OCV curve
- * is flat enough here that terminal voltage alone swings several points
- * under load. Voltage remains the fallback and the seed.
- */
-static int xdplus_battery_capacity(struct xdplus_battery *bat, int *capacity)
-{
-	union power_supply_propval t;
-	int temp = 20, uv, ret;
-
-	ret = xdplus_battery_voltage(bat, &uv);
-	if (ret)
-		return ret;
-
-	if (!power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_TEMP, &t))
-		temp = t.intval / 10;
-
-	ret = power_supply_batinfo_ocv2cap(bat->info, uv, temp);
-	if (ret < 0)
-		return ret;
-
-	*capacity = ret;
-	return 0;
-}
-
-/*
- * Move the counter's zero so that "now" means @cap percent. The seed is only
- * as good as the power-on latch it came from, and that latch is not refreshed
- * by a warm reset — it has been observed identical across a reboot, a kernel
- * swap and hours of real charge movement, leaving the reported capacity wrong
- * for the whole boot because a full battery moves no charge to correct it.
- */
-static void xdplus_battery_reanchor(struct xdplus_battery *bat, int cap,
-				    int counter_uah, const char *why)
-{
-	int full = bat->info->charge_full_design_uah;
-
-	bat->charge_offset_uah = (counter_uah + bat->charge_offset_uah) -
-				 (int)div_u64((u64)full * cap, 100);
-	bat->reanchor_at = jiffies;
-	dev_info(&bat->psy->dev, "re-anchored to %d%% (%s)\n", cap, why);
-}
-
-/*
- * Off the charger, the design minimum read twice some seconds apart means
- * empty, whatever the counter says: one load spike must not end the battery.
- */
-static bool xdplus_battery_check_empty(struct xdplus_battery *bat)
-{
-	int uv;
-
-	if (bat->online) {
-		bat->low_reads = 0;
-		bat->empty = false;
-		return false;
+	switch (s) {
+	case MTKFG_PS_STATUS_CHARGING:
+		return POWER_SUPPLY_STATUS_CHARGING;
+	case MTKFG_PS_STATUS_DISCHARGING:
+		return POWER_SUPPLY_STATUS_DISCHARGING;
+	case MTKFG_PS_STATUS_NOT_CHARGING:
+		return POWER_SUPPLY_STATUS_NOT_CHARGING;
+	case MTKFG_PS_STATUS_FULL:
+		return POWER_SUPPLY_STATUS_FULL;
+	default:
+		return POWER_SUPPLY_STATUS_UNKNOWN;
 	}
-	if (bat->empty)
-		return true;
-	if (xdplus_battery_voltage(bat, &uv) ||
-	    uv > bat->info->voltage_min_design_uv) {
-		bat->low_reads = 0;
-		return false;
-	}
-	if (bat->low_reads && time_before(jiffies, bat->low_at + XDPLUS_EMPTY_GAP))
-		return false;
-	bat->low_at = jiffies;
-	if (++bat->low_reads < XDPLUS_EMPTY_READS)
-		return false;
-	bat->empty = true;
-	return true;
-}
-
-/*
- * Keep the counter inside what it can mean: never past full, never at 100 %
- * before the charger says full, never at 0 % before the voltage says empty.
- * Moving the zero keeps the overshoot from piling up on the far side.
- */
-static void xdplus_battery_clip(struct xdplus_battery *bat, int *uah)
-{
-	int full = bat->info->charge_full_design_uah;
-	union power_supply_propval v;
-	int hi = full, lo = full / 100;
-
-	if (bat->online &&
-	    !power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS, &v) &&
-	    v.intval != POWER_SUPPLY_STATUS_FULL)
-		hi = full - full / 100;
-	if (bat->empty)
-		lo = 0;
-
-	if (*uah > hi) {
-		bat->charge_offset_uah += *uah - hi;
-		*uah = hi;
-	} else if (*uah < lo) {
-		bat->charge_offset_uah -= lo - *uah;
-		*uah = lo;
-	}
-}
-
-/*
- * Terminal voltage sits above the cell's open-circuit voltage while current
- * flows, so a voltage estimate is only trusted after a long rest off the
- * charger. The charger's own "full" is trusted outright.
- */
-static void xdplus_battery_check_anchor(struct xdplus_battery *bat, int coulomb,
-					int uah)
-{
-	union power_supply_propval v;
-	int rest_cap, ua;
-
-	if (bat->reanchor_at &&
-	    time_before(jiffies, bat->reanchor_at + XDPLUS_REANCHOR_GAP))
-		return;
-
-	if (!power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS,
-				       &v) &&
-	    v.intval == POWER_SUPPLY_STATUS_FULL &&
-	    abs(uah - bat->info->charge_full_design_uah) >
-	    bat->info->charge_full_design_uah / 100) {
-		xdplus_battery_reanchor(bat, 100, uah, "charger reports full");
-		return;
-	}
-
-	if (xdplus_battery_check_empty(bat)) {
-		if (coulomb > 0)
-			xdplus_battery_reanchor(bat, 0, uah, "empty by voltage");
-		return;
-	}
-
-	if (!bat->fg || power_supply_get_property(bat->fg,
-						  POWER_SUPPLY_PROP_CURRENT_NOW,
-						  &v))
-		return;
-	ua = v.intval < 0 ? -v.intval : v.intval;
-	if (ua > XDPLUS_REST_UA || bat->online) {
-		bat->rest_since = 0;
-		return;
-	}
-	if (!bat->rest_since)
-		bat->rest_since = ktime_get_boottime();
-	if (ktime_ms_delta(ktime_get_boottime(), bat->rest_since) <
-	    XDPLUS_REST_MIN * MSEC_PER_SEC)
-		return;
-
-	if (xdplus_battery_capacity(bat, &rest_cap))
-		return;
-	if (abs(rest_cap - coulomb) <= XDPLUS_DRIFT_POINTS)
-		return;
-
-	xdplus_battery_reanchor(bat, rest_cap, uah, "at rest, counter adrift");
-}
-
-static void xdplus_battery_save(struct xdplus_battery *bat, int cap)
-{
-	unsigned int busy;
-
-	if (!bat->pmic || cap == bat->saved_cap)
-		return;
-
-	if (regmap_update_bits(bat->pmic, XDPLUS_RTC_AL_HOU, XDPLUS_RTC_SOC,
-			       FIELD_PREP(XDPLUS_RTC_SOC, cap + 1)) ||
-	    regmap_write(bat->pmic, XDPLUS_RTC_WRTGR, 1))
-		return;
-	regmap_read_poll_timeout(bat->pmic, XDPLUS_RTC_BBPU, busy,
-				 !(busy & XDPLUS_RTC_BBPU_CBUSY), 100, 10000);
-	bat->saved_cap = cap;
-}
-
-static int xdplus_battery_saved(struct xdplus_battery *bat)
-{
-	unsigned int val;
-
-	if (!bat->pmic || regmap_read(bat->pmic, XDPLUS_RTC_AL_HOU, &val))
-		return -ENODATA;
-
-	val = FIELD_GET(XDPLUS_RTC_SOC, val);
-	if (val < 1 || val > 101)
-		return -ENODATA;
-	return val - 1;
-}
-
-static bool xdplus_battery_charger_online(struct xdplus_battery *bat)
-{
-	union power_supply_propval v;
-
-	return !power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_ONLINE,
-					  &v) && v.intval;
-}
-
-static bool xdplus_battery_warm_reset(void)
-{
-	const char *p = strstr(saved_command_line, "boot_reason=");
-	int reason;
-
-	if (!p || sscanf(p, "boot_reason=%d", &reason) != 1)
-		return false;
-	return reason == XDPLUS_BR_WDT ||
-	       reason == XDPLUS_BR_WDT_BY_PASS_PWK ||
-	       reason == XDPLUS_BR_2SEC_REBOOT;
-}
-
-static int xdplus_battery_capacity_now(struct xdplus_battery *bat, int *capacity)
-{
-	int full = bat->info->charge_full_design_uah;
-	int uah, ret;
-
-	if (!bat->coulomb || full <= 0)
-		return xdplus_battery_capacity(bat, capacity);
-
-	guard(mutex)(&bat->lock);
-	ret = xdplus_battery_charge(bat, &uah);
-	if (ret)
-		return xdplus_battery_capacity(bat, capacity);
-
-	*capacity = clamp(DIV_ROUND_CLOSEST(uah / 100, full / 10000), 0, 100);
-	xdplus_battery_check_anchor(bat, *capacity, uah);
-
-	/* An anchor moved the zero: read the counter against it again. */
-	ret = xdplus_battery_charge(bat, &uah);
-	if (ret)
-		return ret;
-	xdplus_battery_clip(bat, &uah);
-	*capacity = clamp(DIV_ROUND_CLOSEST(uah / 100, full / 10000), 0, 100);
-
-	xdplus_battery_save(bat, *capacity);
-	return 0;
 }
 
 static int xdplus_battery_get_property(struct power_supply *psy,
@@ -390,30 +437,13 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 				       union power_supply_propval *val)
 {
 	struct xdplus_battery *bat = power_supply_get_drvdata(psy);
-	int ret;
+	struct mtkfg_state *st;
+	int cap;
 
 	switch (psp) {
-	case POWER_SUPPLY_PROP_STATUS:
 	case POWER_SUPPLY_PROP_HEALTH:
 	case POWER_SUPPLY_PROP_TEMP:
-		return xdplus_battery_from_charger(bat, psp, val);
-	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		return xdplus_battery_voltage(bat, &val->intval);
-	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		if (!bat->fg)
-			return -ENODATA;
-		return power_supply_get_property(bat->fg, psp, val);
-	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		ret = xdplus_battery_charge(bat, &val->intval);
-		if (!ret && bat->coulomb)
-			val->intval = clamp(val->intval, 0,
-					    bat->info->charge_full_design_uah);
-		return ret;
-	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		val->intval = bat->info->charge_full_design_uah;
-		return 0;
-	case POWER_SUPPLY_PROP_CAPACITY:
-		return xdplus_battery_capacity_now(bat, &val->intval);
+		return power_supply_get_property(bat->charger, psp, val);
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		return 0;
@@ -427,8 +457,42 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 		val->intval = bat->info->voltage_min_design_uv;
 		return 0;
 	default:
+		break;
+	}
+
+	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	if (!st)
+		return -ENOMEM;
+	scoped_guard(mutex, &bat->lock)
+		mtkfg_get_state(st);
+	cap = clamp(st->BMT_status.UI_SOC, 0, 100);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_STATUS:
+		val->intval = xdplus_status(st->BAT_STATUS);
+		break;
+	case POWER_SUPPLY_PROP_CAPACITY:
+		val->intval = cap;
+		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		val->intval = st->BMT_status.bat_vol * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		/* 0.1 mA magnitude, sign apart; positive is charging. */
+		val->intval = st->gFG_current * 100 * (st->gFG_Is_Charging ? 1 : -1);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		val->intval = cap * (st->gFG_BATT_CAPACITY_aging * 1000 / 100);
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		val->intval = st->gFG_BATT_CAPACITY_aging * 1000;
+		break;
+	default:
+		kfree(st);
 		return -EINVAL;
 	}
+	kfree(st);
+	return 0;
 }
 
 /*
@@ -532,11 +596,14 @@ static void xdplus_bc12_work(struct work_struct *work)
 		return;
 	if (!v.intval || bat->online) {
 		bat->online = v.intval;
+		if (!v.intval)
+			bat->chr_type = CHARGER_UNKNOWN;
 		return;
 	}
 	bat->online = true;
 
 	type = xdplus_bc12_detect(bat);
+	bat->chr_type = (int[]){ STANDARD_HOST, CHARGING_HOST, STANDARD_CHARGER }[type];
 	v.intval = limits_ua[type];
 	power_supply_set_property(bat->charger,
 				  POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT, &v);
@@ -550,8 +617,10 @@ static int xdplus_bc12_notify(struct notifier_block *nb, unsigned long event,
 {
 	struct xdplus_battery *bat = container_of(nb, struct xdplus_battery, nb);
 
-	if (data == bat->charger)
+	if (data == bat->charger) {
 		mod_delayed_work(system_wq, &bat->bc12_work, XDPLUS_BC12_DELAY);
+		queue_work(system_freezable_wq, &bat->chrdet_work);
+	}
 	return NOTIFY_OK;
 }
 
@@ -605,89 +674,51 @@ static const struct power_supply_desc xdplus_battery_desc = {
 	.get_property = xdplus_battery_get_property,
 };
 
-/*
- * Anchor the counter to a real charge. The PMIC latches the battery
- * voltage at power-on, before any load, so that reading is a true
- * open-circuit voltage and the OCV table converts it honestly. Without
- * it the counter only ever reports charge moved since boot.
- */
-static void xdplus_battery_seed(struct xdplus_battery *bat)
+static int xdplus_battery_suspend(struct device *dev)
 {
-	struct device *dev = &bat->psy->dev;
-	union power_supply_propval c, st;
-	int full = bat->info->charge_full_design_uah;
-	int mv, cap, saved, ret;
-	const char *from = "boot OCV";
+	struct xdplus_battery *bat = dev_get_drvdata(dev);
 
-	if (!bat->fg || !bat->ocv || full <= 0)
-		return;
+	if (!bat->started)
+		return 0;
+	cancel_delayed_work_sync(&bat->gauge_work);
+	scoped_guard(mutex, &bat->lock)
+		mtkfg_suspend(xdplus_now_ms());
+	return 0;
+}
 
-	ret = iio_read_channel_processed(bat->ocv, &mv);
-	if (ret) {
-		dev_info(dev, "no boot OCV, capacity stays voltage based\n");
-		return;
-	}
+static int xdplus_battery_resume(struct device *dev)
+{
+	struct xdplus_battery *bat = dev_get_drvdata(dev);
 
-	cap = power_supply_batinfo_ocv2cap(bat->info, mv * 1000, 20);
-	if (cap < 0)
-		return;
+	if (!bat->started)
+		return 0;
+	scoped_guard(mutex, &bat->lock)
+		mtkfg_resume(xdplus_now_ms());
+	queue_delayed_work(system_freezable_power_efficient_wq, &bat->gauge_work, 0);
+	return 0;
+}
 
-	/*
-	 * A warm reset leaves the latch at whatever the last power-on saw,
-	 * so the level reported just before the reset is the better seed.
-	 */
-	saved = xdplus_battery_saved(bat);
-	if (saved >= 0 && xdplus_battery_warm_reset()) {
-		dev_info(dev, "warm reset: last reported %d%%, power-on latch says %d%%\n",
-			 saved, cap);
-		cap = saved;
-		from = "boot OCV, level kept over the reset";
-	} else if (saved > 0 && abs(saved - cap) <= XDPLUS_SAVED_TRUST &&
-		   (cap > XDPLUS_SAVED_LOW || xdplus_battery_charger_online(bat))) {
-		/*
-		 * A cold power-on latches a cell still sagging from its last
-		 * load, low by many points on the flat middle of the curve.
-		 */
-		dev_info(dev, "power-on: last reported %d%%, power-on latch says %d%%\n",
-			 saved, cap);
-		cap = saved;
-		from = "boot OCV, saved level kept";
-	}
+static DEFINE_SIMPLE_DEV_PM_OPS(xdplus_battery_pm, xdplus_battery_suspend,
+				xdplus_battery_resume);
 
-	/*
-	 * The latch is only as good as the power-on it was taken at: a warm
-	 * reset does not refresh it, and a seed that contradicts the charger
-	 * is wrong for the whole boot because a full battery moves no charge
-	 * for the counter to correct itself with. Live VBAT settles it.
-	 */
-	if (!power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_STATUS,
-				       &st) &&
-	    st.intval == POWER_SUPPLY_STATUS_FULL && cap < 95) {
-		int live = cap, uv = 0;
+static void xdplus_gauge_stop(void *data)
+{
+	struct xdplus_battery *bat = data;
 
-		if (!xdplus_battery_voltage(bat, &uv))
-			live = power_supply_batinfo_ocv2cap(bat->info, uv, 20);
-		dev_info(dev, "charger reports full at a %d%% latch (%d mV); seeding %d%% from live %d mV instead\n",
-			 cap, mv, live < 0 ? 100 : live, uv / 1000);
-		cap = live < 0 ? 100 : live;
-	}
-
-	ret = power_supply_get_property(bat->fg,
-					POWER_SUPPLY_PROP_CHARGE_COUNTER, &c);
-	if (ret)
-		return;
-
-	bat->charge_offset_uah = c.intval - (int)div_u64((u64)full * cap, 100);
-	bat->coulomb = true;
-	dev_info(dev, "seeded at %d%%, %d mV %s\n", cap, mv, from);
+	bat->started = false;
+	cancel_delayed_work_sync(&bat->gauge_work);
+	cancel_work_sync(&bat->chrdet_work);
 }
 
 static int xdplus_battery_probe(struct platform_device *pdev)
 {
+	struct mt_battery_meter_custom_data *meter;
+	struct mt_battery_charging_custom_data *charging;
 	struct power_supply_config cfg = { };
 	struct device *dev = &pdev->dev;
+	union power_supply_propval v;
 	struct xdplus_battery *bat;
-	int table_len, ret;
+	int i, ret;
 
 	bat = devm_kzalloc(dev, sizeof(*bat), GFP_KERNEL);
 	if (!bat)
@@ -695,6 +726,8 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &bat->lock);
 	if (ret)
 		return ret;
+	bat->dev = dev;
+	platform_set_drvdata(pdev, bat);
 
 	/*
 	 * Deliberately not "power-supplies": that name makes the core register
@@ -705,42 +738,54 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	 */
 	bat->charger = devm_power_supply_get_by_phandle(dev, "gpd,charger");
 	if (IS_ERR(bat->charger))
-		return dev_err_probe(dev, PTR_ERR(bat->charger),
-				     "no charger to read voltage from\n");
+		return dev_err_probe(dev, PTR_ERR(bat->charger), "no charger\n");
 	if (!bat->charger)
 		return dev_err_probe(dev, -EPROBE_DEFER, "charger not ready\n");
 
-	/* The coulomb counter is optional: without it capacity is voltage only. */
 	bat->fg = devm_power_supply_get_by_phandle(dev, "gpd,fuel-gauge");
-	if (IS_ERR(bat->fg)) {
-		if (PTR_ERR(bat->fg) != -ENODEV)
-			return dev_err_probe(dev, PTR_ERR(bat->fg),
-					     "bad fuel gauge\n");
-		bat->fg = NULL;
-	} else if (!bat->fg) {
-		return dev_err_probe(dev, -EPROBE_DEFER,
-				     "fuel gauge not ready\n");
+	if (IS_ERR_OR_NULL(bat->fg))
+		return dev_err_probe(dev, bat->fg ? PTR_ERR(bat->fg) : -EPROBE_DEFER,
+				     "no coulomb counter\n");
+
+	for (i = 0; i < ADC_NUM; i++) {
+		bat->adc[i] = devm_iio_channel_get(dev, xdplus_adc_names[i]);
+		if (IS_ERR(bat->adc[i]))
+			return dev_err_probe(dev, PTR_ERR(bat->adc[i]),
+					     "no %s channel\n", xdplus_adc_names[i]);
 	}
 
-	bat->ocv = devm_iio_channel_get(dev, "batsns_ocv");
-	if (IS_ERR(bat->ocv))
-		bat->ocv = NULL;
-
-	bat->vbat = devm_iio_channel_get(dev, "batsns");
-	if (IS_ERR(bat->vbat)) {
-		if (PTR_ERR(bat->vbat) == -EPROBE_DEFER)
-			return -EPROBE_DEFER;
-		bat->vbat = NULL;
-		dev_info(dev, "no PMIC battery sense channel, using the charger\n");
-	}
-
+	bat->chr_type = CHARGER_UNKNOWN;
 	ret = xdplus_bc12_init(bat, dev);
 	if (ret)
 		return ret;
+	if (!bat->pmic)
+		return dev_err_probe(dev, -EINVAL, "no gpd,pmic\n");
+
+	if (power_supply_get_property(bat->charger,
+				      POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT, &v) ||
+	    v.intval <= 0)
+		v.intval = 1984000;
+	bat->ichg_ua = v.intval;
+	bat->chrdet = xdplus_chr_detect(bat);
+
+	INIT_DEFERRABLE_WORK(&bat->gauge_work, xdplus_gauge_work);
+	INIT_WORK(&bat->chrdet_work, xdplus_chrdet_work);
+	ret = devm_add_action_or_reset(dev, xdplus_gauge_stop, bat);
+	if (ret)
+		return ret;
+
+	/* The first pass sets the level, so nothing reads -1 as empty. */
+	xdplus_hal.ctx = bat;
+	mtkfg_p1v1_data(&meter, &charging);
+	scoped_guard(mutex, &bat->lock) {
+		mtkfg_set_observer(xdplus_observer, bat);
+		mtkfg_probe(&xdplus_hal, meter, charging);
+		mtkfg_start(xdplus_now_ms());
+	}
+	bat->started = true;
 
 	cfg.drv_data = bat;
 	cfg.fwnode = dev_fwnode(dev);
-
 	bat->psy = devm_power_supply_register(dev, &xdplus_battery_desc, &cfg);
 	if (IS_ERR(bat->psy))
 		return dev_err_probe(dev, PTR_ERR(bat->psy),
@@ -750,16 +795,10 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "no monitored-battery info\n");
 
-	if (!power_supply_find_ocv2cap_table(bat->info, 20, &table_len)) {
-		power_supply_put_battery_info(bat->psy, bat->info);
-		return dev_err_probe(dev, -EINVAL,
-				     "battery node has no OCV table\n");
-	}
-
-	bat->saved_cap = -1;
-	xdplus_battery_seed(bat);
-
-	platform_set_drvdata(pdev, bat);
+	debugfs_create_devm_seqfile(dev, "xdplus-battery-state", NULL, xdplus_state_show);
+	debugfs_create_file("xdplus-battery-forget", 0200, NULL, bat, &xdplus_forget_fops);
+	queue_delayed_work(system_freezable_power_efficient_wq, &bat->gauge_work,
+			   XDPLUS_TICK);
 	return 0;
 }
 
@@ -782,9 +821,10 @@ static struct platform_driver xdplus_battery_driver = {
 	.driver = {
 		.name = "xdplus-battery",
 		.of_match_table = xdplus_battery_of_match,
+		.pm = pm_sleep_ptr(&xdplus_battery_pm),
 	},
 };
 module_platform_driver(xdplus_battery_driver);
 
-MODULE_DESCRIPTION("GPD XD+ voltage-derived battery gauge");
+MODULE_DESCRIPTION("GPD XD+ battery gauge (MediaTek HW_FG)");
 MODULE_LICENSE("GPL");
