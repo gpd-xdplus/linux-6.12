@@ -808,9 +808,9 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
 	if (dsi->enabled)
 		return;
 
+	mtk_dsi_set_mode(dsi);
 	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
 		mtk_dsi_clk_hs_mode(dsi, 1);
-	mtk_dsi_set_mode(dsi);
 	mtk_dsi_start(dsi);
 
 	dsi->enabled = true;
@@ -873,7 +873,6 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
 		DRM_ERROR("failed to power on dsi\n");
 
 	mtk_dsi_lane_ready(dsi);
-	/* A device sending its init in LP gets the HS clock at enable. */
 	if (!(dsi->mode_flags & MIPI_DSI_MODE_LPM))
 		mtk_dsi_clk_hs_mode(dsi, 1);
 }
