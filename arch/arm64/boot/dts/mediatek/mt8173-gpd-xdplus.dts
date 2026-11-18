@@ -1416,6 +1416,54 @@
  * The powervr driver will probe as a module.
  */
 
+/*
+ * The vendor kernel's GPU table for this unit's speed bonding (its "600 MHz"
+ * table), on the DA9212 rail it drives; power model as ChromeOS's MT8173.
+ */
+/ {
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp-253500000 {
+			opp-hz = /bits/ 64 <253500000>;
+			opp-microvolt = <1000000>;
+		};
+		opp-299000000 {
+			opp-hz = /bits/ 64 <299000000>;
+			opp-microvolt = <1000000>;
+		};
+		opp-396500000 {
+			opp-hz = /bits/ 64 <396500000>;
+			opp-microvolt = <1000000>;
+		};
+		opp-455000000 {
+			opp-hz = /bits/ 64 <455000000>;
+			opp-microvolt = <1000000>;
+		};
+		opp-598000000 {
+			opp-hz = /bits/ 64 <598000000>;
+			opp-microvolt = <1130000>;
+		};
+	};
+};
+
+&gpu {
+	operating-points-v2 = <&gpu_opp_table>;
+	gpu-supply = <&da9212_vgpu_reg>;
+	dynamic-power-coefficient = <2415>;
+	#cooling-cells = <2>;
+};
+
+&cpu_thermal {
+	cooling-maps {
+		map2 {
+			trip = <&target>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+			contribution = <2048>;
+		};
+	};
+};
+
 /* Audio: the MT8173 AFE reaches the MT6391 codec in the PMIC over the
  * internal ADDA link; HDMI audio goes through the transmitter's hdmi-codec.
  */

@@ -18,6 +18,7 @@
 #include <linux/compiler_attributes.h>
 #include <linux/compiler_types.h>
 #include <linux/device.h>
+#include <linux/devfreq.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
@@ -262,8 +263,22 @@ struct pvr_device {
 		u64 df_busy, df_total;
 		/** @util.devfreq: Devfreq device, or NULL. */
 		struct devfreq *devfreq;
-		/** @util.opp_rate: Rate of the OPP added for it. */
+		/** @util.opp_rate: Rate of the OPP added for a one-step device, or 0. */
 		unsigned long opp_rate;
+		/** @util.scaling: The devfreq device scales the clock on an OPP table. */
+		bool scaling;
+		/** @util.cur_freq: OPP rate the clock was last set to, when scaling. */
+		unsigned long cur_freq;
+		/** @util.busy_at: OS time the load last asked for this step or more, ns. */
+		u64 busy_at;
+		/** @util.off_at: OS time of the last power-off, ns. */
+		u64 off_at;
+		/** @util.gov_data: Governor thresholds, when scaling. */
+		struct devfreq_simple_ondemand_data gov_data;
+		/** @util.runtime_cfg: Firmware runtime config, mapped while scaling. */
+		struct rogue_fwif_runtime_cfg *runtime_cfg;
+		/** @util.cooling: Cooling device over the devfreq device, or NULL. */
+		struct thermal_cooling_device *cooling;
 	} util;
 
 	/**
