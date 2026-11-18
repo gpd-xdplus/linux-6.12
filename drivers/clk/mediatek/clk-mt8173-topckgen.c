@@ -6,6 +6,8 @@
  */
 
 #include <dt-bindings/clock/mt8173-clk.h>
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include "clk-gate.h"
@@ -539,7 +541,9 @@ static const struct mtk_composite top_muxes[] = {
 	MUX_GATE(CLK_TOP_PWM_SEL, "pwm_sel", pwm_parents, 0x0050, 0, 2, 7),
 	MUX_GATE(CLK_TOP_VDEC_SEL, "vdec_sel", vdec_parents, 0x0050, 8, 4, 15),
 	MUX_GATE(CLK_TOP_VENC_SEL, "venc_sel", venc_parents, 0x0050, 16, 4, 23),
-	MUX_GATE(CLK_TOP_MFG_SEL, "mfg_sel", mfg_parents, 0x0050, 24, 4, 31),
+	/* Rate changes go to MMPLL; the notifier below parks the mux meanwhile. */
+	MUX_GATE_FLAGS(CLK_TOP_MFG_SEL, "mfg_sel", mfg_parents, 0x0050, 24, 4, 31,
+		       CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT),
 	/* CLK_CFG_2 */
 	MUX_GATE(CLK_TOP_CAMTG_SEL, "camtg_sel", camtg_parents, 0x0060, 0, 3, 7),
 	MUX_GATE(CLK_TOP_UART_SEL, "uart_sel", uart_parents, 0x0060, 8, 1, 15),
@@ -624,6 +628,56 @@ static const struct mtk_composite top_muxes[] = {
 	MUX(CLK_TOP_I2S3_B_SEL, "i2s3_b_ck_sel", i2s3_b_ck_parents, 0x120, 8, 1),
 };
 
+/*
+ * The GPU clock follows MMPLL. While the PLL moves to a new rate the mux feeds
+ * the GPU from the 26 MHz oscillator, as the vendor and ChromeOS kernels do.
+ */
+#define MFG_SEL_BYPASS_INDEX	0	/* clk26m */
+
+struct mt8173_mfg_mux_nb {
+	struct notifier_block nb;
+	u8 original_index;
+};
+
+static int mt8173_mfg_mux_notifier_cb(struct notifier_block *nb,
+				      unsigned long event, void *_data)
+{
+	struct mt8173_mfg_mux_nb *mux_nb = container_of(nb, struct mt8173_mfg_mux_nb, nb);
+	struct clk_notifier_data *data = _data;
+	struct clk_hw *hw = __clk_get_hw(data->clk);
+	struct clk_composite *composite = to_clk_composite(hw);
+	struct clk_hw *mux_hw = composite->mux_hw;
+	int ret = 0;
+
+	__clk_hw_set_clk(mux_hw, hw);
+
+	switch (event) {
+	case PRE_RATE_CHANGE:
+		mux_nb->original_index = composite->mux_ops->get_parent(mux_hw);
+		ret = composite->mux_ops->set_parent(mux_hw, MFG_SEL_BYPASS_INDEX);
+		break;
+	case POST_RATE_CHANGE:
+	case ABORT_RATE_CHANGE:
+		ret = composite->mux_ops->set_parent(mux_hw, mux_nb->original_index);
+		break;
+	}
+
+	return notifier_from_errno(ret);
+}
+
+static int clk_mt8173_reg_mfg_mux_notifier(struct device *dev, struct clk *clk)
+{
+	struct mt8173_mfg_mux_nb *mux_nb;
+
+	mux_nb = devm_kzalloc(dev, sizeof(*mux_nb), GFP_KERNEL);
+	if (!mux_nb)
+		return -ENOMEM;
+
+	mux_nb->nb.notifier_call = mt8173_mfg_mux_notifier_cb;
+
+	return devm_clk_notifier_register(dev, clk, &mux_nb->nb);
+}
+
 static const struct mtk_clk_desc topck_desc = {
 	.fixed_clks = fixed_clks,
 	.num_fixed_clks = ARRAY_SIZE(fixed_clks),
@@ -632,6 +686,8 @@ static const struct mtk_clk_desc topck_desc = {
 	.composite_clks = top_muxes,
 	.num_composite_clks = ARRAY_SIZE(top_muxes),
 	.clk_lock = &mt8173_top_clk_lock,
+	.clk_notifier_func = clk_mt8173_reg_mfg_mux_notifier,
+	.mfg_clk_idx = CLK_TOP_MFG_SEL,
 };
 
 static const struct of_device_id of_match_clk_mt8173_topckgen[] = {
