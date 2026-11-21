@@ -450,13 +450,6 @@
 	};
 };
 
-/* Kernel power-off above the 85 C control point, well below the SoC's 115 C
- * (no hardware thermal reset on this kernel).
- */
-&cpu_crit {
-	temperature = <95000>;
-};
-
 /* I2C2: Accelerometer (MSA300 @ 0x26) + Gyro (MPU6050 @ 0x69) */
 &i2c2 {
 	clock-frequency = <400000>;
