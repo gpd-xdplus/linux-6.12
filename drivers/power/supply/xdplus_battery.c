@@ -75,6 +75,7 @@ struct xdplus_battery {
 	int chr_type;
 	bool chrdet;
 	int ichg_ua;			/* charge current to restore */
+	const struct mt_battery_charging_custom_data *chg_data;
 	bool chg_off;
 	bool started;
 };
@@ -368,9 +369,9 @@ static int xdplus_state_show(struct seq_file *m, void *unused)
 	seq_printf(m, "boot hw_ocv %d hw_soc %d sw_soc %d rtc_soc %d rtc_now %d resets %d\n",
 		   st->g_hw_ocv_debug, st->g_hw_soc_debug, st->g_sw_soc_debug,
 		   st->g_rtc_soc_debug, st->rtc_spare, st->reset_count);
-	seq_printf(m, "status %d charger_exist %d bat_full %d charging_state 0x%x\n",
+	seq_printf(m, "status %d charger_exist %d bat_full %d charging_state 0x%x temp_c %d\n",
 		   st->BAT_STATUS, st->BMT_status.charger_exist, st->BMT_status.bat_full,
-		   st->BMT_status.bat_charging_state);
+		   st->BMT_status.bat_charging_state, st->BMT_status.temperature);
 	kfree(st);
 	return 0;
 }
@@ -438,12 +439,15 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 {
 	struct xdplus_battery *bat = power_supply_get_drvdata(psy);
 	struct mtkfg_state *st;
-	int cap;
+	int cap, ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_HEALTH:
-	case POWER_SUPPLY_PROP_TEMP:
-		return power_supply_get_property(bat->charger, psp, val);
+		/* The charger's own health first; temperature from the battery's NTC. */
+		ret = power_supply_get_property(bat->charger, psp, val);
+		if (ret || val->intval != POWER_SUPPLY_HEALTH_GOOD)
+			return ret;
+		break;
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = 1;
 		return 0;
@@ -473,6 +477,17 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CAPACITY:
 		val->intval = cap;
+		break;
+	case POWER_SUPPLY_PROP_TEMP:
+		/* The gauge's NTC reading; the charger's TS input has no thermistor. */
+		val->intval = st->BMT_status.temperature * 10;
+		break;
+	case POWER_SUPPLY_PROP_HEALTH:
+		/* The vendor's charge limits, the ones its charging state machine applies. */
+		if (st->BMT_status.temperature >= bat->chg_data->max_charge_temperature)
+			val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
+		else if (st->BMT_status.temperature < bat->chg_data->min_charge_temperature)
+			val->intval = POWER_SUPPLY_HEALTH_COLD;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		val->intval = st->BMT_status.bat_vol * 1000;
@@ -777,6 +792,7 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	/* The first pass sets the level, so nothing reads -1 as empty. */
 	xdplus_hal.ctx = bat;
 	mtkfg_p1v1_data(&meter, &charging);
+	bat->chg_data = charging;
 	scoped_guard(mutex, &bat->lock) {
 		mtkfg_set_observer(xdplus_observer, bat);
 		mtkfg_probe(&xdplus_hal, meter, charging);
