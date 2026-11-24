@@ -1274,6 +1274,11 @@ static bool xd_panel_debug;
 module_param(xd_panel_debug, bool, 0644);
 MODULE_PARM_DESC(xd_panel_debug, "Log XD+ panel state readbacks at power-up");
 
+/* Off in charger mode, where a blank panel does not mean a sleeping system. */
+static bool indicator_when_off = true;
+module_param(indicator_when_off, bool, 0644);
+MODULE_PARM_DESC(indicator_when_off, "Light the indicator GPIO while the panel is off");
+
 static void ili9881c_xd_pm(struct ili9881c *ctx, const char *when)
 {
 	u8 mode = 0xee;
@@ -1433,7 +1438,7 @@ static int ili9881c_unprepare(struct drm_panel *panel)
 {
 	struct ili9881c *ctx = panel_to_ili9881c(panel);
 
-	gpiod_set_value_cansleep(ctx->indicator, 1);
+	gpiod_set_value_cansleep(ctx->indicator, indicator_when_off);
 	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	regulator_disable(ctx->power);
 	gpiod_set_value_cansleep(ctx->reset, 1);
