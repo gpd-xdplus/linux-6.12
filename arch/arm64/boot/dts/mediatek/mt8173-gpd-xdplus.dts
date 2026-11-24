@@ -359,7 +359,7 @@
 };
 
 &{/soc} {
-	/* MCUCFG (CA15L_MISCDBG) is not in mt8173.dtsi; mt-boot needs it. */
+	/* MCUCFG is not in mt8173.dtsi; the DCM driver needs it. */
 	mcucfg: syscon@10200000 {
 		compatible = "mediatek,mt8173-mcucfg", "syscon";
 		reg = <0 0x10200000 0 0x1000>;
@@ -724,7 +724,7 @@
 	status = "okay";
 };
 
-/* DSI0: panel (720x1280 DSI, HX8392a) */
+/* DSI0: panel (720x1280 DSI, ILI9881C) */
 &dsi0 {
 	status = "okay";
 	#address-cells = <1>;
