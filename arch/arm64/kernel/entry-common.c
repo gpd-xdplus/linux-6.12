@@ -568,6 +568,7 @@ static void noinstr el1_fpac(struct pt_regs *regs, unsigned long esr)
 	exit_to_kernel_mode(regs);
 }
 
+#ifdef CONFIG_XD612_WITNESS
 /* Per-CPU witness of the last EL1 synchronous exception and SError, in the
  * heartbeat page (0x44541000 + 0x600 / + 0x800): a CPU that dies in a fault
  * leaves its ESR/ELR/FAR behind for the DA peek. */
@@ -597,6 +598,9 @@ static __always_inline void xd_exc_note(struct xd_exc __iomem *base, struct pt_r
 	writeq(regs->sp, &w->sp);
 	writeq(readq(&w->count) + 1, &w->count);
 }
+#else
+#define xd_exc_note(base, regs, esr) do { } while (0)
+#endif
 
 asmlinkage void noinstr el1h_64_sync_handler(struct pt_regs *regs)
 {

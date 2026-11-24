@@ -18,6 +18,7 @@
 #define XD_HB_DSI_IRQ	9
 
 /* Set by "xd612_witness=1" on the command line; every witness is inert without it. */
+#ifdef CONFIG_XD612_WITNESS
 extern bool xd612_witness;
 
 void xd_hb_mark(unsigned int site, unsigned long arg);
@@ -25,5 +26,13 @@ void xd_hb_ipi(void);
 void xd_hb_pd(const char *name, u32 ev);
 void xd_hb_probe(const char *name, u32 ev, int ret);
 void xd_hb_sysirq(u32 idx, u32 want, u32 got);
+#else
+#define xd612_witness false
+static inline void xd_hb_mark(unsigned int site, unsigned long arg) { }
+static inline void xd_hb_ipi(void) { }
+static inline void xd_hb_pd(const char *name, u32 ev) { }
+static inline void xd_hb_probe(const char *name, u32 ev, int ret) { }
+static inline void xd_hb_sysirq(u32 idx, u32 want, u32 got) { }
+#endif
 
 #endif

@@ -304,6 +304,7 @@ int driver_deferred_probe_check_state(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(driver_deferred_probe_check_state);
 
+#ifdef CONFIG_XD612_WITNESS
 /* XDDEFER: driverless platform devices at the timeout and their waits. */
 struct xd_defer_ctx { void __iomem *w; size_t o; };
 static void xd_defer_put(struct xd_defer_ctx *c, const char *t)
@@ -338,11 +339,13 @@ static int xd_defer_dev(struct device *dev, void *data)
 	xd_defer_put(c, "\n");
 	return 0;
 }
+#endif
 
 static void deferred_probe_timeout_work_func(struct work_struct *work)
 {
 	struct device_private *p;
 
+#ifdef CONFIG_XD612_WITNESS
 	/*
 	 * XDDEFER: every platform device still without a driver when the
 	 * timeout fires, with its device-link and fwnode-link suppliers, into
@@ -357,6 +360,7 @@ static void deferred_probe_timeout_work_func(struct work_struct *work)
 		if (c.w)
 			iounmap(c.w);
 	}
+#endif
 
 	fw_devlink_drivers_done();
 
