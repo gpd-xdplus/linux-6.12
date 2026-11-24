@@ -1581,6 +1581,7 @@ static int mt6391_headset_speaker_amp_set(struct snd_kcontrol *kcontrol,
 		mt6391_ana_clk_off(codec_data);
 	}
 
+	mutex_unlock(&codec_data->ctrl_mutex);
 	return 0;
 }
 
