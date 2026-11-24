@@ -385,7 +385,7 @@ static s32 fgauge_get_Q_max_high_current(s16 temperature)
 	return ret_Q_max;
 }
 
-/* The vendor computes the NTC temperature and then returns 25 regardless. */
+/* The vendor returned 25 regardless; this board's NTC works. */
 static int BattVoltToTemp(int dwVolt)
 {
 	s64 TRes_temp;
@@ -400,21 +400,20 @@ static int BattVoltToTemp(int dwVolt)
 	critical_low_v = critical_low_v /
 	       (batt_temp_table[0].TemperatureR + p_bat_meter_data->rbat_pull_up_volt);
 
-	if (dwVolt >= critical_low_v)
-		TRes_temp = batt_temp_table[0].TemperatureR;
-	else {
-		TRes_temp = (p_bat_meter_data->rbat_pull_up_r * (s64) dwVolt);
-		TRes_temp = TRes_temp / (p_bat_meter_data->rbat_pull_up_volt - dwVolt);
-	}
+	/* Open or shorted NTC: a fixed 25, as the vendor reported. */
+	if (dwVolt >= critical_low_v || dwVolt <= 0)
+		return 25;
+
+	TRes_temp = (p_bat_meter_data->rbat_pull_up_r * (s64) dwVolt);
+	TRes_temp = TRes_temp / (p_bat_meter_data->rbat_pull_up_volt - dwVolt);
 
 	TRes = (TRes_temp * p_bat_meter_data->rbat_pull_down_r);
 	TRes = TRes / mtkfg_llabs(p_bat_meter_data->rbat_pull_down_r - TRes_temp);
 
 	/* convert register to temperature */
 	sBaTTMP = BattThermistorConverTemp((int)TRes);
-	(void)sBaTTMP;
 
-	return 25;
+	return sBaTTMP;
 }
 
 static int force_get_tbat(void)
