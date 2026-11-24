@@ -168,14 +168,23 @@ static void xdplus_rtc_write_trigger(void *ctx)
 				 !(busy & XDPLUS_RTC_BBPU_CBUSY), 100, 10000);
 }
 
-/* VBUS present, as the vendor read it: true in Hi-Z with the cable in. */
+/*
+ * VBUS present, as the vendor read it (true in Hi-Z with the cable in), unless
+ * it is our own OTG boost: the charger then reports no power-good input.
+ */
 static bool xdplus_chr_detect(void *ctx)
 {
 	struct xdplus_battery *bat = ctx;
+	union power_supply_propval v;
 	unsigned int val = 0;
 
 	regmap_read(bat->pmic, MT6397_CHR_CON0, &val);
-	return val & RGS_CHRDET;
+	if (!(val & RGS_CHRDET))
+		return false;
+	if (bat->charger &&
+	    !power_supply_get_property(bat->charger, POWER_SUPPLY_PROP_ONLINE, &v))
+		return v.intval;
+	return true;
 }
 
 static bool xdplus_chr_charging_done(void *ctx)
