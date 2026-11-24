@@ -155,11 +155,7 @@ enum mt6391_adc_frequency {
 };
 
 enum mt6391_soc_enum_type {
-	ENUM_AUDIO_AMP = 0,
-	ENUM_VOICE_AMP,
-	ENUM_SPK_AMP,
-	ENUM_HS_SPK_AMP,
-	ENUM_HEADSETL_GAIN,
+	ENUM_HEADSETL_GAIN = 0,
 	ENUM_HEADSETR_GAIN,
 	ENUM_HANDSET_GAIN,
 	ENUM_SPKL_GAIN,
@@ -167,11 +163,6 @@ enum mt6391_soc_enum_type {
 	ENUM_SPK_SEL,
 	ENUM_SPK_OC_FLAG,
 	ENUM_DAC_SCK,
-	ENUM_DMIC_SWITCH,
-	ENUM_ADC1_SWITCH,
-	ENUM_ADC2_SWITCH,
-	ENUM_PREAMP1_MUX,
-	ENUM_PREAMP2_MUX,
 	ENUM_PREAMP1_GAIN,
 	ENUM_PREAMP2_GAIN,
 	ENUM_LOOPBACK_SEL,
@@ -1288,32 +1279,6 @@ static void mt6391_turn_off_headset_speaker_amp(struct mt6391_priv *codec_data)
 	pr_debug("%s done\n", __func__);
 }
 
-static void mt6391_check_and_turn_off_all_amps(struct mt6391_priv *codec_data)
-{
-	if (codec_data->device_power[MT6391_DEV_OUT_EARPIECEL]) {
-		mt6391_turn_off_voice_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_EARPIECEL] = false;
-	}
-
-	if (codec_data->device_power[MT6391_DEV_OUT_SPEAKERL]) {
-		mt6391_turn_off_speaker_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_SPEAKERL] = false;
-	}
-
-	if (codec_data->device_power[MT6391_DEV_OUT_HEADSETL]) {
-		mt6391_turn_off_headphone_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_HEADSETL] = false;
-	}
-
-	if (codec_data->device_power[MT6391_DEV_OUT_SPEAKER_HEADSET_L]) {
-		mt6391_turn_off_headset_speaker_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_SPEAKER_HEADSET_L] = false;
-	}
-}
 
 static void mt6391_turn_on_dmic(struct mt6391_priv *codec_data)
 {
@@ -1416,174 +1381,13 @@ static void mt6391_turn_off_adc(struct mt6391_priv *codec_data, int adc_type)
 
 
 /* snd kcontrol implementation */
-static int mt6391_audio_amp_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
 
-	ucontrol->value.integer.value[0] =
-	    codec_data->device_power[MT6391_DEV_OUT_HEADSETL] ? 1 : 0;
-	return 0;
-}
 
-static int mt6391_audio_amp_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
 
-	mutex_lock(&codec_data->ctrl_mutex);
 
-	WISKY_PRINTK("%s %ld\n ", __func__, ucontrol->value.integer.value[0]);
 
-	if (ucontrol->value.integer.value[0] &&
-	    !codec_data->device_power[MT6391_DEV_OUT_HEADSETL]) {
-		mt6391_check_and_turn_off_all_amps(codec_data);
-		mt6391_ana_clk_on(codec_data);
-		mt6391_turn_on_headphone_amp(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_HEADSETL] = true;
-	} else if (!ucontrol->value.integer.value[0] &&
-		   codec_data->device_power[MT6391_DEV_OUT_HEADSETL]) {
-		codec_data->device_power[MT6391_DEV_OUT_HEADSETL] = false;
-		mt6391_turn_off_headphone_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-	}
 
-	mutex_unlock(&codec_data->ctrl_mutex);
-	return 0;
-}
 
-static int mt6391_voice_amp_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-	WISKY_PRINTK("%s\n",__func__);
-
-	ucontrol->value.integer.value[0] =
-	    codec_data->device_power[MT6391_DEV_OUT_EARPIECEL] ? 1 : 0;
-	return 0;
-}
-
-static int mt6391_voice_amp_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	mutex_lock(&codec_data->ctrl_mutex);
-
-	pr_debug("%s %ld\n ", __func__, ucontrol->value.integer.value[0]);
-
-	if (ucontrol->value.integer.value[0] &&
-	    !codec_data->device_power[MT6391_DEV_OUT_EARPIECEL]) {
-		mt6391_check_and_turn_off_all_amps(codec_data);
-		mt6391_ana_clk_on(codec_data);
-		mt6391_turn_on_voice_amp(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_EARPIECEL] = true;
-	} else if (!ucontrol->value.integer.value[0] &&
-		   codec_data->device_power[MT6391_DEV_OUT_EARPIECEL]) {
-		codec_data->device_power[MT6391_DEV_OUT_EARPIECEL] = false;
-		mt6391_turn_off_voice_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-	}
-
-	mutex_unlock(&codec_data->ctrl_mutex);
-	return 0;
-}
-
-static int mt6391_speaker_amp_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] =
-	    codec_data->device_power[MT6391_DEV_OUT_SPEAKERL] ? 1 : 0;
-	return 0;
-}
-
-static int mt6391_speaker_amp_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-	
-	mutex_lock(&codec_data->ctrl_mutex);
-
-	 WISKY_PRINTK("%s %ld\n ", __func__, ucontrol->value.integer.value[0]);
-	
-
-	if (ucontrol->value.integer.value[0] &&
-	    !codec_data->device_power[MT6391_DEV_OUT_SPEAKERL]) {
-		mt6391_check_and_turn_off_all_amps(codec_data);
-		mt6391_ana_clk_on(codec_data);
-		/* The board's speaker hangs off the headphone amp and an
-		 * external PA, so the codec's own speaker amp stays off.
-		 */
-		mt6391_turn_on_headphone_amp(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_SPEAKERL] = true;
-		gpiod_set_value_cansleep(codec_data->extspkamp, 1);
-	} else if (!ucontrol->value.integer.value[0] &&
-		   codec_data->device_power[MT6391_DEV_OUT_SPEAKERL]) {
-		codec_data->device_power[MT6391_DEV_OUT_SPEAKERL] = false;
-		gpiod_set_value_cansleep(codec_data->extspkamp, 0);
-		mt6391_turn_off_headphone_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-	}
-
-	mutex_unlock(&codec_data->ctrl_mutex);
-	return 0;
-}
-
-static int mt6391_headset_speaker_amp_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-	WISKY_PRINTK("%s\n",__func__);
-
-	ucontrol->value.integer.value[0] =
-	    codec_data->device_power[MT6391_DEV_OUT_SPEAKER_HEADSET_L] ? 1 : 0;
-	return 0;
-}
-
-static int mt6391_headset_speaker_amp_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	mutex_lock(&codec_data->ctrl_mutex);
-
-	pr_debug("%s %ld\n ", __func__, ucontrol->value.integer.value[0]);
-
-	if (ucontrol->value.integer.value[0] &&
-	    !codec_data->device_power[MT6391_DEV_OUT_SPEAKER_HEADSET_L]) {
-		mt6391_check_and_turn_off_all_amps(codec_data);
-		mt6391_ana_clk_on(codec_data);
-		mt6391_turn_on_headset_speaker_amp(codec_data);
-		codec_data->device_power[MT6391_DEV_OUT_SPEAKER_HEADSET_L] = true;
-		/* The PA latches its gain mode from this strobe on the enable
-		 * line; without it the part comes up in the wrong mode.
-		 */
-		gpiod_set_value_cansleep(codec_data->extspkamp, 1);
-		udelay(2);
-		gpiod_set_value_cansleep(codec_data->extspkamp, 0);
-		udelay(2);
-		gpiod_set_value_cansleep(codec_data->extspkamp, 1);
-	} else if (!ucontrol->value.integer.value[0] &&
-		   codec_data->device_power[MT6391_DEV_OUT_SPEAKER_HEADSET_L]) {
-		codec_data->device_power[MT6391_DEV_OUT_SPEAKER_HEADSET_L] = false;
-		gpiod_set_value_cansleep(codec_data->extspkamp, 0);
-		mt6391_turn_off_headset_speaker_amp(codec_data);
-		mt6391_ana_clk_off(codec_data);
-	}
-
-	mutex_unlock(&codec_data->ctrl_mutex);
-	return 0;
-}
 
 static int mt6391_headset_pgal_get(struct snd_kcontrol *kcontrol,
 			struct snd_ctl_elem_value *ucontrol)
@@ -1801,177 +1605,15 @@ static int mt6391_dac_newif_sck_set(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-static int mt6391_dmic_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
 
-	ucontrol->value.integer.value[0] =
-	    codec_data->device_power[MT6391_DEV_IN_DIGITAL_MIC] ? 1 : 0;
-	return 0;
-}
 
-static int mt6391_dmic_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
 
-	pr_debug("%s\n", __func__);
-	if (ucontrol->value.integer.value[0] &&
-	    !codec_data->device_power[MT6391_DEV_IN_DIGITAL_MIC]) {
-		mt6391_ana_clk_on(codec_data);
-		mt6391_turn_on_dmic(codec_data);
-		codec_data->device_power[MT6391_DEV_IN_DIGITAL_MIC] = true;
-	} else if (!ucontrol->value.integer.value[0] &&
-		   codec_data->device_power[MT6391_DEV_IN_DIGITAL_MIC]) {
-		codec_data->device_power[MT6391_DEV_IN_DIGITAL_MIC] = false;
-		mt6391_turn_off_dmic(codec_data);
-		mt6391_ana_clk_off(codec_data);
-	}
-	return 0;
-}
 
-static int mt6391_adc1_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
 
-	ucontrol->value.integer.value[0] =
-	    codec_data->device_power[MT6391_DEV_IN_ADC1] ? 1 : 0;
-	return 0;
-}
 
-static int mt6391_adc1_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
 
-	pr_debug("%s\n", __func__);
-	if (ucontrol->value.integer.value[0]
-	    && !codec_data->device_power[MT6391_DEV_IN_ADC1]) {
-		mt6391_ana_clk_on(codec_data);
-		mt6391_turn_on_adc(codec_data, MT6391_DEV_IN_ADC1);
-		codec_data->device_power[MT6391_DEV_IN_ADC1] = true;
-	} else if (!ucontrol->value.integer.value[0] &&
-		   codec_data->device_power[MT6391_DEV_IN_ADC1]) {
-		codec_data->device_power[MT6391_DEV_IN_ADC1] = false;
-		mt6391_turn_off_adc(codec_data, MT6391_DEV_IN_ADC1);
-		mt6391_ana_clk_off(codec_data);
-	}
-	return 0;
-}
 
-static int mt6391_adc2_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
 
-	ucontrol->value.integer.value[0] =
-	    codec_data->device_power[MT6391_DEV_IN_ADC2] ? 1 : 0;
-	return 0;
-}
-
-static int mt6391_adc2_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	pr_debug("%s\n", __func__);
-	if (ucontrol->value.integer.value[0]
-	    && !codec_data->device_power[MT6391_DEV_IN_ADC2]) {
-		mt6391_ana_clk_on(codec_data);
-		mt6391_turn_on_adc(codec_data, MT6391_DEV_IN_ADC2);
-		codec_data->device_power[MT6391_DEV_IN_ADC2] = true;
-	} else if (!ucontrol->value.integer.value[0] &&
-		   codec_data->device_power[MT6391_DEV_IN_ADC2]) {
-		codec_data->device_power[MT6391_DEV_IN_ADC2] = false;
-		mt6391_turn_off_adc(codec_data, MT6391_DEV_IN_ADC2);
-		mt6391_ana_clk_off(codec_data);
-	}
-	return 0;
-}
-
-static int mt6391_preamp1_mux_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = codec_data->device_mux[MT6391_MUX_IN_PREAMP_1];
-	return 0;
-}
-
-static int mt6391_preamp1_mux_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	pr_debug("%s\n", __func__);
-
-	if (ucontrol->value.enumerated.item[0] > e->items) {
-		pr_err("%s out of bound\n", __func__);
-		return -EINVAL;
-	}
-
-	if (ucontrol->value.integer.value[0] == 1)
-		mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_L, MT6391_MUX_IN_MIC1);
-	else if (ucontrol->value.integer.value[0] == 2)
-		mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_L, MT6391_MUX_IN_MIC2);
-	else if (ucontrol->value.integer.value[0] == 3)
-		mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_L, MT6391_MUX_IN_MIC3);
-	else if (ucontrol->value.integer.value[0] != 0)
-		pr_warn("%s unexpected value %ld", __func__, ucontrol->value.integer.value[0]);
-
-	pr_debug("%s done\n", __func__);
-	codec_data->device_mux[MT6391_MUX_IN_PREAMP_1] = ucontrol->value.integer.value[0];
-	return 0;
-}
-
-static int mt6391_preamp2_mux_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = codec_data->device_mux[MT6391_MUX_IN_PREAMP_2];
-	return 0;
-}
-
-static int mt6391_preamp2_mux_set(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
-	struct soc_enum *e = (struct soc_enum *)kcontrol->private_value;
-	struct mt6391_priv *codec_data = snd_soc_component_get_drvdata(component);
-
-	pr_debug("%s\n", __func__);
-
-	if (ucontrol->value.enumerated.item[0] > e->items) {
-		pr_err("%s out of bound\n", __func__);
-		return -EINVAL;
-	}
-
-	if (ucontrol->value.integer.value[0] == 1)
-		mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_R, MT6391_MUX_IN_MIC1);
-	else if (ucontrol->value.integer.value[0] == 2)
-		mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_R, MT6391_MUX_IN_MIC2);
-	else if (ucontrol->value.integer.value[0] == 3)
-		mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_R, MT6391_MUX_IN_MIC3);
-	else if (ucontrol->value.integer.value[0] != 0)
-		pr_warn("%s unexpected value %ld", __func__, ucontrol->value.integer.value[0]);
-
-	pr_debug("%s done\n", __func__);
-	codec_data->device_mux[MT6391_MUX_IN_PREAMP_2] = ucontrol->value.integer.value[0];
-	return 0;
-}
 
 static int mt6391_preamp1_gain_get(struct snd_kcontrol *kcontrol,
 			struct snd_ctl_elem_value *ucontrol)
@@ -2337,7 +1979,6 @@ static int mt6391_adc_freq_set(struct snd_kcontrol *kcontrol,
 
 
 /* snd kcontrol function definition */
-static const char *const mt6391_amp_func[] = { "Off", "On" };
 
 static const char *const mt6391_headset_gain[] = {
 	"8Db", "7Db", "6Db", "5Db", "4Db", "3Db", "2Db", "1Db", "0Db", "-1Db",
@@ -2360,11 +2001,8 @@ static const char *const mt6391_speaker_oc_func[] = { "NoOverCurrent", "OverCurr
 
 static const char *const mt6391_dac_newif_sck_func[] = { "NotInverse", "Inverse" };
 
-static const char *const mt6391_dmic_func[] = { "Off", "On" };
 
-static const char *const mt6391_adc_func[] = { "Off", "On" };
 
-static const char *const mt6391_preamp_mux_func[] = { "OPEN", "AIN1", "AIN2", "AIN3" };
 
 static const char *const mt6391_preamp_gain[] = { "2Db", "8Db", "14Db", "20Db", "26Db", "32Db" };
 
@@ -2404,14 +2042,6 @@ static const char *const mt6391_adc_freq_func[] = {
 /* soc_enum list */
 static const struct soc_enum mt6391_soc_enums[] = {
 	/* downlink */
-	[ENUM_AUDIO_AMP] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_amp_func),
-				mt6391_amp_func),
-	[ENUM_VOICE_AMP] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_amp_func),
-				mt6391_amp_func),
-	[ENUM_SPK_AMP] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_amp_func),
-				mt6391_amp_func),
-	[ENUM_HS_SPK_AMP] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_amp_func),
-				mt6391_amp_func),
 	[ENUM_HEADSETL_GAIN] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_headset_gain),
 				mt6391_headset_gain),
 	[ENUM_HEADSETR_GAIN] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_headset_gain),
@@ -2429,16 +2059,6 @@ static const struct soc_enum mt6391_soc_enums[] = {
 	[ENUM_DAC_SCK] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_dac_newif_sck_func),
 				mt6391_dac_newif_sck_func),
 	/* uplink */
-	[ENUM_DMIC_SWITCH] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_dmic_func),
-				mt6391_dmic_func),
-	[ENUM_ADC1_SWITCH] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_adc_func),
-				mt6391_adc_func),
-	[ENUM_ADC2_SWITCH] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_adc_func),
-				mt6391_adc_func),
-	[ENUM_PREAMP1_MUX] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_preamp_mux_func),
-				mt6391_preamp_mux_func),
-	[ENUM_PREAMP2_MUX] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_preamp_mux_func),
-				mt6391_preamp_mux_func),
 	[ENUM_PREAMP1_GAIN] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_preamp_gain),
 				mt6391_preamp_gain),
 	[ENUM_PREAMP2_GAIN] = SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(mt6391_preamp_gain),
@@ -2457,14 +2077,6 @@ static const struct soc_enum mt6391_soc_enums[] = {
 };
 
 static const struct snd_kcontrol_new mt6391_dl_codec_controls[] = {
-	SOC_ENUM_EXT("Audio_Amp_Switch", mt6391_soc_enums[ENUM_AUDIO_AMP],
-		mt6391_audio_amp_get, mt6391_audio_amp_set),
-	SOC_ENUM_EXT("Voice_Amp_Switch", mt6391_soc_enums[ENUM_VOICE_AMP],
-		mt6391_voice_amp_get, mt6391_voice_amp_set),
-	SOC_ENUM_EXT("Speaker_Amp_Switch", mt6391_soc_enums[ENUM_SPK_AMP],
-		mt6391_speaker_amp_get, mt6391_speaker_amp_set),
-	SOC_ENUM_EXT("Headset_Speaker_Amp_Switch", mt6391_soc_enums[ENUM_HS_SPK_AMP],
-		mt6391_headset_speaker_amp_get, mt6391_headset_speaker_amp_set),
 	SOC_ENUM_EXT("Headset_PGAL_GAIN", mt6391_soc_enums[ENUM_HEADSETL_GAIN],
 		mt6391_headset_pgal_get, mt6391_headset_pgal_set),
 	SOC_ENUM_EXT("Headset_PGAR_GAIN", mt6391_soc_enums[ENUM_HEADSETR_GAIN],
@@ -2484,16 +2096,6 @@ static const struct snd_kcontrol_new mt6391_dl_codec_controls[] = {
 };
 
 static const struct snd_kcontrol_new mt6391_ul_codec_controls[] = {
-	SOC_ENUM_EXT("Audio_Digital_Mic_Switch", mt6391_soc_enums[ENUM_DMIC_SWITCH],
-		mt6391_dmic_get, mt6391_dmic_set),
-	SOC_ENUM_EXT("Audio_ADC_1_Switch", mt6391_soc_enums[ENUM_ADC1_SWITCH],
-		mt6391_adc1_get, mt6391_adc1_set),
-	SOC_ENUM_EXT("Audio_ADC_2_Switch", mt6391_soc_enums[ENUM_ADC2_SWITCH],
-		mt6391_adc2_get, mt6391_adc2_set),
-	SOC_ENUM_EXT("Audio_Preamp1_Switch", mt6391_soc_enums[ENUM_PREAMP1_MUX],
-		mt6391_preamp1_mux_get, mt6391_preamp1_mux_set),
-	SOC_ENUM_EXT("Audio_Preamp2_Switch", mt6391_soc_enums[ENUM_PREAMP2_MUX],
-		mt6391_preamp2_mux_get, mt6391_preamp2_mux_set),
 	SOC_ENUM_EXT("Audio_PGA1_Setting", mt6391_soc_enums[ENUM_PREAMP1_GAIN],
 		mt6391_preamp1_gain_get, mt6391_preamp1_gain_set),
 	SOC_ENUM_EXT("Audio_PGA2_Setting", mt6391_soc_enums[ENUM_PREAMP2_GAIN],
@@ -2717,27 +2319,191 @@ static int mt6391_codec_trigger(struct snd_pcm_substream *substream, int command
 	return 0;
 }
 
+static struct mt6391_priv *mt6391_widget_priv(struct snd_soc_dapm_widget *w)
+{
+	return snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+}
+
+static int mt6391_ana_clk_event(struct snd_soc_dapm_widget *w,
+				struct snd_kcontrol *kcontrol, int event)
+{
+	struct mt6391_priv *codec_data = mt6391_widget_priv(w);
+
+	if (SND_SOC_DAPM_EVENT_ON(event))
+		mt6391_ana_clk_on(codec_data);
+	else
+		mt6391_ana_clk_off(codec_data);
+	return 0;
+}
+
+/* The PA latches its gain mode from this strobe on the enable line. */
+static void mt6391_extspkamp_on(struct mt6391_priv *codec_data, bool strobe)
+{
+	gpiod_set_value_cansleep(codec_data->extspkamp, 1);
+	if (!strobe)
+		return;
+	udelay(2);
+	gpiod_set_value_cansleep(codec_data->extspkamp, 0);
+	udelay(2);
+	gpiod_set_value_cansleep(codec_data->extspkamp, 1);
+}
+
 /*
- * The amps and muxes are driven by the ext controls above, but DAPM still
- * needs endpoints: without a sink the AFE's path to this codec never powers
- * up and its AUTODISABLE interconnect switches are never written.
+ * One analog output chain, four modes. The board's speaker hangs off the
+ * headphone amp and an external PA, so the codec's own speaker amp stays off.
  */
+static int mt6391_amp_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct mt6391_priv *codec_data = mt6391_widget_priv(w);
+	enum mt6391_device_type dev = w->shift;
+	bool on = SND_SOC_DAPM_EVENT_ON(event);
+
+	mutex_lock(&codec_data->ctrl_mutex);
+	if (!on) {
+		codec_data->device_power[dev] = false;
+		if (dev == MT6391_DEV_OUT_SPEAKERL || dev == MT6391_DEV_OUT_SPEAKER_HEADSET_L)
+			gpiod_set_value_cansleep(codec_data->extspkamp, 0);
+	}
+	switch (dev) {
+	case MT6391_DEV_OUT_HEADSETL:
+	case MT6391_DEV_OUT_SPEAKERL:
+		if (on)
+			mt6391_turn_on_headphone_amp(codec_data);
+		else
+			mt6391_turn_off_headphone_amp(codec_data);
+		break;
+	case MT6391_DEV_OUT_SPEAKER_HEADSET_L:
+		if (on)
+			mt6391_turn_on_headset_speaker_amp(codec_data);
+		else
+			mt6391_turn_off_headset_speaker_amp(codec_data);
+		break;
+	case MT6391_DEV_OUT_EARPIECEL:
+		if (on)
+			mt6391_turn_on_voice_amp(codec_data);
+		else
+			mt6391_turn_off_voice_amp(codec_data);
+		break;
+	default:
+		break;
+	}
+	if (on) {
+		codec_data->device_power[dev] = true;
+		if (dev == MT6391_DEV_OUT_SPEAKERL)
+			mt6391_extspkamp_on(codec_data, false);
+		else if (dev == MT6391_DEV_OUT_SPEAKER_HEADSET_L)
+			mt6391_extspkamp_on(codec_data, true);
+	}
+	mutex_unlock(&codec_data->ctrl_mutex);
+	return 0;
+}
+
+static int mt6391_adc_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct mt6391_priv *codec_data = mt6391_widget_priv(w);
+	enum mt6391_device_type dev = w->shift;
+
+	mutex_lock(&codec_data->ctrl_mutex);
+	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		if (dev == MT6391_DEV_IN_DIGITAL_MIC)
+			mt6391_turn_on_dmic(codec_data);
+		else
+			mt6391_turn_on_adc(codec_data, dev);
+		codec_data->device_power[dev] = true;
+	} else {
+		codec_data->device_power[dev] = false;
+		if (dev == MT6391_DEV_IN_DIGITAL_MIC)
+			mt6391_turn_off_dmic(codec_data);
+		else
+			mt6391_turn_off_adc(codec_data, dev);
+	}
+	mutex_unlock(&codec_data->ctrl_mutex);
+	return 0;
+}
+
+static const char *const mt6391_out_sel_text[] = {
+	"Off", "Headphone", "Speaker", "Headphone and Speaker", "Earpiece",
+};
+static SOC_ENUM_SINGLE_VIRT_DECL(mt6391_out_sel_enum, mt6391_out_sel_text);
+static const struct snd_kcontrol_new mt6391_out_sel =
+	SOC_DAPM_ENUM("Output Select", mt6391_out_sel_enum);
+
+static const char *const mt6391_preamp_text[] = { "None", "AIN1", "AIN2", "AIN3" };
+static SOC_ENUM_SINGLE_DECL(mt6391_preamp1_enum, MT6397_AUDPREAMP_CON0, 2, mt6391_preamp_text);
+static SOC_ENUM_SINGLE_DECL(mt6391_preamp2_enum, MT6397_AUDPREAMP_CON0, 5, mt6391_preamp_text);
+static const struct snd_kcontrol_new mt6391_preamp1_mux =
+	SOC_DAPM_ENUM("Preamp1 Mux", mt6391_preamp1_enum);
+static const struct snd_kcontrol_new mt6391_preamp2_mux =
+	SOC_DAPM_ENUM("Preamp2 Mux", mt6391_preamp2_enum);
+static const struct snd_kcontrol_new mt6391_dmic_switch =
+	SOC_DAPM_SINGLE_VIRT("Switch", 1);
+
+#define MT6391_AMP(wname, dev) \
+	SND_SOC_DAPM_OUT_DRV_E(wname, SND_SOC_NOPM, dev, 0, NULL, 0, mt6391_amp_event, \
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD)
+#define MT6391_ADC(wname, dev) \
+	SND_SOC_DAPM_ADC_E(wname, NULL, SND_SOC_NOPM, dev, 0, mt6391_adc_event, \
+			   SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD)
+
 static const struct snd_soc_dapm_widget mt6391_dapm_widgets[] = {
+	SND_SOC_DAPM_SUPPLY("Analog Clock", SND_SOC_NOPM, 0, 0, mt6391_ana_clk_event,
+			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+
+	SND_SOC_DAPM_DEMUX("Output Select", SND_SOC_NOPM, 0, 0, &mt6391_out_sel),
+	MT6391_AMP("HP Amp", MT6391_DEV_OUT_HEADSETL),
+	MT6391_AMP("SPK Amp", MT6391_DEV_OUT_SPEAKERL),
+	MT6391_AMP("HP SPK Amp", MT6391_DEV_OUT_SPEAKER_HEADSET_L),
+	MT6391_AMP("Voice Amp", MT6391_DEV_OUT_EARPIECEL),
 	SND_SOC_DAPM_OUTPUT("Speaker"),
 	SND_SOC_DAPM_OUTPUT("Headphone"),
 	SND_SOC_DAPM_OUTPUT("Earpiece"),
+
 	SND_SOC_DAPM_INPUT("AIN1"),
 	SND_SOC_DAPM_INPUT("AIN2"),
 	SND_SOC_DAPM_INPUT("AIN3"),
+	SND_SOC_DAPM_INPUT("DMIC"),
+	SND_SOC_DAPM_MUX("Preamp1 Mux", SND_SOC_NOPM, 0, 0, &mt6391_preamp1_mux),
+	SND_SOC_DAPM_MUX("Preamp2 Mux", SND_SOC_NOPM, 0, 0, &mt6391_preamp2_mux),
+	SND_SOC_DAPM_SWITCH("DMIC Capture", SND_SOC_NOPM, 0, 0, &mt6391_dmic_switch),
+	MT6391_ADC("ADC1", MT6391_DEV_IN_ADC1),
+	MT6391_ADC("ADC2", MT6391_DEV_IN_ADC2),
+	MT6391_ADC("DMIC ADC", MT6391_DEV_IN_DIGITAL_MIC),
 };
 
 static const struct snd_soc_dapm_route mt6391_dapm_routes[] = {
-	{"Speaker", NULL, "Playback"},
-	{"Headphone", NULL, "Playback"},
-	{"Earpiece", NULL, "Playback"},
-	{"Capture", NULL, "AIN1"},
-	{"Capture", NULL, "AIN2"},
-	{"Capture", NULL, "AIN3"},
+	{"Output Select", NULL, "Playback"},
+	{"HP Amp", "Headphone", "Output Select"},
+	{"SPK Amp", "Speaker", "Output Select"},
+	{"HP SPK Amp", "Headphone and Speaker", "Output Select"},
+	{"Voice Amp", "Earpiece", "Output Select"},
+	{"HP Amp", NULL, "Analog Clock"},
+	{"SPK Amp", NULL, "Analog Clock"},
+	{"HP SPK Amp", NULL, "Analog Clock"},
+	{"Voice Amp", NULL, "Analog Clock"},
+	{"Headphone", NULL, "HP Amp"},
+	{"Speaker", NULL, "SPK Amp"},
+	{"Headphone", NULL, "HP SPK Amp"},
+	{"Speaker", NULL, "HP SPK Amp"},
+	{"Earpiece", NULL, "Voice Amp"},
+
+	{"Preamp1 Mux", "AIN1", "AIN1"},
+	{"Preamp1 Mux", "AIN2", "AIN2"},
+	{"Preamp1 Mux", "AIN3", "AIN3"},
+	{"Preamp2 Mux", "AIN1", "AIN1"},
+	{"Preamp2 Mux", "AIN2", "AIN2"},
+	{"Preamp2 Mux", "AIN3", "AIN3"},
+	{"DMIC Capture", "Switch", "DMIC"},
+	{"ADC1", NULL, "Preamp1 Mux"},
+	{"ADC2", NULL, "Preamp2 Mux"},
+	{"DMIC ADC", NULL, "DMIC Capture"},
+	{"ADC1", NULL, "Analog Clock"},
+	{"ADC2", NULL, "Analog Clock"},
+	{"DMIC ADC", NULL, "Analog Clock"},
+	{"Capture", NULL, "ADC1"},
+	{"Capture", NULL, "ADC2"},
+	{"Capture", NULL, "DMIC ADC"},
 };
 
 static const struct snd_soc_dai_ops mt6391_aif1_dai_ops = {
@@ -2792,7 +2558,7 @@ static void mt6391_codec_init_reg(struct mt6391_priv *codec_data)
 	mt6391_set_reg(codec_data, MT6397_AFE_PMIC_NEWIF_CFG2, 1 << 15, 1 << 15);
 	/* default preamp mux */
 	mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_L, MT6391_MUX_IN_MIC1);
-	mt6391_set_mux(codec_data, MT6391_DEV_IN_PREAMP_R, MT6391_MUX_IN_MIC2);
+	mt6391_set_reg(codec_data, MT6397_AUDPREAMP_CON0, 0, 0x000000e0);
 }
 
 static int mt6391_codec_probe(struct snd_soc_component *component)
