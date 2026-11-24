@@ -1323,25 +1323,24 @@
 	};
 };
 
-/* USB: OTG port. IDDIG (pin 16) reads low while a host adapter is plugged. */
-/ {
-	extcon_usb: extcon-iddig {
-		compatible = "linux,extcon-usb-gpio";
-		id-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;
-	};
-};
-
 &ssusb {
 	status = "okay";
-	/* ID picks the role; VBUS for host mode is the charger's boost. */
 	dr_mode = "otg";
-	extcon = <&extcon_usb>;
-	vbus-supply = <&bq25892_vbus>;
+	usb-role-switch;
 	wakeup-source;
 	pinctrl-names = "default";
 	pinctrl-0 = <&usb_id_pins_float>;
 	/* Unclaimed, the regulator core switches the PHY rail off at 30 s. */
 	vusb33-supply = <&mt6397_vusb_reg>;
+
+	/* OTG port: IDDIG (pin 16) reads low while a host adapter is plugged;
+	 * VBUS for host mode is the charger's boost. */
+	connector {
+		compatible = "gpio-usb-b-connector", "usb-b-connector";
+		type = "micro";
+		id-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;
+		vbus-supply = <&bq25892_vbus>;
+	};
 };
 
 &usb_host {
