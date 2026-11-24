@@ -907,6 +907,9 @@ static int mtk_mdp_enum_fmt(struct v4l2_fmtdesc *f, u32 type)
 		return -EINVAL;
 
 	f->pixelformat = fmt->pixelformat;
+	/* A private format: the v4l2 core has no description for it. */
+	if (fmt->pixelformat == MTK_MDP_PIX_FMT_HDMI420)
+		strscpy(f->description, "HDMI 4:2:0 packed", sizeof(f->description));
 
 	return 0;
 }
