@@ -8,7 +8,6 @@
 #include <linux/bug.h>
 #include <linux/clk.h>
 #include <linux/component.h>
-#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
@@ -34,6 +33,8 @@
 #include <soc/mediatek/smi.h>
 
 #include <dt-bindings/memory/mtk-memory-port.h>
+
+#include "dma-iommu.h"
 
 #define REG_MMU_PT_BASE_ADDR			0x000
 
@@ -692,6 +693,33 @@ update_iova_region:
 	return 0;
 }
 
+/* Finalise the domain on the device's bank, once, for the first device. */
+static int mtk_iommu_domain_prepare(struct mtk_iommu_domain *dom, struct device *dev)
+{
+	struct mtk_iommu_data *data = dev_iommu_priv_get(dev), *frstdata;
+	unsigned int bankid;
+	int ret = 0, region_id;
+
+	region_id = mtk_iommu_get_iova_region_id(dev, data->plat_data);
+	if (region_id < 0)
+		return region_id;
+
+	bankid = mtk_iommu_get_bank_id(dev, data->plat_data);
+	mutex_lock(&dom->mutex);
+	if (!dom->bank) {
+		/* Data is in the frstdata in sharing pgtable case. */
+		frstdata = mtk_iommu_get_frst_data(data->hw_list);
+
+		mutex_lock(&frstdata->mutex);
+		ret = mtk_iommu_domain_finalise(dom, frstdata, region_id);
+		mutex_unlock(&frstdata->mutex);
+		if (!ret)
+			dom->bank = &data->bank[bankid];
+	}
+	mutex_unlock(&dom->mutex);
+	return ret;
+}
+
 static struct iommu_domain *mtk_iommu_domain_alloc_paging(struct device *dev)
 {
 	struct mtk_iommu_domain *dom;
@@ -700,6 +728,12 @@ static struct iommu_domain *mtk_iommu_domain_alloc_paging(struct device *dev)
 	if (!dom)
 		return NULL;
 	mutex_init(&dom->mutex);
+
+	/* Ready to map at once: direct mappings are made before the first attach. */
+	if (dev && dev_iommu_priv_get(dev) && mtk_iommu_domain_prepare(dom, dev)) {
+		kfree(dom);
+		return NULL;
+	}
 
 	return &dom->domain;
 }
@@ -712,9 +746,8 @@ static void mtk_iommu_domain_free(struct iommu_domain *domain)
 static int mtk_iommu_attach_device(struct iommu_domain *domain,
 				   struct device *dev)
 {
-	struct mtk_iommu_data *data = dev_iommu_priv_get(dev), *frstdata;
+	struct mtk_iommu_data *data = dev_iommu_priv_get(dev);
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
-	struct list_head *hw_list = data->hw_list;
 	struct device *m4udev = data->dev;
 	struct mtk_iommu_bank_data *bank;
 	unsigned int bankid;
@@ -724,22 +757,10 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 	if (region_id < 0)
 		return region_id;
 
+	ret = mtk_iommu_domain_prepare(dom, dev);
+	if (ret)
+		return ret;
 	bankid = mtk_iommu_get_bank_id(dev, data->plat_data);
-	mutex_lock(&dom->mutex);
-	if (!dom->bank) {
-		/* Data is in the frstdata in sharing pgtable case. */
-		frstdata = mtk_iommu_get_frst_data(hw_list);
-
-		mutex_lock(&frstdata->mutex);
-		ret = mtk_iommu_domain_finalise(dom, frstdata, region_id);
-		mutex_unlock(&frstdata->mutex);
-		if (ret) {
-			mutex_unlock(&dom->mutex);
-			return ret;
-		}
-		dom->bank = &data->bank[bankid];
-	}
-	mutex_unlock(&dom->mutex);
 
 	mutex_lock(&data->mutex);
 	bank = &data->bank[bankid];
@@ -994,6 +1015,8 @@ static void mtk_iommu_get_resv_regions(struct device *dev,
 	const struct mtk_iommu_iova_region *resv, *curdom;
 	struct iommu_resv_region *region;
 	int prot = IOMMU_WRITE | IOMMU_READ;
+
+	iommu_dma_get_resv_regions(dev, head);
 
 	if ((int)regionid < 0)
 		return;
@@ -1253,35 +1276,6 @@ err_larbdev_put:
 	return ret;
 }
 
-/*
- * LK's splash is fetched by physical address; a fetch in flight when larb0
- * goes behind the M4U never completes. Stop the OVL and drain larb0 first.
- */
-static void xd_stop_bootloader_ovl(struct device *dev)
-{
-	void __iomem *ovl = ioremap(0x1400c000, 0x100);
-	void __iomem *larb = ioremap(0x14021000, 0x10);
-	u32 en, stat = 0;
-	int us = 0;
-
-	if (!ovl || !larb)
-		goto out;
-	en = readl(ovl + 0x0c);
-	if (en & 1) {
-		writel(0, ovl + 0x2c);
-		while ((stat = readl(larb)) && us < 100000) {
-			udelay(100);
-			us += 100;
-		}
-	}
-	dev_dbg(dev, "bootloader OVL en=0x%x, larb0 idle after %d us (0x%x)\n", en, us, stat);
-out:
-	if (ovl)
-		iounmap(ovl);
-	if (larb)
-		iounmap(larb);
-}
-
 static int mtk_iommu_probe(struct platform_device *pdev)
 {
 	struct mtk_iommu_data   *data;
@@ -1295,8 +1289,6 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 	u32			val;
 	char                    *p;
 	struct mtk_iommu_bank_data *bank;
-
-	xd_stop_bootloader_ovl(dev);
 	void __iomem		*base;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);

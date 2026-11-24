@@ -8,7 +8,6 @@
 #include <drm/drm_framebuffer.h>
 
 #include <linux/clk.h>
-#include <linux/delay.h>
 #include <linux/component.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -659,20 +658,6 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 
 	priv->data = of_device_get_match_data(dev);
 	platform_set_drvdata(pdev, priv);
-
-	/*
-	 * A bootloader splash is fetched by physical address. Stop the layers
-	 * before the IOMMU is switched on under them, or the larb hangs.
-	 */
-	ret = clk_prepare_enable(priv->clk);
-	if (!ret) {
-		if (readl(priv->regs + DISP_REG_OVL_EN) & 1) {
-			writel(0, priv->regs + DISP_REG_OVL_SRC_CON);
-			msleep(40);
-			dev_info(dev, "bootloader layers stopped\n");
-		}
-		clk_disable_unprepare(priv->clk);
-	}
 
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);

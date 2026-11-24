@@ -153,8 +153,14 @@
 			no-map;
 		};
 
-		fb-reserved@fed00000 {
-			reg = <0 0xfed00000 0 0xd00000>;   /* bootloader framebuffer */
+		/*
+		 * The bootloader's splash, scanned out by OVL0 until DRM takes
+		 * over: mapped one to one for it, so its fetches stay valid
+		 * once its larb port goes behind the IOMMU.
+		 */
+		lk_fb: fb-reserved@fed00000 {
+			reg = <0 0xfed00000 0 0xd00000>;
+			iommu-addresses = <&ovl0 0 0xfed00000 0 0xd00000>;
 			no-map;
 		};
 
@@ -1544,4 +1550,8 @@
 	compatible = "mediatek,mt8173-mdp-wrot", "xdplus,mt8173-mdp-pipe0";
 	iommus = <&iommu M4U_PORT_MDP_RDMA0>,
 		 <&iommu M4U_PORT_MDP_WROT0>;
+};
+
+&ovl0 {
+	memory-region = <&lk_fb>;
 };
