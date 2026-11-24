@@ -17,8 +17,7 @@ mediatek-drm-y := mtk_crtc.o \
 		  mtk_gem.o \
 		  mtk_mdp_rdma.o \
 		  mtk_padding.o \
-		  mtk_plane.o \
-		  xd612_dispdump.o
+		  mtk_plane.o
 
 obj-$(CONFIG_DRM_MEDIATEK) += mediatek-drm.o
 
