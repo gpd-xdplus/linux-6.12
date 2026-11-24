@@ -237,6 +237,14 @@ config USB_CONFIGFS
 	  appropriate symbolic links.
 	  For more information see Documentation/usb/gadget_configfs.rst.
 
+config USB_CONFIGFS_UEVENT
+	bool "Android USB state class and uevents"
+	depends on USB_CONFIGFS
+	help
+	  Create /sys/class/android_usb/android0 for the first configfs gadget
+	  and send USB_STATE=CONNECTED/CONFIGURED/DISCONNECTED uevents from it.
+	  Android's USB device-mode stack depends on both.
+
 config USB_CONFIGFS_SERIAL
 	bool "Generic serial bulk in/out"
 	depends on USB_CONFIGFS
