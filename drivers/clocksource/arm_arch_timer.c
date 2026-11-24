@@ -662,6 +662,7 @@ static bool arch_timer_counter_has_wa(void)
 #define arch_timer_counter_has_wa()			({false;})
 #endif /* CONFIG_ARM_ARCH_TIMER_OOL_WORKAROUND */
 
+#ifdef CONFIG_XD612_WITNESS
 /*
  * Bring-up heartbeat: every tick, each CPU records jiffies and the context it
  * interrupted into a fixed RAM window a DA peek can read after a silent hang.
@@ -775,6 +776,9 @@ static inline void xd_hb_tick(void)
 	writel(cpu, &h->cpu);
 	writel(readl(&h->count) + 1, &h->count);
 }
+#else
+static inline void xd_hb_tick(void) { }
+#endif /* CONFIG_XD612_WITNESS */
 
 static __always_inline irqreturn_t timer_handler(const int access,
 					struct clock_event_device *evt)
@@ -793,7 +797,11 @@ static __always_inline irqreturn_t timer_handler(const int access,
 	return IRQ_NONE;
 }
 
+#ifdef CONFIG_XD612_WITNESS
 static void xd_tw_irq(void);
+#else
+static inline void xd_tw_irq(void) { }
+#endif
 
 static irqreturn_t arch_timer_handler_virt(int irq, void *dev_id)
 {
@@ -858,6 +866,7 @@ static int arch_timer_shutdown_phys_mem(struct clock_event_device *clk)
 }
 
 
+#ifdef CONFIG_XD612_WITNESS
 /*
  * Timer witness at +0xd80, per CPU: how often this CPU armed its clockevent
  * against how often the interrupt arrived, plus the last CVAL and the control
@@ -990,6 +999,9 @@ static void xd_tw_irq(void)
 	writeq(readq(&t->irqs) + 1, &t->irqs);
 	writeq(arch_timer_read_counter(), &t->irq_t);
 }
+#else
+static inline void xd_tw_arm(u64 cval, u64 ctrl) { }
+#endif /* CONFIG_XD612_WITNESS */
 
 static __always_inline void set_next_event(const int access, unsigned long evt,
 					   struct clock_event_device *clk)
