@@ -1048,6 +1048,10 @@
 			power-domains = <&spm MT8173_POWER_DOMAIN_MM>;
 			iommus = <&iommu M4U_PORT_MDP_RDMA0>;
 			mediatek,vpu = <&vpu>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x1000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RDMA0_EOF>;
+			mboxes = <&gce 2 CMDQ_THR_PRIO_LOWEST>,
+				 <&gce 3 CMDQ_THR_PRIO_LOWEST>;
 		};
 
 		mdp_rdma1: rdma@14002000 {
@@ -1057,6 +1061,8 @@
 				 <&mmsys CLK_MM_MUTEX_32K>;
 			power-domains = <&spm MT8173_POWER_DOMAIN_MM>;
 			iommus = <&iommu M4U_PORT_MDP_RDMA1>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x2000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_RDMA1_EOF>;
 		};
 
 		mdp_rsz0: rsz@14003000 {
@@ -1064,6 +1070,7 @@
 			reg = <0 0x14003000 0 0x1000>;
 			clocks = <&mmsys CLK_MM_MDP_RSZ0>;
 			power-domains = <&spm MT8173_POWER_DOMAIN_MM>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x3000 0x1000>;
 		};
 
 		mdp_rsz1: rsz@14004000 {
@@ -1071,6 +1078,7 @@
 			reg = <0 0x14004000 0 0x1000>;
 			clocks = <&mmsys CLK_MM_MDP_RSZ1>;
 			power-domains = <&spm MT8173_POWER_DOMAIN_MM>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x4000 0x1000>;
 		};
 
 		mdp_rsz2: rsz@14005000 {
@@ -1078,6 +1086,7 @@
 			reg = <0 0x14005000 0 0x1000>;
 			clocks = <&mmsys CLK_MM_MDP_RSZ2>;
 			power-domains = <&spm MT8173_POWER_DOMAIN_MM>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x5000 0x1000>;
 		};
 
 		mdp_wdma0: wdma@14006000 {
@@ -1094,6 +1103,8 @@
 			clocks = <&mmsys CLK_MM_MDP_WROT0>;
 			power-domains = <&spm MT8173_POWER_DOMAIN_MM>;
 			iommus = <&iommu M4U_PORT_MDP_WROT0>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x7000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_WROT0_W_EOF>;
 		};
 
 		mdp_wrot1: wrot@14008000 {
@@ -1102,6 +1113,8 @@
 			clocks = <&mmsys CLK_MM_MDP_WROT1>;
 			power-domains = <&spm MT8173_POWER_DOMAIN_MM>;
 			iommus = <&iommu M4U_PORT_MDP_WROT1>;
+			mediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x8000 0x1000>;
+			mediatek,gce-events = <CMDQ_EVENT_MDP_WROT1_W_EOF>;
 		};
 
 		ovl0: ovl@1400c000 {
