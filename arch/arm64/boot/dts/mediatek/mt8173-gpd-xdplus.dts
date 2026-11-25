@@ -1543,6 +1543,14 @@
 &mdp_rdma0 {
 	iommus = <&iommu M4U_PORT_MDP_RDMA1>,
 		 <&iommu M4U_PORT_MDP_WROT1>;
+	/* Both pipes' engines, for a wedged job */
+	resets = <&mmsys MT8173_MMSYS_SW0_RST_B_MDP_RDMA1>,
+		 <&mmsys MT8173_MMSYS_SW0_RST_B_MDP_RSZ2>,
+		 <&mmsys MT8173_MMSYS_SW0_RST_B_MDP_WROT1>,
+		 <&mmsys MT8173_MMSYS_SW0_RST_B_MDP_RDMA0>,
+		 <&mmsys MT8173_MMSYS_SW0_RST_B_MDP_RSZ0>,
+		 <&mmsys MT8173_MMSYS_SW0_RST_B_MDP_WROT0>;
+	reset-names = "rdma1", "rsz2", "wrot1", "rdma0", "rsz0", "wrot0";
 };
 
 /* Pipe 0 (RDMA0 -> RSZ0 -> WROT0), larb0: its ports need a device of their own. */
