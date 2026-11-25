@@ -302,17 +302,12 @@ static int mtu3_gadget_queue(struct usb_ep *ep,
 
 	spin_lock_irqsave(&mtu->lock, flags);
 
-	if (mtu3_prepare_transfer(mep)) {
-		ret = -EAGAIN;
-		usb_gadget_unmap_request(&mtu->g, req, mep->is_in);
-		goto error;
-	}
-
+	/* With the GPD ring full it waits in the list for a completion to make room. */
+	mreq->gpd = NULL;
 	list_add_tail(&mreq->list, &mep->req_list);
-	mtu3_insert_gpd(mep, mreq);
-	mtu3_qmu_resume(mep);
+	if (mtu3_qmu_refill(mep))
+		mtu3_qmu_resume(mep);
 
-error:
 	spin_unlock_irqrestore(&mtu->lock, flags);
 	trace_mtu3_gadget_queue(mreq);
 
@@ -346,9 +341,28 @@ static int mtu3_gadget_dequeue(struct usb_ep *ep, struct usb_request *req)
 		goto done;
 	}
 
-	mtu3_qmu_flush(mep);  /* REVISIT: set BPS ?? */
-	mtu3_req_complete(mep, req, -ECONNRESET);
+	/* Still waiting for a GPD: the hardware never saw it. */
+	if (!mreq->gpd) {
+		mtu3_req_complete(mep, req, -ECONNRESET);
+		goto done;
+	}
+
+	/* Finished transfers complete normally; the flush then rewinds the ring. */
+	mtu3_qmu_stop(mep);
+	mtu3_qmu_reap(mep);
+	list_for_each_entry(r, &mep->req_list, list)
+		if (r == mreq)
+			break;
+	if (r != mreq)
+		goto done;
+	mtu3_qmu_flush(mep);
+	/* The requests still queued get GPDs again from the start of the rewound ring. */
+	list_del_init(&mreq->list);
+	list_for_each_entry(r, &mep->req_list, list)
+		r->gpd = NULL;
+	mtu3_qmu_refill(mep);
 	mtu3_qmu_start(mep);
+	mtu3_req_complete(mep, req, -ECONNRESET);
 
 done:
 	spin_unlock_irqrestore(&mtu->lock, flags);
