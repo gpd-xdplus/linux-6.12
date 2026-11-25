@@ -1116,6 +1116,17 @@
 };
 
 &pio {
+	/* The MT6630's PCM on the AFE merge interface (Bluetooth SCO), as stock. */
+	mrg_pins: mrg-pins {
+		pins-mrg {
+			pinmux = <MT8173_PIN_33_DAICLK__FUNC_MRG_CLK>,
+				 <MT8173_PIN_34_DAIPCMIN__FUNC_MRG_DI>,
+				 <MT8173_PIN_35_DAIPCMOUT__FUNC_MRG_DO>,
+				 <MT8173_PIN_36_DAISYNC__FUNC_MRG_SYNC>;
+			bias-disable;
+		};
+	};
+
 	/* HDMI CEC line; the bootloader leaves it muxed, claim it anyway. */
 	cec_pins: cec-pins {
 		pins-cec {
@@ -1478,6 +1489,8 @@
  * internal ADDA link; HDMI audio goes through the transmitter's hdmi-codec.
  */
 &afe {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mrg_pins>;
 	status = "okay";
 };
 
