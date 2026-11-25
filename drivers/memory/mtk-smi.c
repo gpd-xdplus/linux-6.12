@@ -679,10 +679,29 @@ int mtk_smi_larb_sync_ports(struct device *larbdev)
 	if (pm_runtime_get_if_active(larbdev) <= 0)
 		return 0;	/* off: the next resume pushes them */
 	ret = larb->larb_gen->config_port(larbdev);
+	/* A TEE-owned MMU_EN may refuse: the ports would emit raw IOVAs. */
+	if (!ret && larb->larb_gen == &mtk_smi_larb_mt8173 &&
+	    (readl(larb->base + MT8173_SMI_LARB_MMU_EN) & *larb->mmu) != *larb->mmu)
+		ret = -EIO;
 	pm_runtime_put(larbdev);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_smi_larb_sync_ports);
+
+/* Outstanding-transaction limit of one port; applies while the larb is on. */
+int mtk_smi_larb_set_ostd(struct device *larbdev, unsigned int port, u32 ostd)
+{
+	struct mtk_smi_larb *larb = dev_get_drvdata(larbdev);
+
+	if (!larb || port >= SMI_LARB_PORT_NR_MAX)
+		return -EINVAL;
+	if (pm_runtime_get_if_active(larbdev) <= 0)
+		return -EAGAIN;
+	writel(ostd, larb->base + SMI_LARB_OSTDL_PORTx(port));
+	pm_runtime_put(larbdev);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mtk_smi_larb_set_ostd);
 
 static int __maybe_unused mtk_smi_larb_resume(struct device *dev)
 {
