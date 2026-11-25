@@ -1029,12 +1029,12 @@ static int mtk_mdp_m2m_reqbufs(struct file *file, void *fh,
 	return v4l2_m2m_reqbufs(file, ctx->m2m_ctx, reqbufs);
 }
 
-/* Load the VPU firmware and hook its IPI, once. */
+/* Load the VPU firmware and hook its IPI, once; ioctls hold mdp->lock. */
 static int mtk_mdp_vpu_ready(struct mtk_mdp_dev *mdp)
 {
 	int ret = 0;
 
-	mutex_lock(&mdp->lock);
+	lockdep_assert_held(&mdp->lock);
 	if (!mdp->vpu_ready) {
 		ret = vpu_load_firmware(mdp->vpu_dev);
 		if (!ret)
@@ -1043,7 +1043,6 @@ static int mtk_mdp_vpu_ready(struct mtk_mdp_dev *mdp)
 			dev_err(&mdp->pdev->dev, "VPU not available: %d\n", ret);
 		mdp->vpu_ready = !ret;
 	}
-	mutex_unlock(&mdp->lock);
 	return ret;
 }
 
