@@ -349,8 +349,12 @@ static void xdplus_chrdet_work(struct work_struct *work)
 {
 	struct xdplus_battery *bat = container_of(work, struct xdplus_battery,
 						  chrdet_work);
-	bool now = xdplus_chr_detect(bat);
+	bool now;
 
+	/* The notifier is live before the gauge: probe queues one check after it. */
+	if (!READ_ONCE(bat->started))
+		return;
+	now = xdplus_chr_detect(bat);
 	if (now == bat->chrdet)
 		return;
 	bat->chrdet = now;
@@ -654,6 +658,7 @@ static void xdplus_bc12_stop(void *data)
 
 	power_supply_unreg_notifier(&bat->nb);
 	cancel_delayed_work_sync(&bat->bc12_work);
+	cancel_work_sync(&bat->chrdet_work);
 	iounmap(bat->u2phy);
 }
 
@@ -684,6 +689,7 @@ static int xdplus_bc12_init(struct xdplus_battery *bat, struct device *dev)
 
 	bat->dev = dev;
 	INIT_DELAYED_WORK(&bat->bc12_work, xdplus_bc12_work);
+	INIT_WORK(&bat->chrdet_work, xdplus_chrdet_work);
 	bat->nb.notifier_call = xdplus_bc12_notify;
 	power_supply_reg_notifier(&bat->nb);
 	schedule_delayed_work(&bat->bc12_work, 0);
@@ -793,7 +799,6 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 	bat->chrdet = xdplus_chr_detect(bat);
 
 	INIT_DEFERRABLE_WORK(&bat->gauge_work, xdplus_gauge_work);
-	INIT_WORK(&bat->chrdet_work, xdplus_chrdet_work);
 	ret = devm_add_action_or_reset(dev, xdplus_gauge_stop, bat);
 	if (ret)
 		return ret;
@@ -807,7 +812,8 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 		mtkfg_probe(&xdplus_hal, meter, charging);
 		mtkfg_start(xdplus_now_ms());
 	}
-	bat->started = true;
+	WRITE_ONCE(bat->started, true);
+	queue_work(system_freezable_wq, &bat->chrdet_work);
 
 	cfg.drv_data = bat;
 	cfg.fwnode = dev_fwnode(dev);
