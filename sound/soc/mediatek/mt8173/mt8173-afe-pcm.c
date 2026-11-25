@@ -34,9 +34,11 @@
 #define AFE_CONN_24BIT		0x006c
 #define AFE_MEMIF_MSB		0x00cc
 
+#define AFE_DAIBT_CON0		0x001c
 #define AFE_CONN1		0x0024
 #define AFE_CONN2		0x0028
 #define AFE_CONN3		0x002c
+#define AFE_MRGIF_CON		0x003c
 #define AFE_CONN7		0x0460
 #define AFE_CONN8		0x0464
 #define AFE_HDMI_CONN0		0x0390
@@ -108,6 +110,23 @@
 #define AFE_I2S_CON2_FORMAT_I2S		(0x1 << 3)
 #define AFE_I2S_CON2_EN			(0x1 << 0)
 
+/* AFE_DAIBT_CON0 (0x001c) */
+#define AFE_DAIBT_CON0_DAIBT_EN		(0x1 << 0)
+#define AFE_DAIBT_CON0_BT_FUNC_EN	(0x1 << 1)
+#define AFE_DAIBT_CON0_BT_FUNC_RDY	(0x1 << 3)
+#define AFE_DAIBT_CON0_BT_WIDE_MODE_EN	(0x1 << 9)
+#define AFE_DAIBT_CON0_MRG_USE		(0x1 << 12)
+
+/* AFE_CONN1 (0x0024): halve I05 and I06 into O02, a mono sum */
+#define AFE_CONN1_O02_I05_SHIFT		(0x1 << 12)
+#define AFE_CONN1_O02_I06_SHIFT		(0x1 << 13)
+
+/* AFE_MRGIF_CON (0x003c) */
+#define AFE_MRGIF_CON_MRG_EN		(0x1 << 0)
+#define AFE_MRGIF_CON_MRG_I2S_EN	(0x1 << 16)
+#define AFE_MRGIF_CON_I2S_MODE_MASK	(0xf << 20)
+#define AFE_MRGIF_CON_I2S_MODE_44K	(0x9 << 20)
+
 /* AFE_CONN_24BIT (0x006c) */
 #define AFE_CONN_24BIT_O04		(0x1 << 4)
 #define AFE_CONN_24BIT_O03		(0x1 << 3)
@@ -168,6 +187,7 @@ static const unsigned int mt8173_afe_backup_list[] = {
 
 struct mt8173_afe_private {
 	struct clk *clocks[MT8173_CLK_NUM];
+	bool mrg_enable[2];	/* DAIBT users, per stream direction */
 };
 
 static const struct snd_pcm_hardware mt8173_afe_hardware = {
@@ -651,6 +671,70 @@ static int mt8173_afe_hdmi_trigger(struct snd_pcm_substream *substream, int cmd,
 	}
 }
 
+/*
+ * Bluetooth SCO through the merge interface to the connectivity chip: DAIBT
+ * carries 8 kHz (narrowband) or 16 kHz (wideband) mono both ways.
+ */
+static int mt8173_afe_btmrg_startup(struct snd_pcm_substream *substream,
+				    struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt8173_afe_private *afe_priv = afe->platform_priv;
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		regmap_update_bits(afe->regmap, AFE_CONN1,
+				   AFE_CONN1_O02_I05_SHIFT | AFE_CONN1_O02_I06_SHIFT,
+				   AFE_CONN1_O02_I05_SHIFT | AFE_CONN1_O02_I06_SHIFT);
+	afe_priv->mrg_enable[substream->stream] = true;
+	return 0;
+}
+
+static int mt8173_afe_btmrg_hw_params(struct snd_pcm_substream *substream,
+				      struct snd_pcm_hw_params *params,
+				      struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	unsigned int rate = params_rate(params);
+	unsigned int val;
+
+	if (rate != 8000 && rate != 16000)
+		return -EINVAL;
+
+	regmap_update_bits(afe->regmap, AFE_MRGIF_CON,
+			   AFE_MRGIF_CON_I2S_MODE_MASK, AFE_MRGIF_CON_I2S_MODE_44K);
+	val = AFE_DAIBT_CON0_BT_FUNC_EN | AFE_DAIBT_CON0_BT_FUNC_RDY |
+	      AFE_DAIBT_CON0_MRG_USE;
+	if (rate == 16000)
+		val |= AFE_DAIBT_CON0_BT_WIDE_MODE_EN;
+	regmap_update_bits(afe->regmap, AFE_DAIBT_CON0,
+			   val | AFE_DAIBT_CON0_BT_WIDE_MODE_EN, val);
+	regmap_update_bits(afe->regmap, AFE_DAIBT_CON0,
+			   AFE_DAIBT_CON0_DAIBT_EN, AFE_DAIBT_CON0_DAIBT_EN);
+	regmap_update_bits(afe->regmap, AFE_MRGIF_CON,
+			   AFE_MRGIF_CON_MRG_I2S_EN, AFE_MRGIF_CON_MRG_I2S_EN);
+	regmap_update_bits(afe->regmap, AFE_MRGIF_CON,
+			   AFE_MRGIF_CON_MRG_EN, AFE_MRGIF_CON_MRG_EN);
+	return 0;
+}
+
+static void mt8173_afe_btmrg_shutdown(struct snd_pcm_substream *substream,
+				      struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt8173_afe_private *afe_priv = afe->platform_priv;
+
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		regmap_update_bits(afe->regmap, AFE_CONN1,
+				   AFE_CONN1_O02_I05_SHIFT | AFE_CONN1_O02_I06_SHIFT, 0);
+	afe_priv->mrg_enable[substream->stream] = false;
+	/* Both directions share DAIBT and the merge interface. */
+	if (afe_priv->mrg_enable[!substream->stream])
+		return;
+	regmap_update_bits(afe->regmap, AFE_DAIBT_CON0, AFE_DAIBT_CON0_DAIBT_EN, 0);
+	regmap_update_bits(afe->regmap, AFE_MRGIF_CON, AFE_MRGIF_CON_MRG_EN, 0);
+	regmap_update_bits(afe->regmap, AFE_MRGIF_CON, AFE_MRGIF_CON_MRG_I2S_EN, 0);
+}
+
 static int mt8173_memif_fs(struct snd_pcm_substream *substream,
 			   unsigned int rate)
 {
@@ -693,6 +777,12 @@ static const struct snd_soc_dai_ops mt8173_afe_i2s_ops = {
 	.prepare	= mt8173_afe_i2s_prepare,
 };
 
+static const struct snd_soc_dai_ops mt8173_afe_btmrg_ops = {
+	.startup	= mt8173_afe_btmrg_startup,
+	.shutdown	= mt8173_afe_btmrg_shutdown,
+	.hw_params	= mt8173_afe_btmrg_hw_params,
+};
+
 static const struct snd_soc_dai_ops mt8173_afe_hdmi_ops = {
 	.startup	= mt8173_afe_hdmi_startup,
 	.shutdown	= mt8173_afe_hdmi_shutdown,
@@ -721,6 +811,17 @@ static struct snd_soc_dai_driver mt8173_afe_pcm_dais[] = {
 			.channels_min = 1,
 			.channels_max = 2,
 			.rates = SNDRV_PCM_RATE_8000_48000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &mtk_afe_fe_ops,
+	}, {
+		.name = "DAI", /* Bluetooth SCO uplink */
+		.id = MT8173_AFE_MEMIF_DAI,
+		.capture = {
+			.stream_name = "DAI",
+			.channels_min = 1,
+			.channels_max = 1,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
 			.formats = SNDRV_PCM_FMTBIT_S16_LE,
 		},
 		.ops = &mtk_afe_fe_ops,
@@ -763,6 +864,25 @@ static struct snd_soc_dai_driver mt8173_afe_pcm_dais[] = {
 			.formats = SNDRV_PCM_FMTBIT_S16_LE,
 		},
 		.ops = &mt8173_afe_adda_ops,
+	}, {
+		.name = "MRG BT",
+		.id = MT8173_AFE_IO_DAIBT,
+		.playback = {
+			.stream_name = "MRG BT Playback",
+			.channels_min = 1,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.capture = {
+			.stream_name = "MRG BT Capture",
+			.channels_min = 1,
+			.channels_max = 1,
+			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000,
+			.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		},
+		.ops = &mt8173_afe_btmrg_ops,
+		.symmetric_rate = 1,
 	},
 };
 
@@ -800,6 +920,15 @@ static struct snd_soc_dai_driver mt8173_afe_hdmi_dais[] = {
 	},
 };
 
+static const struct snd_kcontrol_new mt8173_afe_o02_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN1, 5, 1, 0),
+	SOC_DAPM_SINGLE_AUTODISABLE("I06 Switch", AFE_CONN1, 6, 1, 0),
+};
+
+static const struct snd_kcontrol_new mt8173_afe_o11_mix[] = {
+	SOC_DAPM_SINGLE_AUTODISABLE("I02 Switch", AFE_CONN3, 6, 1, 0),
+};
+
 static const struct snd_kcontrol_new mt8173_afe_o03_mix[] = {
 	SOC_DAPM_SINGLE_AUTODISABLE("I05 Switch", AFE_CONN1, 21, 1, 0),
 };
@@ -820,6 +949,7 @@ static const struct snd_kcontrol_new mt8173_afe_o10_mix[] = {
 
 static const struct snd_soc_dapm_widget mt8173_afe_pcm_widgets[] = {
 	/* inter-connections */
+	SND_SOC_DAPM_MIXER("I02", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I03", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I04", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I05", SND_SOC_NOPM, 0, 0, NULL, 0),
@@ -827,6 +957,8 @@ static const struct snd_soc_dapm_widget mt8173_afe_pcm_widgets[] = {
 	SND_SOC_DAPM_MIXER("I17", SND_SOC_NOPM, 0, 0, NULL, 0),
 	SND_SOC_DAPM_MIXER("I18", SND_SOC_NOPM, 0, 0, NULL, 0),
 
+	SND_SOC_DAPM_MIXER("O02", SND_SOC_NOPM, 0, 0,
+			   mt8173_afe_o02_mix, ARRAY_SIZE(mt8173_afe_o02_mix)),
 	SND_SOC_DAPM_MIXER("O03", SND_SOC_NOPM, 0, 0,
 			   mt8173_afe_o03_mix, ARRAY_SIZE(mt8173_afe_o03_mix)),
 	SND_SOC_DAPM_MIXER("O04", SND_SOC_NOPM, 0, 0,
@@ -835,6 +967,8 @@ static const struct snd_soc_dapm_widget mt8173_afe_pcm_widgets[] = {
 			   mt8173_afe_o09_mix, ARRAY_SIZE(mt8173_afe_o09_mix)),
 	SND_SOC_DAPM_MIXER("O10", SND_SOC_NOPM, 0, 0,
 			   mt8173_afe_o10_mix, ARRAY_SIZE(mt8173_afe_o10_mix)),
+	SND_SOC_DAPM_MIXER("O11", SND_SOC_NOPM, 0, 0,
+			   mt8173_afe_o11_mix, ARRAY_SIZE(mt8173_afe_o11_mix)),
 };
 
 static const struct snd_soc_dapm_route mt8173_afe_pcm_routes[] = {
@@ -858,6 +992,12 @@ static const struct snd_soc_dapm_route mt8173_afe_pcm_routes[] = {
 	{ "O09", "I03 Switch", "I03" },
 	{ "O10", "I18 Switch", "I18" },
 	{ "O10", "I04 Switch", "I04" },
+	{"MRG BT Playback", NULL, "O02"},
+	{"I02", NULL, "MRG BT Capture"},
+	{"DAI", NULL, "O11"},
+	{ "O02", "I05 Switch", "I05" },
+	{ "O02", "I06 Switch", "I06" },
+	{ "O11", "I02 Switch", "I02" },
 };
 
 static const struct snd_soc_dapm_route mt8173_afe_hdmi_routes[] = {
