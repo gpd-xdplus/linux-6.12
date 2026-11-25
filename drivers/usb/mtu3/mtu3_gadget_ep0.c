@@ -521,7 +521,7 @@ static void ep0_rx_state(struct mtu3 *mtu)
 	mreq = next_ep0_request(mtu);
 	req = &mreq->request;
 
-	/* read packet and ack; or stall because of gadget driver bug */
+	/* read packet and ack; without a request yet, leave it in the FIFO */
 	if (req) {
 		void *buf = req->buf + req->actual;
 		unsigned int len = req->length - req->actual;
@@ -547,8 +547,9 @@ static void ep0_rx_state(struct mtu3 *mtu)
 			req = NULL;
 		}
 	} else {
-		csr |= EP0_RXPKTRDY | EP0_SENDSTALL;
-		dev_dbg(mtu->dev, "%s: SENDSTALL\n", __func__);
+		/* NAKed until ep0_queue() reads it: f_fs queues the data stage late */
+		dev_dbg(mtu->dev, "%s: data held for a request\n", __func__);
+		return;
 	}
 
 	mtu3_writel(mbase, U3D_EP0CSR, csr);
@@ -829,6 +830,10 @@ static int ep0_queue(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	/* sequence #1, IN ... start writing the data */
 	if (mtu->ep0_state == MU3D_EP0_STATE_TX)
 		ep0_tx_state(mtu);
+	/* sequence #2, OUT ... data that arrived before the request */
+	else if (mtu->ep0_state == MU3D_EP0_STATE_RX &&
+		 (mtu3_readl(mtu->mac_base, U3D_EP0CSR) & EP0_RXPKTRDY))
+		ep0_rx_state(mtu);
 
 	return 0;
 }
