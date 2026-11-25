@@ -137,10 +137,12 @@ SND_SOC_DAILINK_DEFS(bt_capture,
 	DAILINK_COMP_ARRAY(COMP_DUMMY()),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
-/* Bluetooth SCO: the connectivity chip's PCM on the merge interface. */
+/* Bluetooth SCO: the connectivity chip's PCM on the merge interface; the
+ * bt-sco codec gives DAPM the endpoints a dummy codec lacks.
+ */
 SND_SOC_DAILINK_DEFS(bt_be,
 	DAILINK_COMP_ARRAY(COMP_CPU("MRG BT")),
-	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "bt-sco-pcm-wb")),
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
 SND_SOC_DAILINK_DEFS(hdmi_be,
@@ -217,7 +219,7 @@ static struct snd_soc_card mt8173_mt6391_card = {
 static int mt8173_mt6391_dev_probe(struct platform_device *pdev)
 {
 	struct snd_soc_card *card = &mt8173_mt6391_card;
-	struct device_node *platform_node, *codec_node, *hdmi_node;
+	struct device_node *platform_node, *codec_node, *hdmi_node, *bt_node;
 	struct snd_soc_dai_link *dai_link;
 	int ret, i;
 
@@ -256,9 +258,19 @@ static int mt8173_mt6391_dev_probe(struct platform_device *pdev)
 		mt8173_mt6391_dais[DAI_LINK_HDMI_BE].ignore = 1;
 	}
 
+	/* Bluetooth SCO is optional too. */
+	bt_node = of_parse_phandle(pdev->dev.of_node, "mediatek,bt-sco-codec", 0);
+	if (bt_node) {
+		mt8173_mt6391_dais[DAI_LINK_BT_BE].codecs->of_node = bt_node;
+	} else {
+		mt8173_mt6391_dais[DAI_LINK_BT_CAPTURE].ignore = 1;
+		mt8173_mt6391_dais[DAI_LINK_BT_BE].ignore = 1;
+	}
+
 	card->dev = &pdev->dev;
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
 
+	of_node_put(bt_node);
 	of_node_put(hdmi_node);
 	of_node_put(codec_node);
 put_platform_node:
