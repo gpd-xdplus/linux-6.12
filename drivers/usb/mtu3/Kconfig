@@ -51,6 +51,18 @@ config USB_MTU3_DUAL_ROLE
 
 endchoice
 
+config USB_MTU3_GADGET_STAY_AWAKE
+	bool "Keep the system awake while a USB host has the gadget link"
+	depends on USB_MTU3 && !USB_MTU3_HOST
+	help
+	  Hold a wakeup source while a host has the link up and the bus
+	  running (released on bus suspend, which an unplug also looks like,
+	  on link loss and when the controller stops), so the system does not
+	  suspend under a connected host, as Android devices behave on a PC.
+	  Without it, system suspend soft-disconnects the gadget.
+
+	  If unsure, say N.
+
 config USB_MTU3_DEBUG
 	bool "Enable Debugging Messages"
 	help
