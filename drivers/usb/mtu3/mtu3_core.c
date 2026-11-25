@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/platform_device.h>
 
 #include "mtu3.h"
@@ -369,9 +370,24 @@ void mtu3_start(struct mtu3 *mtu)
 		mtu3_dev_on_off(mtu, 1);
 }
 
+/* Suspending under a connected host would drop the link from under it. */
+void mtu3_stay_awake(struct mtu3 *mtu, bool on)
+{
+	if (!mtu->ws || mtu->stay_awake == on)
+		return;
+
+	mtu->stay_awake = on;
+	if (on)
+		__pm_stay_awake(mtu->ws);
+	else
+		__pm_relax(mtu->ws);
+}
+
 void mtu3_stop(struct mtu3 *mtu)
 {
 	dev_dbg(mtu->dev, "%s\n", __func__);
+
+	mtu3_stay_awake(mtu, false);
 
 	mtu3_intr_disable(mtu);
 
@@ -721,6 +737,7 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	mtu->g.ep0->maxpacket = maxpkt;
 	mtu->ep0_state = MU3D_EP0_STATE_SETUP;
 	mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
+	mtu3_stay_awake(mtu, mtu->connected);
 
 	if (udev_speed == USB_SPEED_UNKNOWN) {
 		mtu3_gadget_disconnect(mtu);
@@ -775,11 +792,16 @@ static irqreturn_t mtu3_u2_common_isr(struct mtu3 *mtu)
 	dev_dbg(mtu->dev, "=== U2COMM[%x] ===\n", u2comm);
 	trace_mtu3_u2_common_isr(u2comm);
 
-	if (u2comm & SUSPEND_INTR)
+	/* An unplugged cable also reads as a bus suspend: the line idles at J. */
+	if (u2comm & SUSPEND_INTR) {
+		mtu3_stay_awake(mtu, false);
 		mtu3_gadget_suspend(mtu);
+	}
 
-	if (u2comm & RESUME_INTR)
+	if (u2comm & RESUME_INTR) {
+		mtu3_stay_awake(mtu, mtu->connected);
 		mtu3_gadget_resume(mtu);
+	}
 
 	if (u2comm & RESET_INTR)
 		mtu3_gadget_reset(mtu);
@@ -989,6 +1011,12 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb)
 
 	ssusb_dev_debugfs_init(ssusb);
 
+	if (IS_ENABLED(CONFIG_USB_MTU3_GADGET_STAY_AWAKE)) {
+		mtu->ws = wakeup_source_register(dev, "mtu3_gadget");
+		if (!mtu->ws)
+			dev_warn(dev, "no wakeup source: may suspend under a host\n");
+	}
+
 	dev_dbg(dev, " %s() done...\n", __func__);
 
 	return 0;
@@ -1010,6 +1038,8 @@ void ssusb_gadget_exit(struct ssusb_mtk *ssusb)
 	struct mtu3 *mtu = ssusb->u3d;
 
 	mtu3_gadget_cleanup(mtu);
+	mtu3_stay_awake(mtu, false);
+	wakeup_source_unregister(mtu->ws);
 	device_init_wakeup(ssusb->dev, false);
 	mtu3_hw_exit(mtu);
 }
