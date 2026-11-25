@@ -34,6 +34,7 @@
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/input/gpio-keys.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/regulator/dlg,da9211-regulator.h>
 #include "mt8173.dtsi"
 
@@ -294,6 +295,23 @@
 			gpios = <&pio 72 GPIO_ACTIVE_LOW>;
 			linux,code = <KEY_F12>;
 			debounce-interval = <10>;
+		};
+	};
+
+	/*
+	 * The blue indicator, lit while the panel is powered off as on the
+	 * stock firmware. Red is the charger's STAT pin, and the PMIC current
+	 * sinks light nothing.
+	 */
+	leds {
+		compatible = "gpio-leds";
+
+		led-indicator {
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_INDICATOR;
+			gpios = <&pio 103 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "panel-off";
+			default-state = "off";
 		};
 	};
 
@@ -745,12 +763,6 @@
 		reg = <0>;
 		power-supply = <&panel_fixed_3v3>;
 		reset-gpios = <&pio 127 GPIO_ACTIVE_LOW>;
-		/*
-		 * The blue indicator: lit whenever the panel is powered off, as
-		 * the vendor LCM driver does. Red is the charger's STAT pin, and
-		 * the PMIC current sinks light nothing.
-		 */
-		indicator-gpios = <&pio 103 GPIO_ACTIVE_LOW>;
 		/*
 		 * Without this the panel driver never enables a backlight, and
 		 * the kernel claims PWM0 away from whatever LK left on.

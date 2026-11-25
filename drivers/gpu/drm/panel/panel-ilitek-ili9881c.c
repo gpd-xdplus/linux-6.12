@@ -12,6 +12,7 @@
 #include <linux/of.h>
 
 #include <linux/gpio/consumer.h>
+#include <linux/leds.h>
 #include <linux/regulator/consumer.h>
 
 #include <drm/drm_mipi_dsi.h>
@@ -55,8 +56,6 @@ struct ili9881c {
 
 	struct regulator	*power;
 	struct gpio_desc	*reset;
-	/* XD+: blue indicator, lit while the panel is powered off */
-	struct gpio_desc	*indicator;
 
 	enum drm_panel_orientation	orientation;
 };
@@ -1274,10 +1273,8 @@ static bool xd_panel_debug;
 module_param(xd_panel_debug, bool, 0644);
 MODULE_PARM_DESC(xd_panel_debug, "Log XD+ panel state readbacks at power-up");
 
-/* Off in charger mode, where a blank panel does not mean a sleeping system. */
-static bool indicator_when_off = true;
-module_param(indicator_when_off, bool, 0644);
-MODULE_PARM_DESC(indicator_when_off, "Light the indicator GPIO while the panel is off");
+/* LED trigger "panel-off": full while the panel is powered off. */
+DEFINE_LED_TRIGGER(ili9881c_off_trigger);
 
 static void ili9881c_xd_pm(struct ili9881c *ctx, const char *when)
 {
@@ -1366,7 +1363,7 @@ static int ili9881c_prepare(struct drm_panel *panel)
 	msleep(20 + ctx->desc->reset_settle_ms);
 
 init:
-	gpiod_set_value_cansleep(ctx->indicator, 0);
+	led_trigger_event(ili9881c_off_trigger, LED_OFF);
 	for (i = 0; i < ctx->desc->init_length; i++) {
 		const struct ili9881c_instr *instr = &ctx->desc->init[i];
 
@@ -1438,7 +1435,7 @@ static int ili9881c_unprepare(struct drm_panel *panel)
 {
 	struct ili9881c *ctx = panel_to_ili9881c(panel);
 
-	gpiod_set_value_cansleep(ctx->indicator, indicator_when_off);
+	led_trigger_event(ili9881c_off_trigger, LED_FULL);
 	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	regulator_disable(ctx->power);
 	gpiod_set_value_cansleep(ctx->reset, 1);
@@ -1621,12 +1618,6 @@ static int ili9881c_dsi_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->reset),
 				     "Couldn't get our reset GPIO\n");
 
-	ctx->indicator = devm_gpiod_get_optional(&dsi->dev, "indicator",
-						 GPIOD_OUT_LOW);
-	if (IS_ERR(ctx->indicator))
-		return dev_err_probe(&dsi->dev, PTR_ERR(ctx->indicator),
-				     "Couldn't get our indicator GPIO\n");
-
 	ret = of_drm_get_panel_orientation(dsi->dev.of_node, &ctx->orientation);
 	if (ret) {
 		dev_err(&dsi->dev, "%pOF: failed to get orientation: %d\n",
@@ -1640,6 +1631,7 @@ static int ili9881c_dsi_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
+	led_trigger_register_simple("panel-off", &ili9881c_off_trigger);
 	drm_panel_add(&ctx->panel);
 
 	dsi->mode_flags = ctx->desc->mode_flags;
@@ -1655,6 +1647,7 @@ static void ili9881c_dsi_remove(struct mipi_dsi_device *dsi)
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
+	led_trigger_unregister_simple(ili9881c_off_trigger);
 }
 
 /* Unused: the vendor ships this table disabled and relies on the OTP */
