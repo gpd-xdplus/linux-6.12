@@ -328,6 +328,26 @@ void mtu3_insert_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 		mtu3_prepare_rx_gpd(mep, mreq);
 }
 
+/*
+ * Give GPDs, in queue order, to the requests that are waiting for room in the
+ * ring; only the tail of req_list can be waiting. Returns whether any went in.
+ */
+bool mtu3_qmu_refill(struct mtu3_ep *mep)
+{
+	struct mtu3_request *mreq;
+	bool added = false;
+
+	list_for_each_entry(mreq, &mep->req_list, list) {
+		if (mreq->gpd)
+			continue;
+		if (gpd_ring_empty(&mep->gpd_ring))
+			break;
+		mtu3_insert_gpd(mep, mreq);
+		added = true;
+	}
+	return added;
+}
+
 int mtu3_qmu_start(struct mtu3_ep *mep)
 {
 	struct mtu3 *mtu = mep->mtu;
@@ -583,15 +603,30 @@ static void qmu_done_rx(struct mtu3 *mtu, u8 epnum)
 		__func__, epnum, ring->dequeue, ring->enqueue);
 }
 
+/* Complete the requests the hardware has finished, as the done interrupt would. */
+void mtu3_qmu_reap(struct mtu3_ep *mep)
+{
+	if (mep->is_in)
+		qmu_done_tx(mep->mtu, mep->epnum);
+	else
+		qmu_done_rx(mep->mtu, mep->epnum);
+}
+
 static void qmu_done_isr(struct mtu3 *mtu, u32 done_status)
 {
 	int i;
 
 	for (i = 1; i < mtu->num_eps; i++) {
-		if (done_status & QMU_RX_DONE_INT(i))
+		if (done_status & QMU_RX_DONE_INT(i)) {
 			qmu_done_rx(mtu, i);
-		if (done_status & QMU_TX_DONE_INT(i))
+			if (mtu3_qmu_refill(mtu->out_eps + i))
+				mtu3_qmu_resume(mtu->out_eps + i);
+		}
+		if (done_status & QMU_TX_DONE_INT(i)) {
 			qmu_done_tx(mtu, i);
+			if (mtu3_qmu_refill(mtu->in_eps + i))
+				mtu3_qmu_resume(mtu->in_eps + i);
+		}
 	}
 }
 
