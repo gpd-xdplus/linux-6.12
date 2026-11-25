@@ -12,15 +12,15 @@
 #include <sound/jack.h>
 #include <sound/soc.h>
 
-/* The HDMI pair comes last so a board without HDMI can simply shorten the
- * card to DAI_LINK_HDMI links.
- */
+/* PCM device numbers follow this order: append new links at the end. */
 enum {
 	DAI_LINK_PLAYBACK,
 	DAI_LINK_CAPTURE,
 	DAI_LINK_CODEC_ADDA,
 	DAI_LINK_HDMI,
 	DAI_LINK_HDMI_BE,
+	DAI_LINK_BT_CAPTURE,
+	DAI_LINK_BT_BE,
 };
 
 /*
@@ -132,6 +132,17 @@ SND_SOC_DAILINK_DEFS(codec,
 			   COMP_CODEC(NULL, "mt6397-codec-rx-dai")), /* Capture */
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
+SND_SOC_DAILINK_DEFS(bt_capture,
+	DAILINK_COMP_ARRAY(COMP_CPU("DAI")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
+/* Bluetooth SCO: the connectivity chip's PCM on the merge interface. */
+SND_SOC_DAILINK_DEFS(bt_be,
+	DAILINK_COMP_ARRAY(COMP_CPU("MRG BT")),
+	DAILINK_COMP_ARRAY(COMP_DUMMY()),
+	DAILINK_COMP_ARRAY(COMP_EMPTY()));
+
 SND_SOC_DAILINK_DEFS(hdmi_be,
 	DAILINK_COMP_ARRAY(COMP_CPU("HDMIO")),
 	DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "i2s-hifi")),
@@ -178,6 +189,21 @@ static struct snd_soc_dai_link mt8173_mt6391_dais[] = {
 		.dpcm_playback = 1,
 		.init = mt8173_mt6391_hdmi_init,
 		SND_SOC_DAILINK_REG(hdmi_be),
+	},
+	[DAI_LINK_BT_CAPTURE] = {
+		.name = "BT Capture",
+		.stream_name = "BT Capture",
+		.trigger = {SND_SOC_DPCM_TRIGGER_POST, SND_SOC_DPCM_TRIGGER_POST},
+		.dynamic = 1,
+		.dpcm_capture = 1,
+		SND_SOC_DAILINK_REG(bt_capture),
+	},
+	[DAI_LINK_BT_BE] = {
+		.name = "MRG BT",
+		.no_pcm = 1,
+		.dpcm_playback = 1,
+		.dpcm_capture = 1,
+		SND_SOC_DAILINK_REG(bt_be),
 	},
 };
 
@@ -226,7 +252,8 @@ static int mt8173_mt6391_dev_probe(struct platform_device *pdev)
 		if (ret)
 			dev_warn(&pdev->dev, "no hdmi_audio switch: %d\n", ret);
 	} else {
-		card->num_links = DAI_LINK_HDMI;
+		mt8173_mt6391_dais[DAI_LINK_HDMI].ignore = 1;
+		mt8173_mt6391_dais[DAI_LINK_HDMI_BE].ignore = 1;
 	}
 
 	card->dev = &pdev->dev;
