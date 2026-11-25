@@ -21,12 +21,21 @@
  * per-block length tables that follow each plane, and written out as NV12M
  * or YUV420M: the conversion the VPU firmware otherwise does. The register
  * program is the firmware's, read back from the engines after its jobs.
+ *
+ * A frame runs as one GCE packet per pipe (reset, frame program, then each
+ * tile: program, mutex trigger, wait for the engines' done events), as
+ * mtk-mdp3 does. Without a GCE thread, or after a packet fails, the CPU
+ * writes the same program and polls each tile's end.
  */
 
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/mailbox_client.h>
+#include <linux/mailbox_controller.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -34,6 +43,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/sizes.h>
+#include <linux/soc/mediatek/mtk-cmdq.h>
 #include <linux/soc/mediatek/mtk-mmsys.h>
 #include <linux/soc/mediatek/mtk-mutex.h>
 #include <soc/mediatek/smi.h>
@@ -208,14 +219,47 @@ static bool direct_debug;
 module_param(direct_debug, bool, 0644);
 MODULE_PARM_DESC(direct_debug, "Log the frame and tile geometry");
 
+static bool direct_cmdq = true;
+module_param(direct_cmdq, bool, 0644);
+MODULE_PARM_DESC(direct_cmdq, "Run each pipe's frame as one GCE packet");
+
+/* Tile end in a packet, bits: 1 RDMA frame-done event, 2 WROT write-done
+ * event, 4 WROT's tile-done bit, 8 RDMA busy then idle. */
+#define MDP_END_RDMA_EOF	BIT(0)
+#define MDP_END_WROT_EOF	BIT(1)
+#define MDP_END_WROT_BIT	BIT(2)
+#define MDP_END_RDMA_IDLE	BIT(3)
+static unsigned int direct_cmdq_end[4] = { 3, 7, 3, 7 };
+module_param_array(direct_cmdq_end, uint, NULL, 0644);
+MODULE_PARM_DESC(direct_cmdq_end, "What ends a tile in a packet: pipe 1 one plane, pipe 1 YUV planes, pipe 0 likewise");
+
+static bool direct_cmdq_rst = true;
+module_param(direct_cmdq_rst, bool, 0644);
+MODULE_PARM_DESC(direct_cmdq_rst, "Reset the engines inside the packet instead of from the CPU first");
+
+/* Packets failing in a row before the frames stay on the CPU. */
+#define MDP_CMDQ_MAX_FAILS		3
+
+static unsigned int direct_cmdq_jobs, direct_cmdq_fails;
+module_param(direct_cmdq_jobs, uint, 0444);
+module_param(direct_cmdq_fails, uint, 0444);
+MODULE_PARM_DESC(direct_cmdq_fails, "Frames redone from the CPU after a failed packet");
+
+/* A packet's buffer: the widest packed frame on one pipe fits. */
+#define MDP_CMDQ_BUF_SIZE		SZ_64K
+
+enum { MDP_RDMA, MDP_RSZ, MDP_WROT, MDP_ENGINES };
+
 /* One MDP pipe: its engines, mmsys route, mutex modules and resets. */
 struct mdp_direct_pipe {
+	int		mbox;			/* index in the device's mboxes */
 	const char	*rst_names[3];
 	enum mtk_ddp_comp_id route[4];		/* RDMA ... WROT */
 	enum mtk_mutex_mod_index mods[3];	/* RDMA, RSZ, WROT */
 };
 
 static const struct mdp_direct_pipe mdp_pipe1 = {
+	.mbox = 0,
 	.rst_names = { "rdma1", "rsz2", "wrot1" },
 	.route = { DDP_COMPONENT_MDP_RDMA1, DDP_COMPONENT_MDP_RSZ2,
 		   DDP_COMPONENT_MDP_WROT1, DDP_COMPONENT_ID_MAX },
@@ -224,6 +268,7 @@ static const struct mdp_direct_pipe mdp_pipe1 = {
 };
 
 static const struct mdp_direct_pipe mdp_pipe0 = {
+	.mbox = 1,
 	.rst_names = { "rdma0", "rsz0", "wrot0" },
 	.route = { DDP_COMPONENT_MDP_RDMA0, DDP_COMPONENT_MDP_RSZ0,
 		   DDP_COMPONENT_MDP_PATH0, DDP_COMPONENT_MDP_WROT0 },
@@ -244,6 +289,16 @@ struct mtk_mdp_direct {
 	struct device	*larb;		/* the larb behind this pipe's two ports */
 	u32		port_rd, port_wr;
 	struct mtk_mdp_direct *p0;	/* pipe 0 view: RDMA0 -> RSZ0 -> WROT0 */
+	/* GCE: the pipe's thread, its packet and the engines as GCE addresses them */
+	struct cmdq_client cl;
+	struct cmdq_pkt	pkt;
+	struct cmdq_client_reg creg[MDP_ENGINES];
+	int		ev_rdma, ev_wrot;	/* frame-done events, -1 if none */
+	struct completion done;
+	int		sta;
+	u32		dbg_sel;
+	bool		rec;		/* register writes go into the packet */
+	unsigned int	cmdq_fails;	/* in a row */
 };
 
 /*
@@ -318,6 +373,18 @@ static inline void mdp_wr(void __iomem *base, u32 off, u32 val, u32 mask)
 	if (mask != 0xffffffff)
 		val = (readl(base + off) & ~mask) | (val & mask);
 	writel(val, base + off);
+}
+
+/* An engine register: into the pipe's packet while one is being built. */
+static void mdp_w(struct mtk_mdp_direct *d, int e, u32 off, u32 val, u32 mask)
+{
+	void __iomem *base = e == MDP_RDMA ? d->rdma : e == MDP_RSZ ? d->rsz : d->wrot;
+
+	if (d->rec)
+		cmdq_pkt_write_mask(&d->pkt, d->creg[e].subsys,
+				    d->creg[e].offset + off, val, mask);
+	else
+		mdp_wr(base, off, val, mask);
 }
 
 bool mtk_mdp_direct_fmt(const struct mtk_mdp_fmt *fmt)
@@ -461,53 +528,53 @@ static void mdp_direct_reset(struct mtk_mdp_direct *d)
 static void mdp_direct_frame_blk(struct mtk_mdp_direct *d,
 				 const struct mdp_direct_job *j)
 {
-	mdp_wr(d->rdma, RDMA_DMABUF_CON_2, 0, 0x7);
-	writel(0x370, d->rdma + RDMA_GMCIF_CON);
-	writel(RDMA_SRC_CON_MT21C, d->rdma + RDMA_SRC_CON);
-	writel(j->src, d->rdma + RDMA_SRC_BASE_0);
-	writel(j->src_uv, d->rdma + RDMA_SRC_BASE_1);
-	writel(0, d->rdma + RDMA_SRC_BASE_2);
-	writel(j->src_end, d->rdma + RDMA_SRC_END_0);
-	writel(j->src_uv_end, d->rdma + RDMA_SRC_END_1);
-	writel(0, d->rdma + RDMA_SRC_END_2);
-	writel(j->src_len, d->rdma + RDMA_UFO_LEN_0);
-	writel(j->src_uv_len, d->rdma + RDMA_UFO_LEN_1);
-	writel(j->src_pitch, d->rdma + RDMA_MF_BKGD_SIZE_IN_BYTE);
-	writel(j->uv_pitch, d->rdma + RDMA_SF_BKGD_SIZE_IN_BYTE);
-	writel(8, d->rdma + RDMA_BLK_C0);
-	writel(8, d->rdma + RDMA_BLK_C1);
-	writel(0x1200, d->rdma + RDMA_BLK_E0);
-	writel(0x20000660, d->rdma + RDMA_TRANSFORM_0);
-	writel(0x18060000, d->rdma + RDMA_BLK_208);
-	writel(0x400, d->rdma + RDMA_BLK_218);
-	writel(0x400, d->rdma + RDMA_BLK_228);
-	writel(0x400, d->rdma + RDMA_BLK_238);
-	writel(0x3000000, d->rdma + RDMA_DMABUF_CON_0);
-	writel(0x3000000, d->rdma + RDMA_ULTRA_TH_LOW_CON_0);
-	writel(0x3000000, d->rdma + RDMA_ULTRA_TH_HIGH_CON_1);
-	writel(0, d->rdma + RDMA_ULTRA_TH_HIGH_CON_0);
-	writel(0, d->rdma + RDMA_DMABUF_CON_1);
-	writel(0, d->rdma + RDMA_ULTRA_TH_LOW_CON_1);
+	mdp_w(d, MDP_RDMA, RDMA_DMABUF_CON_2, 0, 0x7);
+	mdp_w(d, MDP_RDMA, RDMA_GMCIF_CON, 0x370, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_CON, RDMA_SRC_CON_MT21C, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_BASE_0, j->src, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_BASE_1, j->src_uv, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_BASE_2, 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_END_0, j->src_end, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_END_1, j->src_uv_end, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_END_2, 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_UFO_LEN_0, j->src_len, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_UFO_LEN_1, j->src_uv_len, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_MF_BKGD_SIZE_IN_BYTE, j->src_pitch, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SF_BKGD_SIZE_IN_BYTE, j->uv_pitch, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_BLK_C0, 8, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_BLK_C1, 8, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_BLK_E0, 0x1200, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_TRANSFORM_0, 0x20000660, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_BLK_208, 0x18060000, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_BLK_218, 0x400, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_BLK_228, 0x400, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_BLK_238, 0x400, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_DMABUF_CON_0, 0x3000000, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_LOW_CON_0, 0x3000000, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_HIGH_CON_1, 0x3000000, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_HIGH_CON_0, 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_DMABUF_CON_1, 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_LOW_CON_1, 0, ~0U);
 
-	mdp_wr(d->rsz, RSZ_HORI_STEP, j->step_x, 0x7fffff);
-	mdp_wr(d->rsz, RSZ_VERT_STEP, j->step_y, 0x7fffff);
-	mdp_wr(d->rsz, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
+	mdp_w(d, MDP_RSZ, RSZ_HORI_STEP, j->step_x, 0x7fffff);
+	mdp_w(d, MDP_RSZ, RSZ_VERT_STEP, j->step_y, 0x7fffff);
+	mdp_w(d, MDP_RSZ, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
 
 	/* Packed or RGB out: WROT is programmed as for any such job. */
 	if (!j->yuv)
 		return;
 
-	writel(0x1000 | j->yuv, d->wrot + VIDO_CTRL);
-	writel(0x7000000, d->wrot + VIDO_DMA_PERF);
-	writel(j->dst_pitch, d->wrot + VIDO_STRIDE);
-	writel(j->dst_pitch_c, d->wrot + VIDO_STRIDE_C);
-	writel(j->dst_pitch_c, d->wrot + VIDO_STRIDE_V);
-	writel(0, d->wrot + VIDO_MAT_CTRL);
-	writel(0xff000000, d->wrot + VIDO_DITHER);
-	writel(BIT(31), d->wrot + VIDO_RSV_1);
-	writel(j->dst, d->wrot + VIDO_BASE_ADDR);
-	writel(j->dst_c, d->wrot + VIDO_BASE_ADDR_C);
-	writel(j->yuv == WROT_FMT_NV12 ? 0 : j->dst_v, d->wrot + VIDO_BASE_ADDR_V);
+	mdp_w(d, MDP_WROT, VIDO_CTRL, 0x1000 | j->yuv, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_DMA_PERF, 0x7000000, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_STRIDE, j->dst_pitch, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_STRIDE_C, j->dst_pitch_c, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_STRIDE_V, j->dst_pitch_c, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_MAT_CTRL, 0, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_DITHER, 0xff000000, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_RSV_1, BIT(31), ~0U);
+	mdp_w(d, MDP_WROT, VIDO_BASE_ADDR, j->dst, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_BASE_ADDR_C, j->dst_c, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_BASE_ADDR_V, j->yuv == WROT_FMT_NV12 ? 0 : j->dst_v, ~0U);
 }
 
 static void mdp_direct_frame(struct mtk_mdp_direct *d,
@@ -529,35 +596,35 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	 * RDMA1: linear source, no UFO, no block mode. Bit 14 is the red/blue
 	 * order its RGB to YUV matrix needs.
 	 */
-	mdp_wr(d->rdma, RDMA_DMABUF_CON_2, 0, 0x7);
-	mdp_wr(d->rdma, RDMA_GMCIF_CON, 0x10071, 0x30071);
-	mdp_wr(d->rdma, RDMA_SRC_CON,
+	mdp_w(d, MDP_RDMA, RDMA_DMABUF_CON_2, 0, 0x7);
+	mdp_w(d, MDP_RDMA, RDMA_GMCIF_CON, 0x10071, 0x30071);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_CON,
 	       j->nv12 ? (j->alt ? RDMA_SRC_CON_NV16 : RDMA_SRC_CON_NV12) :
 	       (0x80000 | 0x600 | fmt) ^ (j->pack ? BIT(14) : 0),
 	       0x3c8fe0f);
-	writel(j->src, d->rdma + RDMA_SRC_BASE_0);
-	writel(j->nv12 ? j->src_uv : 0, d->rdma + RDMA_SRC_BASE_1);
-	writel(0, d->rdma + RDMA_SRC_BASE_2);
-	writel(j->src_end, d->rdma + RDMA_SRC_END_0);
-	writel(j->nv12 ? j->src_uv_end : 0, d->rdma + RDMA_SRC_END_1);
-	writel(0, d->rdma + RDMA_SRC_END_2);
-	mdp_wr(d->rdma, RDMA_MF_BKGD_SIZE_IN_BYTE, j->src_pitch, 0x1fffff);
-	mdp_wr(d->rdma, RDMA_SF_BKGD_SIZE_IN_BYTE, j->nv12 ? j->uv_pitch : 0,
+	mdp_w(d, MDP_RDMA, RDMA_SRC_BASE_0, j->src, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_BASE_1, j->nv12 ? j->src_uv : 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_BASE_2, 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_END_0, j->src_end, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_END_1, j->nv12 ? j->src_uv_end : 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_END_2, 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_MF_BKGD_SIZE_IN_BYTE, j->src_pitch, 0x1fffff);
+	mdp_w(d, MDP_RDMA, RDMA_SF_BKGD_SIZE_IN_BYTE, j->nv12 ? j->uv_pitch : 0,
 	       0x1fffff);
 	/* RGB to BT.601 YUV is table 2 with the transform bit; YUV reads raw. */
-	mdp_wr(d->rdma, RDMA_TRANSFORM_0,
+	mdp_w(d, MDP_RDMA, RDMA_TRANSFORM_0,
 	       csc && !j->nv12 ? (BIT(16) | (direct_pack_mat << 24)) : 0, 0xf110000);
-	writel(0x8080808, d->rdma + RDMA_ULTRA_TH_HIGH_CON_0);
-	writel(0x4040404, d->rdma + RDMA_DMABUF_CON_1);
-	writel(0x4040404, d->rdma + RDMA_ULTRA_TH_LOW_CON_1);
-	mdp_wr(d->rdma, RDMA_DMABUF_CON_0, 0x7000024, 0x700007f);
-	mdp_wr(d->rdma, RDMA_ULTRA_TH_LOW_CON_0, 0x3000013, 0x700003f);
-	mdp_wr(d->rdma, RDMA_ULTRA_TH_HIGH_CON_1, 0x3000013, 0x700001f);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_HIGH_CON_0, 0x8080808, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_DMABUF_CON_1, 0x4040404, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_LOW_CON_1, 0x4040404, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_DMABUF_CON_0, 0x7000024, 0x700007f);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_LOW_CON_0, 0x3000013, 0x700003f);
+	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_HIGH_CON_1, 0x3000013, 0x700001f);
 
 	/* RSZ2 */
-	mdp_wr(d->rsz, RSZ_HORI_STEP, j->step_x, 0x7fffff);
-	mdp_wr(d->rsz, RSZ_VERT_STEP, j->step_y, 0x7fffff);
-	mdp_wr(d->rsz, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
+	mdp_w(d, MDP_RSZ, RSZ_HORI_STEP, j->step_x, 0x7fffff);
+	mdp_w(d, MDP_RSZ, RSZ_VERT_STEP, j->step_y, 0x7fffff);
+	mdp_w(d, MDP_RSZ, RSZ_CONTROL, j->rsz_ctrl, 0x7ff1df3);
 
 wrot:
 	/*
@@ -566,26 +633,26 @@ wrot:
 	 */
 	/* Bits 31 and 29 pick the chroma sample down and across: a packed
 	 * job sets only the one along its written lines. */
-	mdp_wr(d->wrot, VIDO_CTRL,
+	mdp_w(d, MDP_WROT, VIDO_CTRL,
 	       0x4000 | rot_enc | (j->flip ? BIT(24) : 0) |
 	       (!j->pack ? BIT(31) | BIT(29) :
 		j->rot == 90 || j->rot == 270 ? BIT(29) : BIT(31)) | 0x1000 |
 	       ((j->pack ? j->odd : j->nv12 || j->blk) ? BIT(8) : 0) | out,
 	       0xf131510f);
-	mdp_wr(d->wrot, VIDO_DMA_PREULTRA, 0x6005c, 0xffffff);
-	mdp_wr(d->wrot, VIDO_STRIDE, j->dst_pitch, 0xffff);
-	mdp_wr(d->wrot, VIDO_STRIDE_C, 0, 0xffff);
-	mdp_wr(d->wrot, VIDO_STRIDE_V, 0, 0xffff);
-	mdp_wr(d->wrot, VIDO_DMA_PERF, 0x7000000, 0x1f000000);
+	mdp_w(d, MDP_WROT, VIDO_DMA_PREULTRA, 0x6005c, 0xffffff);
+	mdp_w(d, MDP_WROT, VIDO_STRIDE, j->dst_pitch, 0xffff);
+	mdp_w(d, MDP_WROT, VIDO_STRIDE_C, 0, 0xffff);
+	mdp_w(d, MDP_WROT, VIDO_STRIDE_V, 0, 0xffff);
+	mdp_w(d, MDP_WROT, VIDO_DMA_PERF, 0x7000000, 0x1f000000);
 	/* YUV to RGB: matrix by source profile; bit 0 enables it. */
-	mdp_wr(d->wrot, VIDO_MAT_CTRL,
+	mdp_w(d, MDP_WROT, VIDO_MAT_CTRL,
 	       j->pack ? 0 : j->nv12 || j->blk ? (1 | (j->mat << 4)) :
 	       direct_csc ? (1 | (WROT_MAT_BT601 << 4)) : 0, 0xf3);
-	mdp_wr(d->wrot, VIDO_DITHER, 0xff000000, 0xff000000);
-	mdp_wr(d->wrot, VIDO_RSV_1, BIT(31), BIT(31));
-	writel(j->dst, d->wrot + VIDO_BASE_ADDR);
-	writel(0, d->wrot + VIDO_BASE_ADDR_C);
-	writel(0, d->wrot + VIDO_BASE_ADDR_V);
+	mdp_w(d, MDP_WROT, VIDO_DITHER, 0xff000000, 0xff000000);
+	mdp_w(d, MDP_WROT, VIDO_RSV_1, BIT(31), BIT(31));
+	mdp_w(d, MDP_WROT, VIDO_BASE_ADDR, j->dst, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_BASE_ADDR_C, 0, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_BASE_ADDR_V, 0, ~0U);
 }
 
 static void mdp_direct_tile(struct mtk_mdp_direct *d,
@@ -619,33 +686,33 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 
 	/* WROT1 */
 	if (j->yuv) {
-		writel(o0, d->wrot + VIDO_OFST_ADDR);
-		writel(j->yuv == WROT_FMT_NV12 ? o0 : o0 / 2, d->wrot + VIDO_OFST_ADDR_C);
-		writel(j->yuv == WROT_FMT_NV12 ? o0 : o0 / 2, d->wrot + VIDO_OFST_ADDR_V);
-		writel((tw << 16) | 0x3000, d->wrot + VIDO_MAIN_BUF_SIZE);
+		mdp_w(d, MDP_WROT, VIDO_OFST_ADDR, o0, ~0U);
+		mdp_w(d, MDP_WROT, VIDO_OFST_ADDR_C, j->yuv == WROT_FMT_NV12 ? o0 : o0 / 2, ~0U);
+		mdp_w(d, MDP_WROT, VIDO_OFST_ADDR_V, j->yuv == WROT_FMT_NV12 ? o0 : o0 / 2, ~0U);
+		mdp_w(d, MDP_WROT, VIDO_MAIN_BUF_SIZE, (tw << 16) | 0x3000, ~0U);
 	} else {
-		mdp_wr(d->wrot, VIDO_OFST_ADDR, mdp_wrot_tile_addr(j, o0), 0xfffffff);
-		mdp_wr(d->wrot, VIDO_OFST_ADDR_C, 0, 0xfffffff);
-		mdp_wr(d->wrot, VIDO_OFST_ADDR_V, 0, 0xfffffff);
-		mdp_wr(d->wrot, VIDO_MAIN_BUF_SIZE, mdp_wrot_main_buf(tw), 0x1fff7f00);
+		mdp_w(d, MDP_WROT, VIDO_OFST_ADDR, mdp_wrot_tile_addr(j, o0), 0xfffffff);
+		mdp_w(d, MDP_WROT, VIDO_OFST_ADDR_C, 0, 0xfffffff);
+		mdp_w(d, MDP_WROT, VIDO_OFST_ADDR_V, 0, 0xfffffff);
+		mdp_w(d, MDP_WROT, VIDO_MAIN_BUF_SIZE, mdp_wrot_main_buf(tw), 0x1fff7f00);
 	}
-	mdp_wr(d->wrot, VIDO_IN_SIZE, tw | j->h << 16, 0x1fff1fff);
-	mdp_wr(d->wrot, VIDO_TAR_SIZE, tw | j->h << 16, 0x1fff1fff);
-	mdp_wr(d->wrot, VIDO_CROP_OFST, 0, 0x1fff1fff);
-	mdp_wr(d->wrot, VIDO_ROT_EN, 1, 1);
+	mdp_w(d, MDP_WROT, VIDO_IN_SIZE, tw | j->h << 16, 0x1fff1fff);
+	mdp_w(d, MDP_WROT, VIDO_TAR_SIZE, tw | j->h << 16, 0x1fff1fff);
+	mdp_w(d, MDP_WROT, VIDO_CROP_OFST, 0, 0x1fff1fff);
+	mdp_w(d, MDP_WROT, VIDO_ROT_EN, 1, 1);
 
 	/* RSZ2: bit 31 of the input word mirrors the last input column. */
-	mdp_wr(d->rsz, RSZ_INPUT_IMAGE, iw | j->in_h << 16 | (i1 & 1) << 31,
+	mdp_w(d, MDP_RSZ, RSZ_INPUT_IMAGE, iw | j->in_h << 16 | (i1 & 1) << 31,
 	       0xdfff1fff);
-	mdp_wr(d->rsz, RSZ_LUMA_H_INT, xint, 0x1fff);
-	mdp_wr(d->rsz, RSZ_LUMA_H_SUB, xsub, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_LUMA_V_INT, mdp_pack_lower(j) ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
-	mdp_wr(d->rsz, RSZ_LUMA_V_SUB, mdp_pack_lower(j) ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_CHROMA_H_INT, xint, 0x1fff);
-	mdp_wr(d->rsz, RSZ_CHROMA_H_SUB, xsub, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_CHROMA_V_INT, mdp_pack_lower(j) ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
-	mdp_wr(d->rsz, RSZ_CHROMA_V_SUB, mdp_pack_lower(j) ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
-	mdp_wr(d->rsz, RSZ_OUTPUT_IMAGE,
+	mdp_w(d, MDP_RSZ, RSZ_LUMA_H_INT, xint, 0x1fff);
+	mdp_w(d, MDP_RSZ, RSZ_LUMA_H_SUB, xsub, 0x1fffff);
+	mdp_w(d, MDP_RSZ, RSZ_LUMA_V_INT, mdp_pack_lower(j) ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
+	mdp_w(d, MDP_RSZ, RSZ_LUMA_V_SUB, mdp_pack_lower(j) ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
+	mdp_w(d, MDP_RSZ, RSZ_CHROMA_H_INT, xint, 0x1fff);
+	mdp_w(d, MDP_RSZ, RSZ_CHROMA_H_SUB, xsub, 0x1fffff);
+	mdp_w(d, MDP_RSZ, RSZ_CHROMA_V_INT, mdp_pack_lower(j) ? j->v_ofs / RSZ_UNIT : 0, 0x1fff);
+	mdp_w(d, MDP_RSZ, RSZ_CHROMA_V_SUB, mdp_pack_lower(j) ? j->v_ofs % RSZ_UNIT : 0, 0x1fffff);
+	mdp_w(d, MDP_RSZ, RSZ_OUTPUT_IMAGE,
 	       tw | j->h << 16 | (o1 < j->w - 1 ? BIT(31) : 0), 0x9fff1fff);
 
 	/* RDMA1 */
@@ -657,30 +724,30 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 		u32 rows = j->crop_y / 32, yo = j->crop_y % 32;
 		u32 ofs = xa * 32 + rows * j->src_pitch, ofs_c = xa * 16 + rows * j->uv_pitch;
 
-		mdp_wr(d->rdma, RDMA_EN, 1, 1);
-		writel(0x10, d->rdma + RDMA_CON);
-		writel(ofs, d->rdma + RDMA_SRC_OFFSET_0);
-		writel(ofs_c, d->rdma + RDMA_SRC_OFFSET_1);
-		writel(ofs_c, d->rdma + RDMA_SRC_OFFSET_2);
-		writel(ofs, d->rdma + RDMA_UFO_OFFSET);
-		writel(bw | ALIGN(j->in_h + yo, 32) << 16, d->rdma + RDMA_MF_SRC_SIZE);
-		writel(iw | j->in_h << 16, d->rdma + RDMA_MF_CLIP_SIZE);
-		writel(yo << 16 | (x0 - xa), d->rdma + RDMA_MF_OFFSET_1);
-		writel((bw / 2) << 16 | 0x200, d->rdma + RDMA_BLK_LINE_0);
-		writel((bw / 2) << 16 | 0x100, d->rdma + RDMA_BLK_LINE_1);
-		writel(lw << 16 | lw / 8, d->rdma + RDMA_BLK_BUF_0);
-		writel((lw / 2) << 16 | lw / 16, d->rdma + RDMA_BLK_BUF_1);
+		mdp_w(d, MDP_RDMA, RDMA_EN, 1, 1);
+		mdp_w(d, MDP_RDMA, RDMA_CON, 0x10, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_SRC_OFFSET_0, ofs, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_SRC_OFFSET_1, ofs_c, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_SRC_OFFSET_2, ofs_c, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_UFO_OFFSET, ofs, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_MF_SRC_SIZE, bw | ALIGN(j->in_h + yo, 32) << 16, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_MF_CLIP_SIZE, iw | j->in_h << 16, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_MF_OFFSET_1, yo << 16 | (x0 - xa), ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_BLK_LINE_0, (bw / 2) << 16 | 0x200, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_BLK_LINE_1, (bw / 2) << 16 | 0x100, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_BLK_BUF_0, lw << 16 | lw / 8, ~0U);
+		mdp_w(d, MDP_RDMA, RDMA_BLK_BUF_1, (lw / 2) << 16 | lw / 16, ~0U);
 		return;
 	}
-	mdp_wr(d->rdma, RDMA_EN, 1, 1);
-	mdp_wr(d->rdma, RDMA_CON, 0x1010, 0x1110);
+	mdp_w(d, MDP_RDMA, RDMA_EN, 1, 1);
+	mdp_w(d, MDP_RDMA, RDMA_CON, 0x1010, 0x1110);
 	/* NV12: one byte of luma and one CbCr byte per column. */
-	writel(j->nv12 ? i0 : i0 * 4, d->rdma + RDMA_SRC_OFFSET_0);
-	writel(j->nv12 ? i0 : 0, d->rdma + RDMA_SRC_OFFSET_1);
-	writel(j->nv12 ? i0 : 0, d->rdma + RDMA_SRC_OFFSET_2);
-	mdp_wr(d->rdma, RDMA_MF_SRC_SIZE, iw | j->in_h << 16, 0x1fff1fff);
-	mdp_wr(d->rdma, RDMA_MF_CLIP_SIZE, iw | j->in_h << 16, 0x1fff1fff);
-	mdp_wr(d->rdma, RDMA_MF_OFFSET_1, 0, 0x3f001f);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_OFFSET_0, j->nv12 ? i0 : i0 * 4, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_OFFSET_1, j->nv12 ? i0 : 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_SRC_OFFSET_2, j->nv12 ? i0 : 0, ~0U);
+	mdp_w(d, MDP_RDMA, RDMA_MF_SRC_SIZE, iw | j->in_h << 16, 0x1fff1fff);
+	mdp_w(d, MDP_RDMA, RDMA_MF_CLIP_SIZE, iw | j->in_h << 16, 0x1fff1fff);
+	mdp_w(d, MDP_RDMA, RDMA_MF_OFFSET_1, 0, 0x3f001f);
 }
 
 static void mdp_direct_dump(struct mtk_mdp_direct *d)
@@ -764,6 +831,282 @@ static int mdp_direct_kick(struct mtk_mdp_direct *d)
 	mdp_wr(d->rdma, RDMA_EN, 0, 1);
 	mdp_wr(d->wrot, VIDO_ROT_EN, 0, 1);
 	return 0;
+}
+
+static void mdp_cmdq_poll(struct mtk_mdp_direct *d, int e, u32 off, u32 val, u32 mask)
+{
+	cmdq_pkt_poll_mask(&d->pkt, d->creg[e].subsys, d->creg[e].offset + off,
+			   val, mask);
+}
+
+/* The engine resets of mdp_direct_reset(), waited for by the GCE thread. */
+static void mdp_cmdq_reset(struct mtk_mdp_direct *d)
+{
+	mdp_w(d, MDP_RDMA, RDMA_RESET, 1, ~0U);
+	mdp_cmdq_poll(d, MDP_RDMA, RDMA_MON_STA_1, BIT(8), BIT(8));
+	mdp_w(d, MDP_RDMA, RDMA_RESET, 0, ~0U);
+
+	mdp_w(d, MDP_RSZ, RSZ_ENABLE, BIT(16), BIT(16));
+	mdp_w(d, MDP_RSZ, RSZ_ENABLE, 0, BIT(16));
+	mdp_w(d, MDP_RSZ, RSZ_ENABLE, 1, 1);
+
+	/* An idle WROT never shows the reset in its status: no wait for it. */
+	mdp_w(d, MDP_WROT, VIDO_SOFT_RST, 1, ~0U);
+	mdp_w(d, MDP_WROT, VIDO_SOFT_RST, 0, ~0U);
+	mdp_cmdq_poll(d, MDP_WROT, VIDO_SOFT_RST_STAT, 0, 1);
+}
+
+static u32 mdp_cmdq_end(const struct mtk_mdp_direct *d, const struct mdp_direct_job *j)
+{
+	return direct_cmdq_end[(d->pipe == &mdp_pipe0) * 2 + !!j->yuv];
+}
+
+/* Trigger the programmed tile and wait for it, all inside the packet. */
+static void mdp_cmdq_kick(struct mtk_mdp_direct *d, const struct mdp_direct_job *j)
+{
+	u32 end = mdp_cmdq_end(d, j);
+
+	if (end & MDP_END_RDMA_EOF)
+		cmdq_pkt_clear_event(&d->pkt, d->ev_rdma);
+	if (end & MDP_END_WROT_EOF)
+		cmdq_pkt_clear_event(&d->pkt, d->ev_wrot);
+	mtk_mutex_enable_by_cmdq(d->mutex, &d->pkt);
+	if (end & MDP_END_RDMA_IDLE) {
+		mdp_cmdq_poll(d, MDP_RDMA, RDMA_MON_STA_1, 0, BIT(8));
+		mdp_cmdq_poll(d, MDP_RDMA, RDMA_MON_STA_1, BIT(8), BIT(8));
+	}
+	if (end & MDP_END_RDMA_EOF)
+		cmdq_pkt_wfe(&d->pkt, d->ev_rdma, true);
+	if (end & MDP_END_WROT_EOF)
+		cmdq_pkt_wfe(&d->pkt, d->ev_wrot, true);
+	/* The write-done event comes before a second or third plane has landed. */
+	if (end & MDP_END_WROT_BIT) {
+		mdp_w(d, MDP_WROT, VIDO_DBG_SEL, WROT_DBG_DONE << 8, ~0U);
+		mdp_cmdq_poll(d, MDP_WROT, VIDO_DBG_OUT, BIT(5), BIT(5));
+		mdp_w(d, MDP_WROT, VIDO_DBG_SEL, d->dbg_sel, ~0U);
+	}
+	mtk_mutex_disable_by_cmdq(d->mutex, &d->pkt);
+	mdp_w(d, MDP_RDMA, RDMA_EN, 0, 1);
+	mdp_w(d, MDP_WROT, VIDO_ROT_EN, 0, 1);
+}
+
+static void mdp_cmdq_cb(struct mbox_client *cl, void *mssg)
+{
+	struct cmdq_client *client = container_of(cl, struct cmdq_client, client);
+	struct mtk_mdp_direct *d = container_of(client, struct mtk_mdp_direct, cl);
+	struct cmdq_cb_data *data = mssg;
+
+	d->sta = data->sta;
+	complete(&d->done);
+}
+
+static int mdp_cmdq_open(struct mtk_mdp_direct *d)
+{
+	struct mbox_chan *chan;
+
+	d->cl.client.dev = d->dev;
+	d->cl.client.tx_block = false;
+	d->cl.client.knows_txdone = true;
+	d->cl.client.rx_callback = mdp_cmdq_cb;
+	chan = mbox_request_channel(&d->cl.client, d->pipe->mbox);
+	if (IS_ERR(chan))
+		return PTR_ERR(chan);
+	d->cl.chan = chan;
+	if (!d->pkt.va_base && cmdq_pkt_create(&d->cl, &d->pkt, MDP_CMDQ_BUF_SIZE)) {
+		mbox_free_channel(chan);
+		d->cl.chan = NULL;
+		return -ENOMEM;
+	}
+	d->pkt.cl = &d->cl;
+	init_completion(&d->done);
+	return 0;
+}
+
+/* Can this pipe run the job as a packet: a thread, GCE addresses, its events. */
+static bool mdp_cmdq_ok(const struct mtk_mdp_direct *d, const struct mdp_direct_job *j)
+{
+	u32 end = mdp_cmdq_end(d, j);
+	int e;
+
+	if (!d->cl.chan || !end)
+		return false;
+	for (e = 0; e < MDP_ENGINES; e++)
+		if (!d->creg[e].size)
+			return false;
+	return !((end & MDP_END_RDMA_EOF) && d->ev_rdma < 0) &&
+	       !((end & MDP_END_WROT_EOF) && d->ev_wrot < 0);
+}
+
+static void mdp_cmdq_begin(struct mtk_mdp_direct *d)
+{
+	if (!direct_cmdq_rst)
+		mdp_direct_reset(d);
+	d->dbg_sel = readl(d->wrot + VIDO_DBG_SEL);
+	d->pkt.cmd_buf_size = 0;
+	d->rec = true;
+	if (direct_cmdq_rst)
+		mdp_cmdq_reset(d);
+}
+
+static int mdp_cmdq_send(struct mtk_mdp_direct *d)
+{
+	struct device *gce = d->cl.chan->mbox->dev;
+	int ret;
+
+	mdp_w(d, MDP_RSZ, RSZ_ENABLE, 0, 1);
+	cmdq_pkt_finalize(&d->pkt);
+	d->rec = false;
+	if (d->pkt.cmd_buf_size > d->pkt.buf_size)
+		return -ENOSPC;
+	/* The GCE stays clocked until the packet is collected. */
+	ret = pm_runtime_resume_and_get(gce);
+	if (ret)
+		return ret;
+	dma_sync_single_for_device(gce, d->pkt.pa_base, d->pkt.cmd_buf_size,
+				   DMA_TO_DEVICE);
+	reinit_completion(&d->done);
+	ret = mbox_send_message(d->cl.chan, &d->pkt);
+	if (ret < 0) {
+		pm_runtime_put_autosuspend(gce);
+		return ret;
+	}
+	mbox_client_txdone(d->cl.chan, 0);
+	return 0;
+}
+
+/* A thread that will not stop (stuck in a poll) is torn down and reopened. */
+static void mdp_cmdq_abort(struct mtk_mdp_direct *d)
+{
+	if (mbox_flush(d->cl.chan, 2000) >= 0)
+		return;
+	mbox_free_channel(d->cl.chan);
+	d->cl.chan = NULL;
+	if (mdp_cmdq_open(d))
+		dev_err(d->dev, "GCE thread lost, frames run from the CPU\n");
+}
+
+static int mdp_cmdq_wait(struct mtk_mdp_direct *d, unsigned int tiles)
+{
+	struct device *gce = d->cl.chan->mbox->dev;
+	unsigned long to = usecs_to_jiffies(direct_timeout_us) * (tiles + 1);
+	int ret;
+
+	if (wait_for_completion_timeout(&d->done, to)) {
+		ret = d->sta;
+	} else {
+		dev_err(d->dev, "GCE packet timed out (pipe %d)\n",
+			d->pipe == &mdp_pipe1);
+		mdp_direct_dump(d);
+		mdp_cmdq_abort(d);
+		ret = -ETIMEDOUT;
+	}
+	pm_runtime_mark_last_busy(gce);
+	pm_runtime_put_autosuspend(gce);
+	return ret;
+}
+
+/* Tile edges on 16-pixel boundaries: tile k of n across w output columns. */
+static u32 mdp_tile_x0(u32 w, u32 n, u32 k)
+{
+	return round_down(k * w / n, 16);
+}
+
+static u32 mdp_tile_x1(u32 w, u32 n, u32 k)
+{
+	return k + 1 == n ? w - 1 : round_down((k + 1) * w / n, 16) - 1;
+}
+
+/* A packed frame's second pass: the odd lines, one line down, chroma swapped. */
+static bool mdp_direct_next_pass(struct mdp_direct_job *j)
+{
+	if (!j->pack || j->odd)
+		return false;
+	j->odd = true;
+	j->dst += j->dst_pitch / 2;
+	if (j->alt)
+		j->src += mdp_pack_lower(j) ? j->src_line : -j->src_line;
+	return true;
+}
+
+/* The whole frame as one packet per pipe; pipe 0 takes every other tile. */
+static noinline int mdp_cmdq_frame(struct mtk_mdp_direct *d, bool dual,
+				   const struct mdp_direct_job *job, u32 n)
+{
+	struct mtk_mdp_direct *p, *p0 = dual ? d->p0 : NULL;
+	struct mdp_direct_job j = *job;
+	int ret, ret0 = 0;
+	u32 k;
+
+	mdp_cmdq_begin(d);
+	if (p0)
+		mdp_cmdq_begin(p0);
+	do {
+		mdp_direct_frame(d, &j);
+		if (p0)
+			mdp_direct_frame(p0, &j);
+		for (k = 0; k < n; k++) {
+			p = p0 && (k & 1) ? p0 : d;
+			mdp_direct_tile(p, &j, mdp_tile_x0(j.w, n, k),
+					mdp_tile_x1(j.w, n, k));
+			mdp_cmdq_kick(p, &j);
+		}
+	} while (mdp_direct_next_pass(&j));
+
+	ret = mdp_cmdq_send(d);
+	if (p0)
+		ret0 = mdp_cmdq_send(p0);
+	if (!ret)
+		ret = mdp_cmdq_wait(d, 2 * n);
+	if (p0 && !ret0)
+		ret0 = mdp_cmdq_wait(p0, 2 * n);
+	ret = ret ?: ret0;
+	if (ret) {
+		/* Stop what the packets left running; the caller resets. */
+		mtk_mutex_disable(d->mutex);
+		if (p0)
+			mtk_mutex_disable(p0->mutex);
+	}
+	return ret;
+}
+
+/* The same frame from the CPU, each tile's end polled. */
+static int mdp_cpu_frame(struct mtk_mdp_direct *d, bool dual,
+			 const struct mdp_direct_job *job, u32 n)
+{
+	struct mdp_direct_job j = *job;
+	int ret = 0, ret0;
+	u32 k;
+
+	mdp_direct_reset(d);
+	if (dual)
+		mdp_direct_reset(d->p0);
+	do {
+		mdp_direct_frame(d, &j);
+		if (dual)
+			mdp_direct_frame(d->p0, &j);
+		for (k = 0; k < n && !ret; k += dual ? 2 : 1) {
+			mdp_direct_tile(d, &j, mdp_tile_x0(j.w, n, k),
+					mdp_tile_x1(j.w, n, k));
+			if (!dual) {
+				ret = mdp_direct_kick(d);
+				continue;
+			}
+			if (k + 1 < n)
+				mdp_direct_tile(d->p0, &j, mdp_tile_x0(j.w, n, k + 1),
+						mdp_tile_x1(j.w, n, k + 1));
+			mdp_direct_start(d);
+			if (k + 1 < n)
+				mdp_direct_start(d->p0);
+			ret = mdp_direct_finish(d);
+			ret0 = k + 1 < n ? mdp_direct_finish(d->p0) : 0;
+			ret = ret ?: ret0;
+		}
+	} while (!ret && mdp_direct_next_pass(&j));
+
+	if (dual)
+		mdp_wr(d->p0->rsz, RSZ_ENABLE, 0, 1);
+	mdp_wr(d->rsz, RSZ_ENABLE, 0, 1);
+	return ret;
 }
 
 /* A decoder frame: whole MT21C planes in, same-size NV12M/YUV420M out. */
@@ -1190,6 +1533,11 @@ static int mdp_direct_bind(struct mtk_mdp_direct *d)
 	}
 	ret = mdp_direct_bind_pipe(d, mutex_dev);
 	put_device(mutex_dev);
+	/* No GCE thread is no error: that pipe's frames run from the CPU. */
+	if (!ret && mdp_cmdq_open(d))
+		dev_info(d->dev, "no GCE thread, frames run from the CPU\n");
+	if (!ret && d->p0 && d->p0->mutex)
+		mdp_cmdq_open(d->p0);
 out:
 	mutex_unlock(&lock);
 	return ret;
@@ -1234,9 +1582,9 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 {
 	struct mtk_mdp_direct *d = ctx->mdp_dev->direct;
 	struct mdp_direct_job j = { };
-	u32 limit, n, k, x0, x1, ostd;
-	int ret, ret0;
-	bool dual_rgb, dual = false;
+	u32 limit, n, ostd;
+	bool dual = false, cmdq;
+	int ret;
 
 	if (!d)
 		return -ENODEV;
@@ -1247,7 +1595,18 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	ret = mdp_direct_setup(ctx, &j);
 	if (ret)
 		return ret;
-	dual_rgb = direct_dual && direct_dual_rgb && !j.yuv && !direct_tile_us;
+
+	/* Tiles within the WROT limit. */
+	limit = (j.rot == 90 || j.rot == 270) ? WROT_TILE_W_ROT : WROT_TILE_W;
+	if (j.yuv)
+		limit = WROT_TILE_W_YUV + 16;
+	n = DIV_ROUND_UP(j.w, limit - 16);
+	/* NV12 also caps each tile's input width (plus the filter's margin). */
+	if (j.nv12)
+		n = max(n, DIV_ROUND_UP(j.in_w, RDMA_TILE_IN_NV12 - 32));
+	/* A block-mode source is read in tiles as narrow as its YUV jobs'. */
+	if (j.blk && !j.yuv)
+		n = max(n, DIV_ROUND_UP(j.in_w, WROT_TILE_W_YUV - 32));
 
 	ret = mdp_direct_mutex_on(d);
 	if (ret)
@@ -1260,76 +1619,45 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	       time_before(jiffies, mdp_pack_seen + HZ / 10) ? direct_pack_rgb_ostd : 0;
 	if (ostd)
 		mdp_direct_ostd(d, ostd, j.pack ? direct_pack_ostd_rd : ostd);
-	mdp_direct_reset(d);
-	mdp_direct_frame(d, &j);
 
 	/* Block-mode YUV, and RGB: pipe 0 takes every other tile. */
-	if (((direct_dual && j.blk && j.yuv && !direct_tile_us) || dual_rgb) &&
-	    mdp_pipe0_get(d)) {
+	if (n > 1 && direct_dual && !direct_tile_us &&
+	    (j.yuv ? j.blk : direct_dual_rgb) && mdp_pipe0_get(d)) {
 		if (mdp_direct_mutex_on(d->p0)) {
 			pm_runtime_put(mdp_pipe0_dev);
 		} else {
 			dual = true;
 			mdp_direct_route(d->p0, true);
-			mdp_direct_reset(d->p0);
-			mdp_direct_frame(d->p0, &j);
 		}
 	}
 
-	/* Tile edges on 16-pixel boundaries, each within the WROT limit. */
-	limit = (j.rot == 90 || j.rot == 270) ? WROT_TILE_W_ROT : WROT_TILE_W;
-	if (j.yuv)
-		limit = WROT_TILE_W_YUV + 16;
-	n = DIV_ROUND_UP(j.w, limit - 16);
-	/* NV12 also caps each tile's input width (plus the filter's margin). */
-	if (j.nv12)
-		n = max(n, DIV_ROUND_UP(j.in_w, RDMA_TILE_IN_NV12 - 32));
-	/* A block-mode source is read in tiles as narrow as its YUV jobs'. */
-	if (j.blk && !j.yuv)
-		n = max(n, DIV_ROUND_UP(j.in_w, WROT_TILE_W_YUV - 32));
-#define TILE_X0(k)	round_down((k) * j.w / n, 16)
-#define TILE_X1(k)	((k) + 1 == n ? j.w - 1 : round_down(((k) + 1) * j.w / n, 16) - 1)
-again:
-	for (k = 0; k < n && !ret; k += dual ? 2 : 1) {
-		x0 = TILE_X0(k);
-		x1 = TILE_X1(k);
-		mdp_direct_tile(d, &j, x0, x1);
-		if (!dual) {
-			ret = mdp_direct_kick(d);
-			continue;
+	cmdq = direct_cmdq && !direct_tile_us && mdp_cmdq_ok(d, &j) &&
+	       (!dual || mdp_cmdq_ok(d->p0, &j));
+	if (cmdq) {
+		direct_cmdq_jobs++;
+		ret = mdp_cmdq_frame(d, dual, &j, n);
+		if (!ret) {
+			d->cmdq_fails = 0;
+		} else {
+			direct_cmdq_fails++;
+			dev_warn_ratelimited(d->dev, "GCE packet failed (%d), frame redone from the CPU\n", ret);
+			if (++d->cmdq_fails >= MDP_CMDQ_MAX_FAILS) {
+				dev_err(d->dev, "GCE packets keep failing, direct_cmdq off\n");
+				direct_cmdq = false;
+				d->cmdq_fails = 0;
+			}
 		}
-		if (k + 1 < n)
-			mdp_direct_tile(d->p0, &j, TILE_X0(k + 1), TILE_X1(k + 1));
-		mdp_direct_start(d);
-		if (k + 1 < n)
-			mdp_direct_start(d->p0);
-		ret = mdp_direct_finish(d);
-		ret0 = k + 1 < n ? mdp_direct_finish(d->p0) : 0;
-		ret = ret ?: ret0;
 	}
-	/* Packed 4:2:0: the odd lines, one line down, chroma swapped. */
-	if (j.pack && !j.odd && !ret) {
-		j.odd = true;
-		j.dst += j.dst_pitch / 2;
-		if (j.alt)
-			j.src += mdp_pack_lower(&j) ? j.src_line : -j.src_line;
-		mdp_direct_frame(d, &j);
-		if (dual)
-			mdp_direct_frame(d->p0, &j);
-		goto again;
-	}
-#undef TILE_X0
-#undef TILE_X1
+	if (!cmdq || ret)
+		ret = mdp_cpu_frame(d, dual, &j, n);
 
 	if (dual) {
-		mdp_wr(d->p0->rsz, RSZ_ENABLE, 0, 1);
 		mdp_direct_mutex_off(d->p0);
 		mdp_direct_route(d->p0, false);
 		if (ret)
 			mdp_direct_reset(d->p0);
 		pm_runtime_put(mdp_pipe0_dev);
 	}
-	mdp_wr(d->rsz, RSZ_ENABLE, 0, 1);
 	mdp_direct_mutex_off(d);
 	mdp_direct_route(d, false);
 
@@ -1375,13 +1703,14 @@ void mtk_mdp_direct_snapshot(struct mtk_mdp_dev *mdp)
 
 /* This engine's slot in pipe 1 or pipe 0, by its DT alias. */
 static void __iomem **mdp_direct_slot(struct mtk_mdp_direct *d, struct mtk_mdp_direct *p0,
-				      struct mtk_mdp_comp *comp)
+				      struct mtk_mdp_comp *comp,
+				      struct mtk_mdp_direct **pipe, int *eng)
 {
 	static const struct { enum mtk_mdp_comp_type type; const char *alias; int id1, id0;
-			      size_t off; } map[] = {
-		{ MTK_MDP_RDMA, "mdp-rdma", 1, 0, offsetof(struct mtk_mdp_direct, rdma) },
-		{ MTK_MDP_RSZ, "mdp-rsz", 2, 0, offsetof(struct mtk_mdp_direct, rsz) },
-		{ MTK_MDP_WROT, "mdp-wrot", 1, 0, offsetof(struct mtk_mdp_direct, wrot) },
+			      size_t off; } map[MDP_ENGINES] = {
+		[MDP_RDMA] = { MTK_MDP_RDMA, "mdp-rdma", 1, 0, offsetof(struct mtk_mdp_direct, rdma) },
+		[MDP_RSZ] = { MTK_MDP_RSZ, "mdp-rsz", 2, 0, offsetof(struct mtk_mdp_direct, rsz) },
+		[MDP_WROT] = { MTK_MDP_WROT, "mdp-wrot", 1, 0, offsetof(struct mtk_mdp_direct, wrot) },
 	};
 	int i, id;
 
@@ -1389,12 +1718,33 @@ static void __iomem **mdp_direct_slot(struct mtk_mdp_direct *d, struct mtk_mdp_d
 		if (comp->type != map[i].type)
 			continue;
 		id = of_alias_get_id(comp->dev_node, map[i].alias);
-		if (id == map[i].id1)
-			return (void __iomem **)((char *)d + map[i].off);
-		if (id == map[i].id0)
-			return (void __iomem **)((char *)p0 + map[i].off);
+		if (id != map[i].id1 && id != map[i].id0)
+			continue;
+		*pipe = id == map[i].id1 ? d : p0;
+		*eng = i;
+		return (void __iomem **)((char *)*pipe + map[i].off);
 	}
 	return NULL;
+}
+
+/* How the GCE addresses this engine, and the event it raises when done. */
+static void mdp_cmdq_engine(struct mtk_mdp_direct *d, int eng, struct device_node *np)
+{
+	struct of_phandle_args spec;
+	u32 ev;
+
+	if (!of_parse_phandle_with_fixed_args(np, "mediatek,gce-client-reg", 3, 0, &spec)) {
+		d->creg[eng].subsys = spec.args[0];
+		d->creg[eng].offset = spec.args[1];
+		d->creg[eng].size = spec.args[2];
+		of_node_put(spec.np);
+	}
+	if (of_property_read_u32(np, "mediatek,gce-events", &ev))
+		return;
+	if (eng == MDP_RDMA)
+		d->ev_rdma = ev;
+	else if (eng == MDP_WROT)
+		d->ev_wrot = ev;
 }
 
 int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
@@ -1403,6 +1753,7 @@ int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
 	struct mtk_mdp_direct *d, *p0;
 	struct mtk_mdp_comp *comp;
 	struct resource res;
+	int eng;
 
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
 	p0 = devm_kzalloc(dev, sizeof(*p0), GFP_KERNEL);
@@ -1411,14 +1762,17 @@ int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
 	d->dev = p0->dev = dev;
 	d->pipe = &mdp_pipe1;
 	p0->pipe = &mdp_pipe0;
+	d->ev_rdma = d->ev_wrot = p0->ev_rdma = p0->ev_wrot = -1;
 
 	list_for_each_entry(comp, &mdp->comp_list, node) {
-		void __iomem **slot = mdp_direct_slot(d, p0, comp);
+		struct mtk_mdp_direct *pipe;
+		void __iomem **slot = mdp_direct_slot(d, p0, comp, &pipe, &eng);
 
 		if (!slot || of_address_to_resource(comp->dev_node, 0, &res))
 			continue;
 		/* Pipe 0's WROT is also the pipe 0 device's: map, don't request. */
 		*slot = devm_ioremap(dev, res.start, resource_size(&res));
+		mdp_cmdq_engine(pipe, eng, comp->dev_node);
 	}
 
 	if (!d->rdma || !d->rsz || !d->wrot) {
