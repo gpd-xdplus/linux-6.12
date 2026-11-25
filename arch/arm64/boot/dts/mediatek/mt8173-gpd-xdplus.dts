@@ -1495,10 +1495,15 @@
 };
 
 / {
+	btsco: bt-sco {
+		compatible = "linux,bt-sco";
+	};
+
 	sound {
 		compatible = "mediatek,mt8173-mt6391";
 		mediatek,platform = <&afe>;
 		mediatek,audio-codec = <&mt6397codec>, <&hdmi0>;
+		mediatek,bt-sco-codec = <&btsco>;
 	};
 };
 
