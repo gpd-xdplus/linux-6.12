@@ -30,51 +30,20 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/sizes.h>
+#include <linux/reset.h>
+#include <linux/soc/mediatek/mtk-mmsys.h>
+#include <linux/soc/mediatek/mtk-mutex.h>
 #include <soc/mediatek/smi.h>
+#include <dt-bindings/memory/mtk-memory-port.h>
 
 #include "mtk_mdp_core.h"
 #include "mtk_mdp_direct.h"
 
-#define MDP_RDMA1_PA			0x14002000
-#define MDP_RSZ2_PA			0x14005000
-#define MDP_WROT1_PA			0x14008000
-#define MDP_RDMA0_PA			0x14001000
-#define MDP_RSZ0_PA			0x14003000
-#define MDP_WROT0_PA			0x14007000
-#define SMI_LARB0_PA			0x14021000
-#define SMI_LARB4_PA			0x14027000
-#define SMI_LARB_OSTD(p)		(0x200 + 4 * (p))
-#define SMI_LARB_OSTD_RESET		0x1f
-#define SMI_LARB_MMU_EN			0xf00
-#define LARB0_MDP_PORTS			(BIT(5) | BIT(7))	/* MDP_RDMA0, MDP_WROT0 */
-
-/* MMSYS_CONFIG routing for RDMA1 -> RSZ2 -> WROT1 */
-#define MMSYS_MDP_PRZ2_MOUT_EN		0x02c
-#define MMSYS_SW0_RST_B			0x140	/* 0 resets: bit 4 RDMA1, 7 RSZ2, 12 WROT1 */
-#define MMSYS_MDP_PRZ2_SEL_IN		0x060
-#define MMSYS_MDP_WROT1_SEL_IN		0x080
-#define PRZ2_MOUT_TO_WROT1		BIT(1)
-#define PRZ2_SEL_FROM_RDMA1		1
-#define WROT1_SEL_FROM_PRZ2		1
-/* Pipe 0: RDMA0 -> PRZ0 -> MDP0 -> WROT0 */
-#define MMSYS_MDP_RDMA0_MOUT_EN		0x020
-#define MMSYS_MDP_PRZ0_MOUT_EN		0x024
-#define MMSYS_MDP0_MOUT_EN		0x038
-#define MMSYS_MDP_PRZ0_SEL_IN		0x058
-#define MMSYS_MDP0_SEL_IN		0x06c
-#define MMSYS_MDP_WROT0_SEL_IN		0x07c
-
-#define MUTEX_INTEN			0x000
-#define MUTEX_INTSTA			0x004
-#define MUTEX_EN(n)			(0x020 + 0x20 * (n))
-#define MUTEX_MOD(n)			(0x02c + 0x20 * (n))
-#define MUTEX_SOF(n)			(0x030 + 0x20 * (n))
-#define MUTEX_NUM			10
-#define MUTEX_MOD_MDP			(BIT(1) | BIT(4) | BIT(9))
-#define MUTEX_MOD_MDP0			(BIT(0) | BIT(2) | BIT(8))
+/* SMI larb reset value of a port's outstanding-transaction limit */
+#define MDP_OSTD_DEFAULT		0x1f
 
 #define RDMA_EN				0x000
 #define RDMA_RESET			0x008
@@ -195,10 +164,6 @@ static bool direct_blk = true;
 module_param(direct_blk, bool, 0644);
 MODULE_PARM_DESC(direct_blk, "Convert decoder MT21C frames here instead of in the VPU firmware");
 
-static int direct_mutex = 7;
-module_param(direct_mutex, int, 0644);
-MODULE_PARM_DESC(direct_mutex, "MDP mutex used by the direct RGB path (5-9)");
-
 static bool direct_csc;
 module_param(direct_csc, bool, 0644);
 MODULE_PARM_DESC(direct_csc, "Route RGB through BT.601 YUV inside the MDP");
@@ -207,10 +172,10 @@ static unsigned int direct_tile_us;
 module_param(direct_tile_us, uint, 0644);
 MODULE_PARM_DESC(direct_tile_us, "Fixed wait per tile instead of polling RDMA idle");
 
-/* Fallback without the GCE event: reprogramming WROT mid-drain wedges the path. */
+/* Reprogramming WROT mid-drain wedges the path. */
 static unsigned int direct_drain_us = 500;
 module_param(direct_drain_us, uint, 0644);
-MODULE_PARM_DESC(direct_drain_us, "Wait after RDMA idle for WROT to finish, without the GCE event");
+MODULE_PARM_DESC(direct_drain_us, "Longest wait after RDMA idle for WROT to finish");
 
 static bool direct_dual = true;
 module_param(direct_dual, bool, 0644);
@@ -225,10 +190,6 @@ static bool direct_dual_rgb = true;
 module_param(direct_dual_rgb, bool, 0644);
 MODULE_PARM_DESC(direct_dual_rgb, "Split RGB conversions across both MDP pipes too");
 
-static int direct_mutex0 = 6;
-module_param(direct_mutex0, int, 0644);
-MODULE_PARM_DESC(direct_mutex0, "MDP mutex used by pipe 0 (5-9)");
-
 static bool direct_wrot_poll = true;
 module_param(direct_wrot_poll, bool, 0644);
 MODULE_PARM_DESC(direct_wrot_poll, "End the drain on WROT's tile-done debug bit, capped at direct_drain_us");
@@ -239,17 +200,6 @@ MODULE_PARM_DESC(direct_drain_waits, "Tiles WROT was still writing at RDMA idle"
 module_param(direct_drain_max_us, uint, 0444);
 MODULE_PARM_DESC(direct_drain_max_us, "Longest wait for WROT after RDMA idle");
 
-/* GCE sync tokens latch hardware events; the CPU reads and clears them by id. */
-#define GCE_SYNC_TOKEN_ID		0x060
-#define GCE_SYNC_TOKEN_VAL		0x064
-#define GCE_SYNC_TOKEN_UPD		0x068
-#define GCE_EVENT_MDP_WROT1_W_EOF	36
-
-static bool direct_gce = true;
-module_param(direct_gce, bool, 0644);
-
-MODULE_PARM_DESC(direct_gce, "End each tile on the WROT1 write-done GCE event");
-
 static unsigned int direct_timeout_us = 50000;
 module_param(direct_timeout_us, uint, 0644);
 MODULE_PARM_DESC(direct_timeout_us, "Per-tile completion timeout");
@@ -258,19 +208,42 @@ static bool direct_debug;
 module_param(direct_debug, bool, 0644);
 MODULE_PARM_DESC(direct_debug, "Log the frame and tile geometry");
 
+/* One MDP pipe: its engines, mmsys route, mutex modules and resets. */
+struct mdp_direct_pipe {
+	const char	*rst_names[3];
+	enum mtk_ddp_comp_id route[4];		/* RDMA ... WROT */
+	enum mtk_mutex_mod_index mods[3];	/* RDMA, RSZ, WROT */
+};
+
+static const struct mdp_direct_pipe mdp_pipe1 = {
+	.rst_names = { "rdma1", "rsz2", "wrot1" },
+	.route = { DDP_COMPONENT_MDP_RDMA1, DDP_COMPONENT_MDP_RSZ2,
+		   DDP_COMPONENT_MDP_WROT1, DDP_COMPONENT_ID_MAX },
+	.mods = { MUTEX_MOD_IDX_MDP_RDMA1, MUTEX_MOD_IDX_MDP_RSZ2,
+		  MUTEX_MOD_IDX_MDP_WROT1 },
+};
+
+static const struct mdp_direct_pipe mdp_pipe0 = {
+	.rst_names = { "rdma0", "rsz0", "wrot0" },
+	.route = { DDP_COMPONENT_MDP_RDMA0, DDP_COMPONENT_MDP_RSZ0,
+		   DDP_COMPONENT_MDP_PATH0, DDP_COMPONENT_MDP_WROT0 },
+	.mods = { MUTEX_MOD_IDX_MDP_RDMA0, MUTEX_MOD_IDX_MDP_RSZ0,
+		  MUTEX_MOD_IDX_MDP_WROT0 },
+};
+
 struct mtk_mdp_direct {
 	struct device	*dev;
 	void __iomem	*rdma;
 	void __iomem	*rsz;
 	void __iomem	*wrot;
-	void __iomem	*mmsys;
-	void __iomem	*mutex;
-	void __iomem	*gce;
-	struct clk	*gce_clk;
-	u32		rst;		/* this pipe's MMSYS_SW0_RST_B bits */
+	const struct mdp_direct_pipe *pipe;
+	struct device	*mmsys;
+	struct mtk_mutex *mutex;
+	struct reset_control_bulk_data rst[3];
+	bool		has_rst;
+	struct device	*larb;		/* the larb behind this pipe's two ports */
+	u32		port_rd, port_wr;
 	struct mtk_mdp_direct *p0;	/* pipe 0 view: RDMA0 -> RSZ0 -> WROT0 */
-	void __iomem	*larb0;
-	void __iomem	*larb4;
 };
 
 /*
@@ -297,22 +270,16 @@ bool mtk_mdp_direct_packing(void)
 static bool direct_pack_interp = true;
 module_param(direct_pack_interp, bool, 0644);
 
-/* larb, port: MDP_RDMA0, MDP_WROT0 on larb0; MDP_RDMA1, MDP_WROT1 on larb4. */
-static const u8 mdp_ostd_ports[][2] = { { 0, 5 }, { 0, 7 }, { 4, 4 }, { 4, 5 } };
-
 static void mdp_direct_ostd(struct mtk_mdp_direct *d, u32 limit, u32 limit_rd)
 {
+	struct mtk_mdp_direct *pipes[] = { d->p0, d };
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(mdp_ostd_ports); i++) {
-		void __iomem *larb = mdp_ostd_ports[i][0] ? d->larb4 : d->larb0;
-		u32 off = SMI_LARB_OSTD(mdp_ostd_ports[i][1]);
-
-		if (!larb)
+	for (i = 0; i < ARRAY_SIZE(pipes); i++) {
+		if (!pipes[i] || !pipes[i]->larb)
 			continue;
-		/* A read can come back 0 while the larb powers up: restore the
-		 * reset value, never a read. */
-		writel(i & 1 ? limit : limit_rd, larb + off);
+		mtk_smi_larb_set_ostd(pipes[i]->larb, pipes[i]->port_rd, limit_rd);
+		mtk_smi_larb_set_ostd(pipes[i]->larb, pipes[i]->port_wr, limit);
 	}
 }
 
@@ -469,10 +436,12 @@ static void mdp_direct_reset(struct mtk_mdp_direct *d)
 	writel(1, d->rdma + RDMA_RESET);
 	if (readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, v & BIT(8), 2,
 			       2000)) {
-		/* wedged on bad input: the vendor's MMSYS soft reset of the pipe's engines */
+		/* wedged on bad input: the MMSYS soft reset of the pipe's engines */
 		dev_warn(d->dev, "RDMA reset not idle: %08x, resetting from MMSYS\n", v);
-		writel(~d->rst, d->mmsys + MMSYS_SW0_RST_B);
-		writel(~0U, d->mmsys + MMSYS_SW0_RST_B);
+		if (d->has_rst) {
+			reset_control_bulk_assert(ARRAY_SIZE(d->rst), d->rst);
+			reset_control_bulk_deassert(ARRAY_SIZE(d->rst), d->rst);
+		}
 	}
 	writel(0, d->rdma + RDMA_RESET);
 
@@ -714,13 +683,8 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	mdp_wr(d->rdma, RDMA_MF_OFFSET_1, 0, 0x3f001f);
 }
 
-static void mdp_direct_dump(struct mtk_mdp_direct *d, int id)
+static void mdp_direct_dump(struct mtk_mdp_direct *d)
 {
-	dev_err(d->dev,
-		"mutex inten %08x intsta %08x en %08x mod %08x sof %08x\n",
-		readl(d->mutex + MUTEX_INTEN), readl(d->mutex + MUTEX_INTSTA),
-		readl(d->mutex + MUTEX_EN(id)), readl(d->mutex + MUTEX_MOD(id)),
-		readl(d->mutex + MUTEX_SOF(id)));
 	dev_err(d->dev, "rdma en %08x mon %08x %08x %08x %08x\n",
 		readl(d->rdma + RDMA_EN), readl(d->rdma + 0x400),
 		readl(d->rdma + 0x404), readl(d->rdma + 0x408),
@@ -732,10 +696,6 @@ static void mdp_direct_dump(struct mtk_mdp_direct *d, int id)
 	dev_err(d->dev, "wrot ctl %08x rot_en %08x in %08x tar %08x\n",
 		readl(d->wrot + VIDO_CTRL), readl(d->wrot + VIDO_ROT_EN),
 		readl(d->wrot + VIDO_IN_SIZE), readl(d->wrot + VIDO_TAR_SIZE));
-	dev_err(d->dev, "mmsys prz2 mout %08x sel %08x wrot1 sel %08x\n",
-		readl(d->mmsys + MMSYS_MDP_PRZ2_MOUT_EN),
-		readl(d->mmsys + MMSYS_MDP_PRZ2_SEL_IN),
-		readl(d->mmsys + MMSYS_MDP_WROT1_SEL_IN));
 }
 
 static u32 wrot_dbg(struct mtk_mdp_direct *d, u32 n)
@@ -766,15 +726,13 @@ static void mdp_direct_drain(struct mtk_mdp_direct *d)
 				     direct_drain_us);
 }
 
-/* The mutex raises no EOF for MDP mods here; RDMA idle marks the tile. */
-/* The write-done event fires before a multi-plane YUV write has drained. */
-/* A YUV tile without the GCE event: start, then end on RDMA idle and the WROT drain. */
-static void mdp_direct_start(struct mtk_mdp_direct *d, int id)
+/* The mutex raises no EOF for MDP mods here; RDMA idle and the WROT drain mark the tile. */
+static void mdp_direct_start(struct mtk_mdp_direct *d)
 {
-	writel(1, d->mutex + MUTEX_EN(id));
+	mtk_mutex_enable(d->mutex);
 }
 
-static int mdp_direct_finish(struct mtk_mdp_direct *d, int id)
+static int mdp_direct_finish(struct mtk_mdp_direct *d)
 {
 	u32 v;
 	int ret;
@@ -787,46 +745,25 @@ static int mdp_direct_finish(struct mtk_mdp_direct *d, int id)
 	else if (!ret)
 		udelay(direct_drain_us);
 	if (ret)
-		mdp_direct_dump(d, id);
-	writel(0, d->mutex + MUTEX_EN(id));
+		mdp_direct_dump(d);
+	mtk_mutex_disable(d->mutex);
 	mdp_wr(d->rdma, RDMA_EN, 0, 1);
 	mdp_wr(d->wrot, VIDO_ROT_EN, 0, 1);
 	return ret;
 }
 
-static int mdp_direct_kick(struct mtk_mdp_direct *d, int id, bool use_gce)
+static int mdp_direct_kick(struct mtk_mdp_direct *d)
 {
-	u32 v;
-	int ret = 0;
-
-	if (use_gce) {
-		writel(GCE_EVENT_MDP_WROT1_W_EOF, d->gce + GCE_SYNC_TOKEN_UPD);
-		writel(1, d->mutex + MUTEX_EN(id));
-		writel(GCE_EVENT_MDP_WROT1_W_EOF, d->gce + GCE_SYNC_TOKEN_ID);
-		ret = readl_poll_timeout(d->gce + GCE_SYNC_TOKEN_VAL, v, v & 1,
-					 10, direct_timeout_us);
-	} else if (direct_tile_us) {
-		writel(1, d->mutex + MUTEX_EN(id));
-		usleep_range(direct_tile_us, direct_tile_us + 50);
-	} else {
-		writel(1, d->mutex + MUTEX_EN(id));
-		readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, !(v & BIT(8)),
-				   0, 200);
-		ret = readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v,
-					 v & BIT(8), 20, direct_timeout_us);
-		/* WROT drains the last few scaled lines after RDMA stops. */
-		if (!ret && direct_wrot_poll)
-			mdp_direct_drain(d);
-		else if (!ret)
-			udelay(direct_drain_us);
+	if (!direct_tile_us) {
+		mdp_direct_start(d);
+		return mdp_direct_finish(d);
 	}
-	if (ret)
-		mdp_direct_dump(d, id);
-
-	writel(0, d->mutex + MUTEX_EN(id));
+	mtk_mutex_enable(d->mutex);
+	usleep_range(direct_tile_us, direct_tile_us + 50);
+	mtk_mutex_disable(d->mutex);
 	mdp_wr(d->rdma, RDMA_EN, 0, 1);
 	mdp_wr(d->wrot, VIDO_ROT_EN, 0, 1);
-	return ret;
+	return 0;
 }
 
 /* A decoder frame: whole MT21C planes in, same-size NV12M/YUV420M out. */
@@ -1162,75 +1099,160 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	return 0;
 }
 
+/* Pipe 0's device: it owns larb0's MDP ports, attached only if they translate. */
 static struct device *mdp_pipe0_dev;
 
-/* Pipe 0 is usable only once larb0 translates both of its ports. */
 static bool mdp_pipe0_get(struct mtk_mdp_direct *d)
 {
-	if (!d->p0 || !d->larb0 || !mdp_pipe0_dev)
+	if (!d->p0 || !d->p0->mutex || !mdp_pipe0_dev)
 		return false;
-	if (pm_runtime_resume_and_get(mdp_pipe0_dev))
-		return false;
-	if ((readl(d->larb0 + SMI_LARB_MMU_EN) & LARB0_MDP_PORTS) != LARB0_MDP_PORTS) {
-		dev_warn_once(d->dev, "larb0 MMU_EN %08x: pipe 0 ports untranslated, single pipe\n",
-			      readl(d->larb0 + SMI_LARB_MMU_EN));
-		pm_runtime_put(mdp_pipe0_dev);
-		return false;
-	}
-	return true;
+	return !pm_runtime_resume_and_get(mdp_pipe0_dev);
 }
 
-static const u32 mdp_pipe0_route[][2] = {
-	{ MMSYS_MDP_RDMA0_MOUT_EN, BIT(0) },	/* to PRZ0 */
-	{ MMSYS_MDP_PRZ0_SEL_IN, 1 },		/* from RDMA0 */
-	{ MMSYS_MDP_PRZ0_MOUT_EN, BIT(0) },	/* to MDP0 */
-	{ MMSYS_MDP0_SEL_IN, 0 },		/* from PRZ0 */
-	{ MMSYS_MDP0_MOUT_EN, BIT(2) },		/* to WROT0 */
-	{ MMSYS_MDP_WROT0_SEL_IN, 0 },		/* from MDP0 */
-};
+/* The larb behind a device's IOMMU ports, and the port numbers it lists. */
+static struct device *mdp_direct_larb(struct device *dev, u32 *rd, u32 *wr)
+{
+	struct of_phandle_args args;
+	struct device_link *link;
+
+	if (of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 0, &args))
+		return NULL;
+	of_node_put(args.np);
+	*rd = MTK_M4U_TO_PORT(args.args[0]);
+	if (of_parse_phandle_with_args(dev->of_node, "iommus", "#iommu-cells", 1, &args))
+		return NULL;
+	of_node_put(args.np);
+	*wr = MTK_M4U_TO_PORT(args.args[0]);
+	list_for_each_entry(link, &dev->links.suppliers, c_node)
+		if (link->supplier->driver &&
+		    !strcmp(link->supplier->driver->name, "mtk-smi-larb"))
+			return link->supplier;
+	return NULL;
+}
+
+static struct device *mdp_direct_find(const char *compat)
+{
+	struct device_node *np = of_find_compatible_node(NULL, NULL, compat);
+	struct platform_device *pdev = np ? of_find_device_by_node(np) : NULL;
+
+	of_node_put(np);
+	if (!pdev)
+		return NULL;
+	if (!platform_get_drvdata(pdev)) {
+		put_device(&pdev->dev);
+		return NULL;
+	}
+	return &pdev->dev;
+}
+
+/* One pipe's mutex and resets; the display has claimed its mutexes by now. */
+static int mdp_direct_bind_pipe(struct mtk_mdp_direct *d, struct device *mutex_dev)
+{
+	int i;
+
+	d->mutex = mtk_mutex_get(mutex_dev);
+	if (IS_ERR(d->mutex)) {
+		d->mutex = NULL;
+		return -EBUSY;
+	}
+	for (i = 0; i < ARRAY_SIZE(d->rst); i++)
+		d->rst[i].id = d->pipe->rst_names[i];
+	d->has_rst = !devm_reset_control_bulk_get_optional_exclusive(d->dev,
+				ARRAY_SIZE(d->rst), d->rst) && d->rst[0].rstc;
+	return 0;
+}
+
+static int mdp_direct_bind(struct mtk_mdp_direct *d)
+{
+	static DEFINE_MUTEX(lock);
+	struct device *mutex_dev;
+	int ret = 0;
+
+	if (d->mutex)
+		return 0;
+	mutex_lock(&lock);
+	if (d->mutex)
+		goto out;
+	d->mmsys = d->mmsys ?: mdp_direct_find("mediatek,mt8173-mmsys");
+	mutex_dev = mdp_direct_find("mediatek,mt8173-disp-mutex");
+	if (!d->mmsys || !mutex_dev) {
+		ret = -ENODEV;
+		goto out;
+	}
+	d->larb = mdp_direct_larb(d->dev, &d->port_rd, &d->port_wr);
+	if (d->p0) {
+		d->p0->mmsys = d->mmsys;
+		if (mdp_pipe0_dev)
+			d->p0->larb = mdp_direct_larb(mdp_pipe0_dev, &d->p0->port_rd,
+						      &d->p0->port_wr);
+		if (!d->p0->mutex && mdp_direct_bind_pipe(d->p0, mutex_dev))
+			dev_warn(d->dev, "no mutex for pipe 0, single pipe\n");
+	}
+	ret = mdp_direct_bind_pipe(d, mutex_dev);
+	put_device(mutex_dev);
+out:
+	mutex_unlock(&lock);
+	return ret;
+}
+
+static void mdp_direct_route(struct mtk_mdp_direct *d, bool on)
+{
+	const enum mtk_ddp_comp_id *r = d->pipe->route;
+	int i;
+
+	for (i = 0; i + 1 < ARRAY_SIZE(d->pipe->route) &&
+		    r[i + 1] != DDP_COMPONENT_ID_MAX; i++)
+		if (on)
+			mtk_mmsys_ddp_connect(d->mmsys, r[i], r[i + 1]);
+		else
+			mtk_mmsys_ddp_disconnect(d->mmsys, r[i], r[i + 1]);
+}
+
+/* The pipe's three engines on its mutex, single-shot. */
+static int mdp_direct_mutex_on(struct mtk_mdp_direct *d)
+{
+	int i, ret = mtk_mutex_prepare(d->mutex);
+
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(d->pipe->mods); i++)
+		mtk_mutex_write_mod(d->mutex, d->pipe->mods[i], false);
+	mtk_mutex_write_sof(d->mutex, MUTEX_SOF_IDX_SINGLE_MODE);
+	return 0;
+}
+
+static void mdp_direct_mutex_off(struct mtk_mdp_direct *d)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(d->pipe->mods); i++)
+		mtk_mutex_write_mod(d->mutex, d->pipe->mods[i], true);
+	mtk_mutex_unprepare(d->mutex);
+}
 
 int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 {
 	struct mtk_mdp_direct *d = ctx->mdp_dev->direct;
 	struct mdp_direct_job j = { };
-	u32 mout, sel_rsz, sel_wrot, mod, sof, limit, n, k, x0, x1;
-	u32 route0[ARRAY_SIZE(mdp_pipe0_route)], mod0 = 0, sof0 = 0, ostd;
-	int id = direct_mutex, id0 = direct_mutex0, ret, ret0, i;
-	bool use_gce, dual_rgb, dual = false;
+	u32 limit, n, k, x0, x1, ostd;
+	int ret, ret0;
+	bool dual_rgb, dual = false;
 
 	if (!d)
 		return -ENODEV;
-	if (id < 5 || id >= MUTEX_NUM)
-		return -EINVAL;
+	ret = mdp_direct_bind(d);
+	if (ret)
+		return ret;
 
 	ret = mdp_direct_setup(ctx, &j);
 	if (ret)
 		return ret;
-	/* Two pipes end their tiles by polling: the GCE event is pipe 1's only. */
-	dual_rgb = direct_dual && direct_dual_rgb && !j.yuv &&
-		   !direct_tile_us && id0 >= 5 && id0 < MUTEX_NUM && id0 != id;
-	/* The GCE clock runs only while the mailbox is busy. */
-	use_gce = d->gce && direct_gce && !j.yuv && !j.blk && !dual_rgb;
-	if (use_gce && clk_prepare_enable(d->gce_clk))
-		return -EIO;
+	dual_rgb = direct_dual && direct_dual_rgb && !j.yuv && !direct_tile_us;
 
-	for (i = 0; i < MUTEX_NUM; i++) {
-		if (i != id && (readl(d->mutex + MUTEX_MOD(i)) & MUTEX_MOD_MDP))
-			dev_warn_once(d->dev, "mutex %d also holds MDP mods %08x\n",
-				      i, readl(d->mutex + MUTEX_MOD(i)));
-	}
-
-	mout = readl(d->mmsys + MMSYS_MDP_PRZ2_MOUT_EN);
-	sel_rsz = readl(d->mmsys + MMSYS_MDP_PRZ2_SEL_IN);
-	sel_wrot = readl(d->mmsys + MMSYS_MDP_WROT1_SEL_IN);
-	mod = readl(d->mutex + MUTEX_MOD(id));
-	sof = readl(d->mutex + MUTEX_SOF(id));
-
-	writel(PRZ2_SEL_FROM_RDMA1, d->mmsys + MMSYS_MDP_PRZ2_SEL_IN);
-	writel(PRZ2_MOUT_TO_WROT1, d->mmsys + MMSYS_MDP_PRZ2_MOUT_EN);
-	writel(WROT1_SEL_FROM_PRZ2, d->mmsys + MMSYS_MDP_WROT1_SEL_IN);
-	writel(MUTEX_MOD_MDP, d->mutex + MUTEX_MOD(id));
-	writel(0, d->mutex + MUTEX_SOF(id));
+	ret = mdp_direct_mutex_on(d);
+	if (ret)
+		return ret;
+	mdp_direct_route(d, true);
 
 	if (j.pack)
 		mdp_pack_seen = jiffies;
@@ -1242,20 +1264,16 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	mdp_direct_frame(d, &j);
 
 	/* Block-mode YUV, and RGB: pipe 0 takes every other tile. */
-	if (((direct_dual && j.blk && j.yuv && !use_gce && !direct_tile_us &&
-	      id0 >= 5 && id0 < MUTEX_NUM && id0 != id) || dual_rgb) &&
+	if (((direct_dual && j.blk && j.yuv && !direct_tile_us) || dual_rgb) &&
 	    mdp_pipe0_get(d)) {
-		dual = true;
-		for (i = 0; i < ARRAY_SIZE(mdp_pipe0_route); i++) {
-			route0[i] = readl(d->mmsys + mdp_pipe0_route[i][0]);
-			writel(mdp_pipe0_route[i][1], d->mmsys + mdp_pipe0_route[i][0]);
+		if (mdp_direct_mutex_on(d->p0)) {
+			pm_runtime_put(mdp_pipe0_dev);
+		} else {
+			dual = true;
+			mdp_direct_route(d->p0, true);
+			mdp_direct_reset(d->p0);
+			mdp_direct_frame(d->p0, &j);
 		}
-		mod0 = readl(d->mutex + MUTEX_MOD(id0));
-		sof0 = readl(d->mutex + MUTEX_SOF(id0));
-		writel(MUTEX_MOD_MDP0, d->mutex + MUTEX_MOD(id0));
-		writel(0, d->mutex + MUTEX_SOF(id0));
-		mdp_direct_reset(d->p0);
-		mdp_direct_frame(d->p0, &j);
 	}
 
 	/* Tile edges on 16-pixel boundaries, each within the WROT limit. */
@@ -1277,16 +1295,16 @@ again:
 		x1 = TILE_X1(k);
 		mdp_direct_tile(d, &j, x0, x1);
 		if (!dual) {
-			ret = mdp_direct_kick(d, id, use_gce);
+			ret = mdp_direct_kick(d);
 			continue;
 		}
 		if (k + 1 < n)
 			mdp_direct_tile(d->p0, &j, TILE_X0(k + 1), TILE_X1(k + 1));
-		mdp_direct_start(d, id);
+		mdp_direct_start(d);
 		if (k + 1 < n)
-			mdp_direct_start(d->p0, id0);
-		ret = mdp_direct_finish(d, id);
-		ret0 = k + 1 < n ? mdp_direct_finish(d->p0, id0) : 0;
+			mdp_direct_start(d->p0);
+		ret = mdp_direct_finish(d);
+		ret0 = k + 1 < n ? mdp_direct_finish(d->p0) : 0;
 		ret = ret ?: ret0;
 	}
 	/* Packed 4:2:0: the odd lines, one line down, chroma swapped. */
@@ -1305,46 +1323,21 @@ again:
 
 	if (dual) {
 		mdp_wr(d->p0->rsz, RSZ_ENABLE, 0, 1);
-		writel(mod0, d->mutex + MUTEX_MOD(id0));
-		writel(sof0, d->mutex + MUTEX_SOF(id0));
-		for (i = ARRAY_SIZE(mdp_pipe0_route) - 1; i >= 0; i--)
-			writel(route0[i], d->mmsys + mdp_pipe0_route[i][0]);
+		mdp_direct_mutex_off(d->p0);
+		mdp_direct_route(d->p0, false);
 		if (ret)
 			mdp_direct_reset(d->p0);
 		pm_runtime_put(mdp_pipe0_dev);
 	}
 	mdp_wr(d->rsz, RSZ_ENABLE, 0, 1);
-	writel(mod, d->mutex + MUTEX_MOD(id));
-	writel(sof, d->mutex + MUTEX_SOF(id));
-	writel(sel_rsz, d->mmsys + MMSYS_MDP_PRZ2_SEL_IN);
-	writel(mout, d->mmsys + MMSYS_MDP_PRZ2_MOUT_EN);
-	writel(sel_wrot, d->mmsys + MMSYS_MDP_WROT1_SEL_IN);
+	mdp_direct_mutex_off(d);
+	mdp_direct_route(d, false);
 
 	if (ret)
 		mdp_direct_reset(d);
 	if (ostd)
-		mdp_direct_ostd(d, SMI_LARB_OSTD_RESET, SMI_LARB_OSTD_RESET);
-	if (use_gce)
-		clk_disable_unprepare(d->gce_clk);
+		mdp_direct_ostd(d, MDP_OSTD_DEFAULT, MDP_OSTD_DEFAULT);
 	return ret;
-}
-
-static void __iomem *mdp_direct_map_compat(struct device *dev,
-					   const char *compat)
-{
-	struct device_node *np;
-	struct resource res;
-	int ret;
-
-	np = of_find_compatible_node(NULL, NULL, compat);
-	if (!np)
-		return NULL;
-	ret = of_address_to_resource(np, 0, &res);
-	of_node_put(np);
-	if (ret)
-		return NULL;
-	/* Owned by mmsys/mutex drivers; only MDP-private registers are used. */
-	return devm_ioremap(dev, res.start, resource_size(&res));
 }
 
 static int direct_snap;
@@ -1378,85 +1371,62 @@ void mtk_mdp_direct_snapshot(struct mtk_mdp_dev *mdp)
 		}
 		iounmap(b);
 	}
-	if (mdp->direct) {
-		struct mtk_mdp_direct *d = mdp->direct;
-		u32 o;
+}
 
-		for (o = 0x020; o < 0x0c0; o += 4)
-			if (readl(d->mmsys + o))
-				pr_info("XDMDPSNAP mmsys+%03x %08x\n", o, readl(d->mmsys + o));
-		for (o = 0; o < 0x160; o += 4)
-			if (readl(d->mutex + o))
-				pr_info("XDMDPSNAP mutex+%03x %08x\n", o, readl(d->mutex + o));
+/* This engine's slot in pipe 1 or pipe 0, by its DT alias. */
+static void __iomem **mdp_direct_slot(struct mtk_mdp_direct *d, struct mtk_mdp_direct *p0,
+				      struct mtk_mdp_comp *comp)
+{
+	static const struct { enum mtk_mdp_comp_type type; const char *alias; int id1, id0;
+			      size_t off; } map[] = {
+		{ MTK_MDP_RDMA, "mdp-rdma", 1, 0, offsetof(struct mtk_mdp_direct, rdma) },
+		{ MTK_MDP_RSZ, "mdp-rsz", 2, 0, offsetof(struct mtk_mdp_direct, rsz) },
+		{ MTK_MDP_WROT, "mdp-wrot", 1, 0, offsetof(struct mtk_mdp_direct, wrot) },
+	};
+	int i, id;
+
+	for (i = 0; i < ARRAY_SIZE(map); i++) {
+		if (comp->type != map[i].type)
+			continue;
+		id = of_alias_get_id(comp->dev_node, map[i].alias);
+		if (id == map[i].id1)
+			return (void __iomem **)((char *)d + map[i].off);
+		if (id == map[i].id0)
+			return (void __iomem **)((char *)p0 + map[i].off);
 	}
+	return NULL;
 }
 
 int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
 {
 	struct device *dev = &mdp->pdev->dev;
-	struct mtk_mdp_direct *d;
+	struct mtk_mdp_direct *d, *p0;
 	struct mtk_mdp_comp *comp;
 	struct resource res;
 
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
-	if (!d)
+	p0 = devm_kzalloc(dev, sizeof(*p0), GFP_KERNEL);
+	if (!d || !p0)
 		return -ENOMEM;
-	d->dev = dev;
+	d->dev = p0->dev = dev;
+	d->pipe = &mdp_pipe1;
+	p0->pipe = &mdp_pipe0;
 
 	list_for_each_entry(comp, &mdp->comp_list, node) {
-		void __iomem **slot;
+		void __iomem **slot = mdp_direct_slot(d, p0, comp);
 
-		if (of_address_to_resource(comp->dev_node, 0, &res))
+		if (!slot || of_address_to_resource(comp->dev_node, 0, &res))
 			continue;
-		switch (res.start) {
-		case MDP_RDMA1_PA:
-			slot = &d->rdma;
-			break;
-		case MDP_RSZ2_PA:
-			slot = &d->rsz;
-			break;
-		case MDP_WROT1_PA:
-			slot = &d->wrot;
-			break;
-		default:
-			continue;
-		}
+		/* Pipe 0's WROT is also the pipe 0 device's: map, don't request. */
 		*slot = devm_ioremap(dev, res.start, resource_size(&res));
 	}
 
-	d->mmsys = mdp_direct_map_compat(dev, "mediatek,mt8173-mmsys");
-	d->mutex = mdp_direct_map_compat(dev, "mediatek,mt8173-disp-mutex");
-	d->gce = mdp_direct_map_compat(dev, "mediatek,mt8173-gce");
-	if (d->gce) {
-		struct device_node *np = of_find_compatible_node(NULL, NULL,
-								 "mediatek,mt8173-gce");
-
-		d->gce_clk = np ? of_clk_get(np, 0) : ERR_PTR(-ENODEV);
-		of_node_put(np);
-		if (IS_ERR(d->gce_clk))
-			d->gce = NULL;
-	}
-
-	if (!d->rdma || !d->rsz || !d->wrot || !d->mmsys || !d->mutex) {
+	if (!d->rdma || !d->rsz || !d->wrot) {
 		dev_warn(dev, "direct RGB path unavailable\n");
-		devm_kfree(dev, d);
 		return -ENODEV;
 	}
-
-	d->rst = BIT(4) | BIT(7) | BIT(12);	/* RDMA1, RSZ2, WROT1 */
-	d->p0 = devm_kmemdup(dev, d, sizeof(*d), GFP_KERNEL);
-	if (d->p0) {
-		d->p0->rdma = devm_ioremap(dev, MDP_RDMA0_PA, SZ_4K);
-		d->p0->rsz = devm_ioremap(dev, MDP_RSZ0_PA, SZ_4K);
-		d->p0->wrot = devm_ioremap(dev, MDP_WROT0_PA, SZ_4K);
-		d->p0->rst = BIT(3) | BIT(5) | BIT(11);	/* RDMA0, RSZ0, WROT0 */
-		d->p0->p0 = NULL;
-		if (!d->p0->rdma || !d->p0->rsz || !d->p0->wrot)
-			d->p0 = NULL;
-	}
-	/* larb0 and larb4 belong to mtk-smi: only the MDP ports' limits change. */
-	d->larb0 = devm_ioremap(dev, SMI_LARB0_PA, SZ_4K);
-	d->larb4 = devm_ioremap(dev, SMI_LARB4_PA, SZ_4K);
+	if (p0->rdma && p0->rsz && p0->wrot)
+		d->p0 = p0;
 	mdp->direct = d;
 	dev_info(dev, "direct RGB path: RDMA1 -> RSZ2 -> WROT1%s\n",
 		 d->p0 ? ", YUV also on RDMA0 -> RSZ0 -> WROT0" : "");
@@ -1467,13 +1437,20 @@ int mtk_mdp_direct_init(struct mtk_mdp_dev *mdp)
 static int mdp_pipe0_probe(struct platform_device *pdev)
 {
 	struct device_link *link;
+	int ret;
 
 	pm_runtime_enable(&pdev->dev);
 	/* larb0 is usually already on for the display: push its new port enables now. */
-	list_for_each_entry(link, &pdev->dev.links.suppliers, c_node)
-		if (link->supplier->driver &&
-		    !strcmp(link->supplier->driver->name, "mtk-smi-larb"))
-			mtk_smi_larb_sync_ports(link->supplier);
+	list_for_each_entry(link, &pdev->dev.links.suppliers, c_node) {
+		if (!link->supplier->driver ||
+		    strcmp(link->supplier->driver->name, "mtk-smi-larb"))
+			continue;
+		ret = mtk_smi_larb_sync_ports(link->supplier);
+		if (ret) {
+			dev_warn(&pdev->dev, "ports not translated (%d): single MDP pipe\n", ret);
+			return 0;
+		}
+	}
 	mdp_pipe0_dev = &pdev->dev;
 	dev_info(&pdev->dev, "MDP pipe 0 ports attached\n");
 	return 0;
