@@ -195,12 +195,6 @@
 		default-brightness-level = <128>;
 	};
 
-	/* The lights HAL drives /sys/class/leds/lcd-backlight. */
-	lcd-led {
-		compatible = "gpd,xdplus-lcd-led";
-		backlight = <&backlight>;
-	};
-
 	/*
 	 * The vendor kernel's profile for this pack ("p1v1_battery"): Qmax at
 	 * 25 C and its zero-current voltage curve at 25 C, resampled to 5 %.
@@ -910,7 +904,7 @@
 		/* 10 mOhm sense resistor; 93 % is the vendor's per-pack gain. */
 		pmic_fgadc: fgadc {
 			compatible = "mediatek,mt6397-fgadc";
-			mediatek,sense-resistor-micro-ohms = <10000>;
+			shunt-resistor-micro-ohms = <10000>;
 			mediatek,gain-percent = <93>;
 		};
 

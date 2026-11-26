@@ -1,14 +1,5 @@
-/* Copyright (c) 2011-2013, The Linux Foundation. All rights reserved.
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 and
- * only version 2 as published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- */
+// SPDX-License-Identifier: GPL-2.0-only
+/* Copyright (c) 2011-2013, The Linux Foundation. All rights reserved. */
 
 #include <linux/slab.h>
 #include <linux/delay.h>
@@ -23,15 +14,7 @@
 #define PMIC6397_E1_CID_CODE 0x1097
 #define ENUM_TO_STR(enum) #enum
 
-#define USE_MT6397_REGMAP
-/* #define USE_PMIC_WRAP_DRIVER */
-
-#if defined(USE_MT6397_REGMAP)
 #include <linux/mfd/mt6397/core.h>
-#elif defined(USE_PMIC_WRAP_DRIVER)
-#include <mt_pmic_wrap.h>
-#include <mt-plat/upmu_common.h>
-#endif
 
 #include <linux/gpio/consumer.h>
 
@@ -215,32 +198,14 @@ static uint32_t mt6391_get_reg(struct mt6391_priv *codec_data, uint32_t offset)
 {
 	uint32_t data = 0;
 
-#if defined(USE_MT6397_REGMAP)
 	data = snd_soc_component_read(codec_data->component, offset);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-	pwrap_read(offset, &data);
-#endif
 	return data;
 }
 
 static void mt6391_set_reg(struct mt6391_priv *codec_data, uint32_t offset,
 		uint32_t value, uint32_t mask)
 {
-#if defined(USE_MT6397_REGMAP)
 	snd_soc_component_update_bits(codec_data->component, offset, mask, value);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-	int ret = 0;
-	uint32_t reg_value = mt6391_get_reg(codec_data, offset);
-
-	reg_value &= (~mask);
-	reg_value |= (value & mask);
-	ret = pwrap_write(offset, reg_value);
-	reg_value = mt6391_get_reg(codec_data, offset);
-	if ((reg_value & mask) != (value & mask)) {
-		pr_debug("%s 0x%x-0x%x(0x%x) ret = %d reg_value = 0x%x\n",
-			 __func__, offset, value, mask, ret, reg_value);
-	}
-#endif
 }
 
 static void mt6391_control_top_clk(struct mt6391_priv *codec_data,
@@ -250,13 +215,8 @@ static void mt6391_control_top_clk(struct mt6391_priv *codec_data,
 	uint32_t val;
 	uint32_t reg = enable ? MT6397_TOP_CKPDN_CLR : MT6397_TOP_CKPDN_SET;
 
-#if defined(USE_MT6397_REGMAP)
 	snd_soc_component_update_bits(codec_data->component, reg, mask, mask);
 	val = snd_soc_component_read(codec_data->component, MT6397_TOP_CKPDN);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-	pwrap_write(reg, mask);
-	pwrap_read(MT6397_TOP_CKPDN, &val);
-#endif
 
 	if ((val & mask) != (enable ? 0 : mask))
 		pr_err("%s: data mismatch: mask=%04X, val=%04X, enable=%d\n",
@@ -268,11 +228,7 @@ static void mt6391_ana_clk_on(struct mt6391_priv *codec_data)
 	mutex_lock(&codec_data->clk_mutex);
 	if (codec_data->ana_clk_counter == 0) {
 		pr_debug("+%s ana_clk_counter:%d\n", __func__, codec_data->ana_clk_counter);
-#if defined(USE_MT6397_REGMAP)
 		mt6391_set_reg(codec_data, MT6397_TOP_CKCON1, 0x0010, 0x0010);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-		upmu_set_rg_clksq_en(1);
-#endif
 		mt6391_control_top_clk(codec_data, 0x0003, true);
 	}
 	codec_data->ana_clk_counter++;
@@ -286,11 +242,7 @@ static void mt6391_ana_clk_off(struct mt6391_priv *codec_data)
 	codec_data->ana_clk_counter--;
 	if (codec_data->ana_clk_counter == 0) {
 		pr_debug("+%s ana_clk_counter:%d\n", __func__, codec_data->ana_clk_counter);
-#if defined(USE_MT6397_REGMAP)
 		mt6391_set_reg(codec_data, MT6397_TOP_CKCON1, 0x0000, 0x0010);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-		upmu_set_rg_clksq_en(0);
-#endif
 		mt6391_control_top_clk(codec_data, 0x0003, false);
 	} else if (codec_data->ana_clk_counter < 0) {
 		pr_err("%s ana_clk_counter:%d<0\n", __func__, codec_data->ana_clk_counter);
@@ -304,11 +256,7 @@ static void mt6391_suspend_clk_on(struct mt6391_priv *codec_data)
 {
 	if (codec_data->ana_clk_counter > 0) {
 		pr_debug("%s ana_clk_counter:%d\n", __func__, codec_data->ana_clk_counter);
-#if defined(USE_MT6397_REGMAP)
 		mt6391_set_reg(codec_data, MT6397_TOP_CKCON1, 0x0010, 0x0010);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-		upmu_set_rg_clksq_en(1);
-#endif
 	}
 }
 
@@ -316,11 +264,7 @@ static void mt6391_suspend_clk_off(struct mt6391_priv *codec_data)
 {
 	if (codec_data->ana_clk_counter > 0) {
 		pr_debug("%s ana_clk_counter:%d\n", __func__, codec_data->ana_clk_counter);
-#if defined(USE_MT6397_REGMAP)
 		mt6391_set_reg(codec_data, MT6397_TOP_CKCON1, 0x0000, 0x0010);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-		upmu_set_rg_clksq_en(0);
-#endif
 	}
 }
 
@@ -692,11 +636,7 @@ static void mt6391_spk_auto_trim_offset(struct mt6391_priv *codec_data)
 	codec_data->ispkr_trim |= (((reg >> 0) & 0x1) << 4);
 	codec_data->spkr_polarity = ((reg >> 1) & 0x1);
 
-#if defined(USE_MT6397_REGMAP)
 	chip_version = mt6391_get_reg(codec_data, MT6397_CID);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-	chip_version = upmu_get_cid();
-#endif
 
 	if (chip_version == PMIC6397_E1_CID_CODE) {
 		pr_debug("%s PMIC is MT6397 E1, set speaker R trim code to 0\n", __func__);
@@ -2572,11 +2512,7 @@ static int mt6391_codec_probe(struct snd_soc_component *component)
 	snd_soc_component_init_regmap(component, mt6397->regmap);
 	codec_data->component = component;
 
-#if defined(USE_MT6397_REGMAP)
 	mt6391_set_reg(codec_data, MT6397_TOP_CKCON1, 0x0010, 0x0010);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-	upmu_set_rg_clksq_en(1);
-#endif
 
 	mt6391_control_top_clk(codec_data, 0x0607, true);
 
@@ -2584,11 +2520,7 @@ static int mt6391_codec_probe(struct snd_soc_component *component)
 	mt6391_get_hp_trim_offset(codec_data);
 	mt6391_spk_auto_trim_offset(codec_data);
 
-#if defined(USE_MT6397_REGMAP)
 	mt6391_set_reg(codec_data, MT6397_TOP_CKCON1, 0x0000, 0x0010);
-#elif defined(USE_PMIC_WRAP_DRIVER)
-	upmu_set_rg_clksq_en(0);
-#endif
 
 	mt6391_control_top_clk(codec_data, 0x0607, false);
 

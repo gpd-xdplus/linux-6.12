@@ -307,7 +307,7 @@ static int mt6397_fgadc_probe(struct platform_device *pdev)
 		return ret;
 
 	fg->sense_uohm = MT6397_FG_REF_SENSE_UOHM;
-	device_property_read_u32(dev, "mediatek,sense-resistor-micro-ohms",
+	device_property_read_u32(dev, "shunt-resistor-micro-ohms",
 				 &fg->sense_uohm);
 	if (!fg->sense_uohm)
 		return dev_err_probe(dev, -EINVAL, "sense resistor is zero\n");

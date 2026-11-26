@@ -1268,64 +1268,8 @@ static int ili9881c_send_cmd_data(struct ili9881c *ctx, u8 cmd, u8 data)
 	return 0;
 }
 
-/* XD+ panel readbacks: each DCS read holds the power-up ~17 ms. */
-static bool xd_panel_debug;
-module_param(xd_panel_debug, bool, 0644);
-MODULE_PARM_DESC(xd_panel_debug, "Log XD+ panel state readbacks at power-up");
-
 /* LED trigger "panel-off": full while the panel is powered off. */
 DEFINE_LED_TRIGGER(ili9881c_off_trigger);
-
-static void ili9881c_xd_pm(struct ili9881c *ctx, const char *when)
-{
-	u8 mode = 0xee;
-	int ret;
-
-	if (!xd_panel_debug)
-		return;
-	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi, &mode);
-
-	dev_info(&ctx->dsi->dev, "XDPANEL %s: power mode ret=%d val=0x%02x\n",
-		 when, ret, mode);
-}
-
-/* XD612 probe: read the init table back and log what did not stick. */
-static void ili9881c_xd_verify(struct ili9881c *ctx)
-{
-	unsigned int i, bad = 0, err = 0, n = 0;
-	u8 page = 0xff;
-	char buf[200];
-	int len = 0;
-
-	for (i = 0; i < ctx->desc->init_length; i++) {
-		const struct ili9881c_instr *instr = &ctx->desc->init[i];
-		u8 v = 0;
-		int ret;
-
-		if (instr->op == ILI9881C_SWITCH_PAGE) {
-			page = instr->arg.page;
-			ili9881c_switch_page(ctx, page);
-			continue;
-		}
-		n++;
-		ret = mipi_dsi_dcs_read(ctx->dsi, instr->arg.cmd.cmd, &v, 1);
-		if (ret < 0) {
-			err++;
-			continue;
-		}
-		if (v != instr->arg.cmd.data) {
-			bad++;
-			if (len < (int)sizeof(buf) - 16)
-				len += scnprintf(buf + len, sizeof(buf) - len,
-						 " %u:%02x=%02x/%02x", page,
-						 instr->arg.cmd.cmd, v,
-						 instr->arg.cmd.data);
-		}
-	}
-	buf[len] = 0;
-	dev_info(&ctx->dsi->dev, "XDPANEL verify: %u regs, %u differ, %u unread:%s\n",
-		 n, bad, err, buf);
-}
 
 static int ili9881c_prepare(struct drm_panel *panel)
 {
@@ -1353,8 +1297,6 @@ static int ili9881c_prepare(struct drm_panel *panel)
 		return ret;
 	msleep(5);
 
-	ili9881c_xd_pm(ctx, "before-reset");
-
 	/* And reset it */
 	gpiod_set_value_cansleep(ctx->reset, 1);
 	msleep(20);
@@ -1379,8 +1321,6 @@ init:
 
 	/* A panel running from its OTP calibration gets no register writes */
 	if (ctx->desc->init_length) {
-		ili9881c_xd_verify(ctx);
-
 		ret = ili9881c_switch_page(ctx, 0);
 		if (ret)
 			return ret;
@@ -1396,7 +1336,6 @@ init:
 		return ret;
 
 	msleep(120);
-	ili9881c_xd_pm(ctx, "after-init");
 
 	return 0;
 }
@@ -1409,17 +1348,6 @@ static int ili9881c_enable(struct drm_panel *panel)
 
 	mipi_dsi_dcs_set_display_on(ctx->dsi);
 	msleep(20);
-	ili9881c_xd_pm(ctx, "after-display-on");
-	if (xd_panel_debug) {
-		u8 v[4] = { 0xee, 0xee, 0xee, 0xee };
-
-		mipi_dsi_dcs_read(ctx->dsi, 0x0b, &v[0], 1);
-		mipi_dsi_dcs_read(ctx->dsi, 0x0c, &v[1], 1);
-		mipi_dsi_dcs_read(ctx->dsi, 0x0d, &v[2], 1);
-		mipi_dsi_dcs_read(ctx->dsi, 0x0f, &v[3], 1);
-		dev_info(&ctx->dsi->dev, "XDPANEL state: 0b=%02x 0c=%02x 0d=%02x 0f=%02x\n",
-			 v[0], v[1], v[2], v[3]);
-	}
 
 	return 0;
 }
@@ -1650,203 +1578,10 @@ static void ili9881c_dsi_remove(struct mipi_dsi_device *dsi)
 	led_trigger_unregister_simple(ili9881c_off_trigger);
 }
 
-/* Unused: the vendor ships this table disabled and relies on the OTP */
-static const struct ili9881c_instr gpd_xdplus_init[] __maybe_unused = {
-	ILI9881C_SWITCH_PAGE_INSTR(3),
-	ILI9881C_COMMAND_INSTR(0x01, 0x00),
-	ILI9881C_COMMAND_INSTR(0x02, 0x00),
-	ILI9881C_COMMAND_INSTR(0x03, 0x53),
-	ILI9881C_COMMAND_INSTR(0x04, 0x13),
-	ILI9881C_COMMAND_INSTR(0x05, 0x13),
-	ILI9881C_COMMAND_INSTR(0x06, 0x06),
-	ILI9881C_COMMAND_INSTR(0x07, 0x00),
-	ILI9881C_COMMAND_INSTR(0x08, 0x04),
-	ILI9881C_COMMAND_INSTR(0x09, 0x04),
-	ILI9881C_COMMAND_INSTR(0x0a, 0x03),
-	ILI9881C_COMMAND_INSTR(0x0b, 0x03),
-	ILI9881C_COMMAND_INSTR(0x0c, 0x00),
-	ILI9881C_COMMAND_INSTR(0x0d, 0x00),
-	ILI9881C_COMMAND_INSTR(0x0e, 0x00),
-	ILI9881C_COMMAND_INSTR(0x0f, 0x04),
-	ILI9881C_COMMAND_INSTR(0x10, 0x04),
-	ILI9881C_COMMAND_INSTR(0x11, 0x00),
-	ILI9881C_COMMAND_INSTR(0x12, 0x00),
-	ILI9881C_COMMAND_INSTR(0x13, 0x00),
-	ILI9881C_COMMAND_INSTR(0x14, 0x00),
-	ILI9881C_COMMAND_INSTR(0x15, 0x00),
-	ILI9881C_COMMAND_INSTR(0x16, 0x00),
-	ILI9881C_COMMAND_INSTR(0x17, 0x00),
-	ILI9881C_COMMAND_INSTR(0x18, 0x00),
-	ILI9881C_COMMAND_INSTR(0x19, 0x00),
-	ILI9881C_COMMAND_INSTR(0x1a, 0x00),
-	ILI9881C_COMMAND_INSTR(0x1b, 0x00),
-	ILI9881C_COMMAND_INSTR(0x1c, 0x00),
-	ILI9881C_COMMAND_INSTR(0x1d, 0x00),
-	ILI9881C_COMMAND_INSTR(0x1e, 0xc0),
-	ILI9881C_COMMAND_INSTR(0x1f, 0x80),
-	ILI9881C_COMMAND_INSTR(0x20, 0x04),
-	ILI9881C_COMMAND_INSTR(0x21, 0x0b),
-	ILI9881C_COMMAND_INSTR(0x22, 0x00),
-	ILI9881C_COMMAND_INSTR(0x23, 0x00),
-	ILI9881C_COMMAND_INSTR(0x24, 0x00),
-	ILI9881C_COMMAND_INSTR(0x25, 0x00),
-	ILI9881C_COMMAND_INSTR(0x26, 0x00),
-	ILI9881C_COMMAND_INSTR(0x27, 0x00),
-	ILI9881C_COMMAND_INSTR(0x28, 0x55),
-	ILI9881C_COMMAND_INSTR(0x29, 0x03),
-	ILI9881C_COMMAND_INSTR(0x2a, 0x00),
-	ILI9881C_COMMAND_INSTR(0x2b, 0x00),
-	ILI9881C_COMMAND_INSTR(0x2c, 0x06),
-	ILI9881C_COMMAND_INSTR(0x2d, 0x00),
-	ILI9881C_COMMAND_INSTR(0x2e, 0x00),
-	ILI9881C_COMMAND_INSTR(0x2f, 0x00),
-	ILI9881C_COMMAND_INSTR(0x30, 0x00),
-	ILI9881C_COMMAND_INSTR(0x31, 0x00),
-	ILI9881C_COMMAND_INSTR(0x32, 0x00),
-	ILI9881C_COMMAND_INSTR(0x33, 0x30),
-	ILI9881C_COMMAND_INSTR(0x34, 0x04),
-	ILI9881C_COMMAND_INSTR(0x35, 0x05),
-	ILI9881C_COMMAND_INSTR(0x36, 0x05),
-	ILI9881C_COMMAND_INSTR(0x37, 0x00),
-	ILI9881C_COMMAND_INSTR(0x38, 0x00),
-	ILI9881C_COMMAND_INSTR(0x39, 0x00),
-	ILI9881C_COMMAND_INSTR(0x3a, 0x40),
-	ILI9881C_COMMAND_INSTR(0x3b, 0x40),
-	ILI9881C_COMMAND_INSTR(0x3c, 0x00),
-	ILI9881C_COMMAND_INSTR(0x3d, 0x00),
-	ILI9881C_COMMAND_INSTR(0x3e, 0x00),
-	ILI9881C_COMMAND_INSTR(0x3f, 0x00),
-	ILI9881C_COMMAND_INSTR(0x40, 0x00),
-	ILI9881C_COMMAND_INSTR(0x41, 0x00),
-	ILI9881C_COMMAND_INSTR(0x42, 0x00),
-	ILI9881C_COMMAND_INSTR(0x43, 0x00),
-	ILI9881C_COMMAND_INSTR(0x44, 0x00),
-	ILI9881C_COMMAND_INSTR(0x50, 0x01),
-	ILI9881C_COMMAND_INSTR(0x51, 0x23),
-	ILI9881C_COMMAND_INSTR(0x52, 0x45),
-	ILI9881C_COMMAND_INSTR(0x53, 0x67),
-	ILI9881C_COMMAND_INSTR(0x54, 0x89),
-	ILI9881C_COMMAND_INSTR(0x55, 0xab),
-	ILI9881C_COMMAND_INSTR(0x56, 0x01),
-	ILI9881C_COMMAND_INSTR(0x57, 0x23),
-	ILI9881C_COMMAND_INSTR(0x58, 0x45),
-	ILI9881C_COMMAND_INSTR(0x59, 0x67),
-	ILI9881C_COMMAND_INSTR(0x5a, 0x89),
-	ILI9881C_COMMAND_INSTR(0x5b, 0xab),
-	ILI9881C_COMMAND_INSTR(0x5c, 0xcd),
-	ILI9881C_COMMAND_INSTR(0x5d, 0xef),
-	ILI9881C_COMMAND_INSTR(0x5e, 0x01),
-	ILI9881C_COMMAND_INSTR(0x5f, 0x14),
-	ILI9881C_COMMAND_INSTR(0x60, 0x15),
-	ILI9881C_COMMAND_INSTR(0x61, 0x0c),
-	ILI9881C_COMMAND_INSTR(0x62, 0x0d),
-	ILI9881C_COMMAND_INSTR(0x63, 0x0e),
-	ILI9881C_COMMAND_INSTR(0x64, 0x0f),
-	ILI9881C_COMMAND_INSTR(0x65, 0x10),
-	ILI9881C_COMMAND_INSTR(0x66, 0x11),
-	ILI9881C_COMMAND_INSTR(0x67, 0x08),
-	ILI9881C_COMMAND_INSTR(0x68, 0x02),
-	ILI9881C_COMMAND_INSTR(0x69, 0x0a),
-	ILI9881C_COMMAND_INSTR(0x6a, 0x02),
-	ILI9881C_COMMAND_INSTR(0x6b, 0x02),
-	ILI9881C_COMMAND_INSTR(0x6c, 0x02),
-	ILI9881C_COMMAND_INSTR(0x6d, 0x02),
-	ILI9881C_COMMAND_INSTR(0x6e, 0x02),
-	ILI9881C_COMMAND_INSTR(0x6f, 0x02),
-	ILI9881C_COMMAND_INSTR(0x70, 0x02),
-	ILI9881C_COMMAND_INSTR(0x71, 0x02),
-	ILI9881C_COMMAND_INSTR(0x72, 0x06),
-	ILI9881C_COMMAND_INSTR(0x73, 0x02),
-	ILI9881C_COMMAND_INSTR(0x74, 0x02),
-	ILI9881C_COMMAND_INSTR(0x75, 0x14),
-	ILI9881C_COMMAND_INSTR(0x76, 0x15),
-	ILI9881C_COMMAND_INSTR(0x77, 0x11),
-	ILI9881C_COMMAND_INSTR(0x78, 0x10),
-	ILI9881C_COMMAND_INSTR(0x79, 0x0f),
-	ILI9881C_COMMAND_INSTR(0x7a, 0x0e),
-	ILI9881C_COMMAND_INSTR(0x7b, 0x0d),
-	ILI9881C_COMMAND_INSTR(0x7c, 0x0c),
-	ILI9881C_COMMAND_INSTR(0x7d, 0x06),
-	ILI9881C_COMMAND_INSTR(0x7e, 0x02),
-	ILI9881C_COMMAND_INSTR(0x7f, 0x0a),
-	ILI9881C_COMMAND_INSTR(0x80, 0x02),
-	ILI9881C_COMMAND_INSTR(0x81, 0x02),
-	ILI9881C_COMMAND_INSTR(0x82, 0x02),
-	ILI9881C_COMMAND_INSTR(0x83, 0x02),
-	ILI9881C_COMMAND_INSTR(0x84, 0x02),
-	ILI9881C_COMMAND_INSTR(0x85, 0x02),
-	ILI9881C_COMMAND_INSTR(0x86, 0x02),
-	ILI9881C_COMMAND_INSTR(0x87, 0x02),
-	ILI9881C_COMMAND_INSTR(0x88, 0x08),
-	ILI9881C_COMMAND_INSTR(0x89, 0x02),
-	ILI9881C_COMMAND_INSTR(0x8a, 0x02),
-	ILI9881C_SWITCH_PAGE_INSTR(4),
-	ILI9881C_COMMAND_INSTR(0x6c, 0x15),
-	ILI9881C_COMMAND_INSTR(0x6e, 0x3b),
-	ILI9881C_COMMAND_INSTR(0x6f, 0x53),
-	ILI9881C_COMMAND_INSTR(0x3a, 0xa4),
-	ILI9881C_COMMAND_INSTR(0x8d, 0x15),
-	ILI9881C_COMMAND_INSTR(0x87, 0xba),
-	ILI9881C_COMMAND_INSTR(0xb2, 0xd1),
-	ILI9881C_COMMAND_INSTR(0x26, 0x76),
-	ILI9881C_COMMAND_INSTR(0x88, 0x0b),
-	ILI9881C_COMMAND_INSTR(0xb2, 0xd1),
-	ILI9881C_SWITCH_PAGE_INSTR(1),
-	ILI9881C_COMMAND_INSTR(0x22, 0x0a),
-	ILI9881C_COMMAND_INSTR(0x31, 0x00),
-	ILI9881C_COMMAND_INSTR(0x53, 0x8a),
-	ILI9881C_COMMAND_INSTR(0x55, 0x88),
-	ILI9881C_COMMAND_INSTR(0x50, 0xa6),
-	ILI9881C_COMMAND_INSTR(0x51, 0xa6),
-	ILI9881C_COMMAND_INSTR(0x60, 0x14),
-	ILI9881C_COMMAND_INSTR(0xa0, 0x08),
-	ILI9881C_COMMAND_INSTR(0xa1, 0x27),
-	ILI9881C_COMMAND_INSTR(0xa2, 0x36),
-	ILI9881C_COMMAND_INSTR(0xa3, 0x15),
-	ILI9881C_COMMAND_INSTR(0xa4, 0x17),
-	ILI9881C_COMMAND_INSTR(0xa5, 0x2b),
-	ILI9881C_COMMAND_INSTR(0xa6, 0x1e),
-	ILI9881C_COMMAND_INSTR(0xa7, 0x1f),
-	ILI9881C_COMMAND_INSTR(0xa8, 0x96),
-	ILI9881C_COMMAND_INSTR(0xa9, 0x1c),
-	ILI9881C_COMMAND_INSTR(0xaa, 0x28),
-	ILI9881C_COMMAND_INSTR(0xab, 0x7c),
-	ILI9881C_COMMAND_INSTR(0xac, 0x1b),
-	ILI9881C_COMMAND_INSTR(0xad, 0x1a),
-	ILI9881C_COMMAND_INSTR(0xae, 0x4d),
-	ILI9881C_COMMAND_INSTR(0xaf, 0x23),
-	ILI9881C_COMMAND_INSTR(0xb0, 0x29),
-	ILI9881C_COMMAND_INSTR(0xb1, 0x4b),
-	ILI9881C_COMMAND_INSTR(0xb2, 0x5a),
-	ILI9881C_COMMAND_INSTR(0xb3, 0x2c),
-	ILI9881C_COMMAND_INSTR(0xc0, 0x08),
-	ILI9881C_COMMAND_INSTR(0xc1, 0x26),
-	ILI9881C_COMMAND_INSTR(0xc2, 0x36),
-	ILI9881C_COMMAND_INSTR(0xc3, 0x15),
-	ILI9881C_COMMAND_INSTR(0xc4, 0x17),
-	ILI9881C_COMMAND_INSTR(0xc5, 0x2b),
-	ILI9881C_COMMAND_INSTR(0xc6, 0x1f),
-	ILI9881C_COMMAND_INSTR(0xc7, 0x1f),
-	ILI9881C_COMMAND_INSTR(0xc8, 0x96),
-	ILI9881C_COMMAND_INSTR(0xc9, 0x1c),
-	ILI9881C_COMMAND_INSTR(0xca, 0x29),
-	ILI9881C_COMMAND_INSTR(0xcb, 0x7c),
-	ILI9881C_COMMAND_INSTR(0xcc, 0x1a),
-	ILI9881C_COMMAND_INSTR(0xcd, 0x19),
-	ILI9881C_COMMAND_INSTR(0xce, 0x4d),
-	ILI9881C_COMMAND_INSTR(0xcf, 0x22),
-	ILI9881C_COMMAND_INSTR(0xd0, 0x29),
-	ILI9881C_COMMAND_INSTR(0xd1, 0x4b),
-	ILI9881C_COMMAND_INSTR(0xd2, 0x59),
-	ILI9881C_COMMAND_INSTR(0xd3, 0x2c),
-	ILI9881C_SWITCH_PAGE_INSTR(0),
-	ILI9881C_COMMAND_INSTR(0x35, 0x00),
-};
-
 /*
- * The GPD XD+'s panel. Timings and init sequence come from the vendor 3.18
- * LCM driver, which ships under an lq101r1sx01a name but drives this 720x1280
- * ILI9881 (its table opens with the 0xff 98 81 page select). 807 x 1312 total
+ * The GPD XD+'s panel. Timings come from the vendor 3.18 LCM driver, which
+ * ships under an lq101r1sx01a name but drives this 720x1280 ILI9881; the panel
+ * runs from its OTP calibration, with no init sequence. 807 x 1312 total
  * at 60 Hz, four lanes, sync-pulse video.
  */
 static const struct drm_display_mode gpd_xdplus_default_mode = {
