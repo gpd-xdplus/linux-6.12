@@ -788,10 +788,14 @@ static const struct mtk_smi_common_plat mtk_smi_common_mt6795 = {
 	.init     = mtk_smi_common_mt6795_init,
 };
 
-/* The display larbs get a bus port of their own, apart from the codecs'. */
+/*
+ * The external display's larb gets the second bus port, apart from the codecs'.
+ * larb0 stays on the first: on the second, MDP RDMA0's first read after boot
+ * was at times never answered, and no reset clears that.
+ */
 static const struct mtk_smi_common_plat mtk_smi_common_mt8173 = {
 	.type	  = MTK_SMI_GEN2,
-	.bus_sel  = F_MMU1_LARB(0) | F_MMU1_LARB(4),
+	.bus_sel  = F_MMU1_LARB(4),
 	.init     = mtk_smi_common_mt6795_init,
 };
 
