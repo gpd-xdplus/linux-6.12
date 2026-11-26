@@ -237,6 +237,9 @@ static bool direct_cmdq_rst = true;
 module_param(direct_cmdq_rst, bool, 0644);
 MODULE_PARM_DESC(direct_cmdq_rst, "Reset the engines inside the packet instead of from the CPU first");
 
+/* Frames in a row that only finish without pipe 0 before it is given up. */
+#define MDP_PIPE0_STRIKES		2
+
 /* Packets failing in a row before the frames stay on the CPU. */
 #define MDP_CMDQ_MAX_FAILS		3
 
@@ -289,6 +292,8 @@ struct mtk_mdp_direct {
 	struct device	*larb;		/* the larb behind this pipe's two ports */
 	u32		port_rd, port_wr;
 	struct mtk_mdp_direct *p0;	/* pipe 0 view: RDMA0 -> RSZ0 -> WROT0 */
+	bool		dead;		/* kept failing: left alone until the next boot */
+	unsigned int	strikes;	/* frames in a row only pipe 1 could finish */
 	/* GCE: the pipe's thread, its packet and the engines as GCE addresses them */
 	struct cmdq_client cl;
 	struct cmdq_pkt	pkt;
@@ -496,19 +501,25 @@ static u32 mdp_wrot_tile_addr(const struct mdp_direct_job *j, u32 x0)
 	}
 }
 
-static void mdp_direct_reset(struct mtk_mdp_direct *d)
+/* Returns -EIO when the pipe's RDMA stays busy through both resets. */
+static int mdp_direct_reset(struct mtk_mdp_direct *d)
 {
+	int ret = 0;
 	u32 v;
 
 	writel(1, d->rdma + RDMA_RESET);
 	if (readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, v & BIT(8), 2,
 			       2000)) {
 		/* wedged on bad input: the MMSYS soft reset of the pipe's engines */
-		dev_warn(d->dev, "RDMA reset not idle: %08x, resetting from MMSYS\n", v);
+		dev_warn_ratelimited(d->dev, "pipe %d: RDMA reset not idle: %08x, resetting from MMSYS\n",
+				     d->pipe == &mdp_pipe1, v);
 		if (d->has_rst) {
 			reset_control_bulk_assert(ARRAY_SIZE(d->rst), d->rst);
 			reset_control_bulk_deassert(ARRAY_SIZE(d->rst), d->rst);
 		}
+		writel(1, d->rdma + RDMA_RESET);
+		if (readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, v & BIT(8), 2, 2000))
+			ret = -EIO;
 	}
 	writel(0, d->rdma + RDMA_RESET);
 
@@ -521,7 +532,9 @@ static void mdp_direct_reset(struct mtk_mdp_direct *d)
 	writel(0, d->wrot + VIDO_SOFT_RST);
 	if (readl_poll_timeout(d->wrot + VIDO_SOFT_RST_STAT, v, !(v & 1), 2,
 			       2000))
-		dev_warn(d->dev, "WROT1 reset stuck: %08x\n", v);
+		dev_warn_ratelimited(d->dev, "pipe %d: WROT reset stuck: %08x\n",
+				     d->pipe == &mdp_pipe1, v);
+	return ret;
 }
 
 /* The firmware's frame program for UFO MT21C into NV12M/YUV420M. */
@@ -750,6 +763,10 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	mdp_w(d, MDP_RDMA, RDMA_MF_OFFSET_1, 0, 0x3f001f);
 }
 
+static unsigned long mdp_dumped;
+
+static u32 wrot_dbg(struct mtk_mdp_direct *d, u32 n);
+
 static void mdp_direct_dump(struct mtk_mdp_direct *d)
 {
 	dev_err(d->dev, "rdma en %08x mon %08x %08x %08x %08x\n",
@@ -763,6 +780,24 @@ static void mdp_direct_dump(struct mtk_mdp_direct *d)
 	dev_err(d->dev, "wrot ctl %08x rot_en %08x in %08x tar %08x\n",
 		readl(d->wrot + VIDO_CTRL), readl(d->wrot + VIDO_ROT_EN),
 		readl(d->wrot + VIDO_IN_SIZE), readl(d->wrot + VIDO_TAR_SIZE));
+	/* Once per boot: the full monitor and debug words of a stuck pipe. */
+	if (!test_and_set_bit(0, &mdp_dumped)) {
+		u32 sel = readl(d->wrot + VIDO_DBG_SEL), i;
+
+		for (i = 0; i < 0x40; i += 0x10)
+			dev_err(d->dev, "rdma mon+%02x: %08x %08x %08x %08x\n", i,
+				readl(d->rdma + 0x400 + i), readl(d->rdma + 0x404 + i),
+				readl(d->rdma + 0x408 + i), readl(d->rdma + 0x40c + i));
+		for (i = 0; i < 16; i += 4)
+			dev_err(d->dev, "wrot dbg %u: %08x %08x %08x %08x\n", i,
+				wrot_dbg(d, i), wrot_dbg(d, i + 1),
+				wrot_dbg(d, i + 2), wrot_dbg(d, i + 3));
+		writel(sel, d->wrot + VIDO_DBG_SEL);
+		dev_err(d->dev, "wrot rst %08x stat %08x, rdma reset %08x src %08x %08x\n",
+			readl(d->wrot + VIDO_SOFT_RST), readl(d->wrot + VIDO_SOFT_RST_STAT),
+			readl(d->rdma + RDMA_RESET), readl(d->rdma + RDMA_SRC_BASE_0),
+			readl(d->rdma + RDMA_SRC_END_0));
+	}
 }
 
 static u32 wrot_dbg(struct mtk_mdp_direct *d, u32 n)
@@ -1621,7 +1656,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 		mdp_direct_ostd(d, ostd, j.pack ? direct_pack_ostd_rd : ostd);
 
 	/* Block-mode YUV, and RGB: pipe 0 takes every other tile. */
-	if (n > 1 && direct_dual && !direct_tile_us &&
+	if (n > 1 && direct_dual && !direct_tile_us && d->p0 && !d->p0->dead &&
 	    (j.yuv ? j.blk : direct_dual_rgb) && mdp_pipe0_get(d)) {
 		if (mdp_direct_mutex_on(d->p0)) {
 			pm_runtime_put(mdp_pipe0_dev);
@@ -1654,8 +1689,17 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	if (dual) {
 		mdp_direct_mutex_off(d->p0);
 		mdp_direct_route(d->p0, false);
-		if (ret)
+		/* Both paths failed with pipe 0 in the frame: pipe 1 redoes it alone. */
+		if (ret) {
 			mdp_direct_reset(d->p0);
+			ret = mdp_cpu_frame(d, false, &j, n);
+			if (!ret && ++d->p0->strikes >= MDP_PIPE0_STRIKES) {
+				d->p0->dead = true;
+				dev_err(d->dev, "pipe 0 keeps failing: single pipe until the next boot\n");
+			}
+		} else {
+			d->p0->strikes = 0;
+		}
 		pm_runtime_put(mdp_pipe0_dev);
 	}
 	mdp_direct_mutex_off(d);
