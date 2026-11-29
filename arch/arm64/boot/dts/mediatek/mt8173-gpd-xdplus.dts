@@ -306,6 +306,8 @@
 			gpios = <&pio 103 GPIO_ACTIVE_LOW>;
 			linux,default-trigger = "panel-off";
 			default-state = "off";
+			/* Stays lit while asleep, as on stock: on but suspended. */
+			retain-state-suspended;
 		};
 	};
 
