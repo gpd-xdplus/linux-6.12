@@ -1379,9 +1379,9 @@
 / {
 	connectivity-combo {
 		compatible = "mediatek,connectivity-combo";
-		gpio_combo_pmu_en_pin = <&pio 11 0>;
-		gpio_combo_rst_pin = <&pio 38 0>;
-		gpio_wifi_eint_pin = <&pio 2 0>;
+		combo-pmu-en-gpios = <&pio 11 GPIO_ACTIVE_HIGH>;
+		combo-rst-gpios = <&pio 38 GPIO_ACTIVE_HIGH>;
+		wifi-eint-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
 		interrupts-extended = <&pio 2 IRQ_TYPE_LEVEL_LOW>;
 		mediatek,sdio-host = <&mmc3>;
 	};
