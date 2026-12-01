@@ -160,28 +160,10 @@ static inline u32 vp8_enc_read_reg(struct venc_vp8_inst *inst, u32 addr)
  * indexes it, so each line below can be checked against the firmware's
  * set_param (PMEM 0xa894) and encode (PMEM 0xa298).
  *
- * The rate-control engine inside the encoder still runs the microcode the
- * firmware carries (RC_CODE, copied from VPU data memory as before).
+ * The rate-control engine inside the encoder runs our own program (below);
+ * with temporal layers it runs the microcode the firmware carries (RC_CODE,
+ * copied from VPU data memory as before).
  */
-static bool vp8_enc_ap = true;
-module_param(vp8_enc_ap, bool, 0644);
-MODULE_PARM_DESC(vp8_enc_ap, "Encode VP8 from the AP; 0 uses the VPU (new sessions)");
-
-/*
- * Our own program for the encoder's rate-control engine, in place of the
- * vendor microcode: each frame it hands the q index the AP leaves in VENC
- * 0x050[6:0] to the core (port 27) and acknowledges the four events.
- */
-static int vp8_enc_rcprog = 2;
-module_param(vp8_enc_rcprog, int, 0644);
-MODULE_PARM_DESC(vp8_enc_rcprog, "VP8 rate-control engine program: 2 ours with RD ports, 1 ours q only, 0 the vendor microcode");
-
-static int vp8_enc_q = -1;
-module_param(vp8_enc_q, int, 0644);
-MODULE_PARM_DESC(vp8_enc_q, "VP8 q index (0-127) with our engine program; -1: AP rate control");
-
-static bool vp8_enc_rctrace;
-module_param(vp8_enc_rctrace, bool, 0644);
 
 /* libvpx's ac_qlookup: the quantizer step of each q index. */
 static const u16 vp8_ac_q[128] = {
@@ -195,32 +177,7 @@ static const u16 vp8_ac_q[128] = {
 	213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
 };
 
-/* As measured, the mask's immediate is read one bit down: 0xfe gives 0x7f. */
-static int vp8_enc_lf = -1;
-module_param(vp8_enc_lf, int, 0644);
-
-static const u32 vp8_rc_prog[] = {
-	0x08000242,	/* E1: li r42, 2 */
-	0x0b042211,	/* out p11, r42 (ack) */
-	0x0a800000,	/* halt */
-	0x0ac02843,	/* E2: in r43, VENC 0x050 */
-	0x0800fe97,	/* li r97, 0x7f */
-	0x02a1970b,	/* and r0b, r43, r97 */
-	0x0b00b227,	/* out p27, r0b: the q index */
-	0x05618844,	/* shr r44, r43, 8 */
-	0x0b04474f,	/* out7 p4f, r44: the loop-filter level */
-	0x08000442,	/* li r42, 4 */
-	0x0b042211,	/* out p11, r42 */
-	0x0a800000,	/* halt */
-	0x08000842,	/* E3: li r42, 8 */
-	0x0b042211,	/* out p11, r42 */
-	0x0a800000,	/* halt */
-	0x08001042,	/* E4: li r42, 0x10 */
-	0x0b042211,	/* out p11, r42 */
-	0x0a800000,	/* halt */
-};
-
-/* Per q index: loop-filter level, dc_qlookup and the step program 2 reads. */
+/* Per q index: loop-filter level, dc_qlookup and the step the program reads. */
 static const u8 vp8_rc_lf[128] = {
 	0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2,
 	2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6,
@@ -256,8 +213,11 @@ static const u8 vp8_rc_h[128] = {
 
 
 /*
- * Program 2: also derives every q-dependent rate-distortion port the vendor
- * microcode sets, from q, the loop-filter level, dc_q and a step in 0x050,
+ * Our own program for the encoder's rate-control engine, in place of the
+ * vendor microcode: each frame it hands the q index the AP leaves in VENC
+ * 0x050[6:0] to the core (port 27) and acknowledges the four events. It
+ * also derives every q-dependent rate-distortion port the vendor microcode
+ * sets, from q, the loop-filter level, dc_q and a step in 0x050,
  * and sends the header probability table (vp8_pt_build) at each frame start.
  * Built by tools/vpu_re/rc_engine/vp8rc_asm.py.
  */
@@ -448,56 +408,7 @@ static const u32 vp8_rc_prog2[] = {	/* header + 1414 words */
 static void vp8_rc_prog_fill(u32 *w)
 {
 	memset(w, 0, 0x4040);
-	if (vp8_enc_rcprog == 2) {
-		memcpy(w, vp8_rc_prog2, sizeof(vp8_rc_prog2));
-		return;
-	}
-	w[1] = 0x100;
-	w[5] = 3;
-	w[6] = 12;
-	w[7] = 15;
-	memcpy(w + 16, vp8_rc_prog, sizeof(vp8_rc_prog));
-}
-
-static bool vp8_enc_regdump;
-module_param(vp8_enc_regdump, bool, 0644);
-MODULE_PARM_DESC(vp8_enc_regdump, "Log VENC_LT 0x000-0x0fc once a frame is programmed");
-
-static int vp8_enc_probdump = -1;
-module_param(vp8_enc_probdump, int, 0644);
-MODULE_PARM_DESC(vp8_enc_probdump, "Log the probability buffer, engine registers and VENC registers for frames N..N+3");
-
-static void vp8_enc_dump_prob(struct venc_vp8_inst *inst)
-{
-	const u8 *b = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_PROB_BUF].va;
-	size_t sz = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_PROB_BUF].size, o;
-	int n = 0;
-
-	const u8 *ri = inst->work_bufs[VENC_VP8_VPU_WORK_BUF_RC_INFO].va;
-
-	for (o = 0; ri && o < 0x400; o += 32)
-		pr_info("XDVP8R f%u %03zx: %32phN\n", inst->frm_cnt, o, ri + o);
-	if (!b)
-		return;
-	for (o = 0; o + 32 <= sz && n < 400; o += 32) {
-		if (!memchr_inv(b + o, 0, 32))
-			continue;
-		pr_info("XDVP8P f%u %05zx: %32phN\n", inst->frm_cnt, o, b + o);
-		n++;
-	}
-}
-
-static void vp8_enc_dump_regs(struct venc_vp8_inst *inst)
-{
-	int i;
-
-	for (i = 0; i < 0x100; i += 0x20)
-		pr_info("vp8regs %s f%u %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			inst->ap ? "ap " : "vpu", inst->frm_cnt, i,
-			readl(inst->hw_base + i), readl(inst->hw_base + i + 4),
-			readl(inst->hw_base + i + 8), readl(inst->hw_base + i + 12),
-			readl(inst->hw_base + i + 16), readl(inst->hw_base + i + 20),
-			readl(inst->hw_base + i + 24), readl(inst->hw_base + i + 28));
+	memcpy(w, vp8_rc_prog2, sizeof(vp8_rc_prog2));
 }
 
 #define VP8_AP_ST_WORDS		67
@@ -579,12 +490,9 @@ static void vp8_rc_update(struct venc_vp8_inst *inst, u32 bytes)
 {
 	u64 bits = (u64)bytes * 8, c = bits * vp8_ac_q[inst->q];
 
-	if (!inst->st[ST_KBPS] || vp8_enc_q >= 0)
+	if (!inst->st[ST_KBPS])
 		return;
 	inst->rc_debt += bits - (u64)inst->st[ST_KBPS] * 1000 / vp8_rc_fps(inst);
-	if (vp8_enc_rctrace)
-		pr_info("XDVP8E rc frame %u %c q %u bits %llu debt %lld\n", inst->st[ST_FRAME],
-			inst->key ? 'K' : 'P', inst->q, bits, inst->rc_debt);
 	if (inst->key)
 		inst->cplx_i = inst->cplx_i ? (inst->cplx_i + c) / 2 : c;
 	else
@@ -961,7 +869,7 @@ static void vp8_ap_encode(struct venc_vp8_inst *inst, struct venc_frm_buf *frm_b
 	phase = vp8_ap_mod(frame, s[ST_GOP_RUN]);
 	/* A key frame: the first one without a key period, or phase 0 of the GOP. */
 	key = (!s[ST_KEY_PERIOD] && !frame) || (s[ST_GOP_RUN] && !phase);
-	if (inst->rcprog && vp8_enc_rcprog == 2)
+	if (inst->rcprog)
 		vp8_pt_build(inst, key);
 	vp8_ap_write(inst, 0x010, (phase > 1 ? 0x100 : 0) + 0x8000 + (key ? 4 : 0) +
 		     (!phase ? 2 : 0));
@@ -1026,9 +934,9 @@ static void vp8_ap_encode(struct venc_vp8_inst *inst, struct venc_frm_buf *frm_b
 
 		inst->key = key;
 		vp8_rc_pick(inst);
-		q = vp8_enc_q >= 0 ? min(vp8_enc_q, 127) : inst->q;
+		q = inst->q;
 		vp8_ap_write(inst, 0x050, vp8_rc_h[q] << 24 | vp8_rc_dc[q] << 16 |
-			     (vp8_enc_lf >= 0 ? vp8_enc_lf : vp8_rc_lf[q]) << 8 | q);
+			     vp8_rc_lf[q] << 8 | q);
 	}
 
 	vp8_ap_write(inst, 0x068, bs_size >> 7);
@@ -1243,9 +1151,6 @@ static int vp8_enc_encode_frame(struct venc_vp8_inst *inst,
 		if (ret)
 			return ret;
 	}
-	if (vp8_enc_regdump || (vp8_enc_probdump >= 0 && inst->frm_cnt >= vp8_enc_probdump &&
-				inst->frm_cnt < vp8_enc_probdump + 4))
-		vp8_enc_dump_regs(inst);
 
 	irq_status = vp8_enc_wait_venc_done(inst);
 	if (irq_status != MTK_VENC_IRQ_STATUS_FRM) {
@@ -1253,9 +1158,6 @@ static int vp8_enc_encode_frame(struct venc_vp8_inst *inst,
 		return -EIO;
 	}
 
-	if (vp8_enc_probdump >= 0 && inst->frm_cnt >= vp8_enc_probdump &&
-	    inst->frm_cnt < vp8_enc_probdump + 4)
-		vp8_enc_dump_prob(inst);
 	if (vp8_enc_compose_one_frame(inst, bs_buf, bs_size)) {
 		mtk_venc_err(inst->ctx, "vp8_enc_compose_one_frame failed");
 		return -EINVAL;
@@ -1282,19 +1184,13 @@ static int vp8_enc_init(struct mtk_vcodec_enc_ctx *ctx)
 	inst->vpu_inst.ctx = ctx;
 	inst->vpu_inst.id = IPI_VENC_VP8;
 	inst->hw_base = mtk_vcodec_get_reg_addr(inst->ctx->dev->reg_base, VENC_LT_SYS);
-	inst->ap = vp8_enc_ap;
-
-	if (inst->ap) {
-		inst->st = kcalloc(VP8_AP_ST_WORDS, sizeof(u32), GFP_KERNEL);
-		if (inst->st)
-			inst->st[ST_FRAME] = 0xffffffff;
-		ret = inst->st ? 0 : -ENOMEM;
-		inst->vsi = (struct venc_vp8_vsi *)inst->st;
-		mtk_venc_debug(ctx, "vp8 encode from the AP");
-	} else {
-		ret = vpu_enc_init(&inst->vpu_inst);
-		inst->vsi = (struct venc_vp8_vsi *)inst->vpu_inst.vsi;
-	}
+	inst->ap = true;
+	inst->st = kcalloc(VP8_AP_ST_WORDS, sizeof(u32), GFP_KERNEL);
+	if (inst->st)
+		inst->st[ST_FRAME] = 0xffffffff;
+	ret = inst->st ? 0 : -ENOMEM;
+	inst->vsi = (struct venc_vp8_vsi *)inst->st;
+	mtk_venc_debug(ctx, "vp8 encode from the AP");
 
 	if (ret)
 		kfree(inst);
@@ -1358,7 +1254,7 @@ static int vp8_enc_set_param(void *handle,
 		inst->vsi->config.framerate = enc_prm->frm_rate;
 		inst->vsi->config.ts_mode = inst->ts_mode;
 		/* our engine program has no temporal layers */
-		inst->rcprog = inst->ap && vp8_enc_rcprog && !inst->ts_mode;
+		inst->rcprog = inst->ap && !inst->ts_mode;
 		if (inst->ap)
 			ret = vp8_ap_set_param(inst, type, 0);
 		else

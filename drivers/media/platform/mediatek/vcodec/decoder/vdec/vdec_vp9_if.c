@@ -13,7 +13,6 @@
 #include <linux/time.h>
 
 #include <linux/io.h>
-#include <linux/moduleparam.h>
 #include <linux/iopoll.h>
 #include <linux/unaligned.h>
 #include <media/v4l2-vp9.h>
@@ -542,33 +541,11 @@ static void vp9_swap_frm_bufs(struct vdec_vp9_inst *inst)
 }
 
 /*
- * Backward probability adaptation on the AP.
- *
- * Without error resilience or frame-parallel mode every frame ends with the
- * libvpx adaptation pass. The firmware does it on the VPU, reading 3168
- * symbol counters one MMIO word at a time: about 11 ms per frame, more than
- * a 60 fps stream allows. Here the AP reads the counters and adapts with the
- * v4l2-vp9 helpers; the firmware is told the frame was frame-parallel, so it
- * skips its pass and stores the unadapted context, which the AP then
- * overwrites with the adapted fields. The VPU's TCM is out of reach (its
- * clock only runs inside an IPI), so everything goes through the context
- * copy in DRAM.
- *
- * The firmware instance keeps libvpx's VP9_COMMON fields past the shared vsi,
- * and FRAME_CONTEXT / FRAME_COUNTS in libvpx layout.
+ * Backward probability adaptation on the AP: without error resilience or
+ * frame-parallel mode every frame ends with the libvpx adaptation pass. The
+ * AP reads the symbol counters and adapts with the v4l2-vp9 helpers.
+ * FRAME_CONTEXT / FRAME_COUNTS are kept in libvpx layout.
  */
-#define VP9_FW_FRAME_TYPE	0x9c4
-#define VP9_FW_ERROR_RES	0x9f0
-#define VP9_FW_INTRA_ONLY	0x9f8
-#define VP9_FW_FRAME_PARALLEL	0xa00
-#define VP9_FW_REFRESH_CTX	0xa04
-#define VP9_FW_CTX_IDX		0xa08
-#define VP9_FW_ALLOW_HP		0xa0c
-#define VP9_FW_INTERP_FILTER	0xa10
-#define VP9_FW_FRAME_CTXS	0xad8
-#define VP9_FW_COUNTS		0x2ab4
-#define VP9_FW_TX_MODE		0x5e4c
-#define VP9_FW_LAST_FRAME_TYPE	0x5e50
 
 /* Symbol counters: four index/data pairs in the VDEC_HWG window. */
 #define VP9_CNT_BANK(n)		(0x1b0 + 8 * (n))
@@ -643,38 +620,14 @@ static_assert(offsetof(struct vp9_fw_counts, mv[1]) == 0x32cc);
 struct vp9_adapt {
 	u32 raw[VP9_RAW_SZ / 4];
 	struct vp9_fw_counts cnt;
-	struct vp9_fw_fc pre, out;
+	struct vp9_fw_fc pre;
 	struct v4l2_vp9_frame_context v;
 	struct v4l2_vp9_frame_symbol_counts sc;
 	u32 tx16[2][4], eob[4][2][2][6][6][2];
 	u32 sign[2][2], classes[2][11], class0[2][2], bits[2][10][2];
 	u32 class0_fp[2][2][4], fp[2][4], class0_hp[2][2], hp[2][2];
-	/* compare mode: the firmware's results */
-	struct vp9_fw_counts fw_cnt;
-	struct vp9_fw_fc fw_out;
 	bool intra, tx_select, switchable, allow_hp;
 };
-
-/* 0: the firmware adapts; 1: the AP adapts; 2: both, the AP's result checked */
-static int vp9_ap_adapt = 1;
-module_param(vp9_ap_adapt, int, 0644);
-MODULE_PARM_DESC(vp9_ap_adapt, "VP9 probability adaptation: 0 firmware, 1 AP, 2 compare");
-
-static u32 vp9_fw_rd(struct vdec_vp9_inst *inst, unsigned int off)
-{
-	return readl((void __iomem *)inst->vsi + off);
-}
-
-static void vp9_fw_wr(struct vdec_vp9_inst *inst, unsigned int off, u32 v)
-{
-	writel(v, (void __iomem *)inst->vsi + off);
-}
-
-static void __iomem *vp9_fw_frame_ctx(struct vdec_vp9_inst *inst)
-{
-	return (void __iomem *)inst->vsi + VP9_FW_FRAME_CTXS +
-	       vp9_fw_rd(inst, VP9_FW_CTX_IDX) * sizeof(struct vp9_fw_fc);
-}
 
 static void vp9_read_counters(struct vdec_vp9_inst *inst, u32 *raw)
 {
@@ -891,69 +844,6 @@ static void vp9_adapt_probs(struct vp9_adapt *a, bool after_key)
 					     allow_hp ? V4L2_VP9_FRAME_FLAG_ALLOW_HIGH_PREC_MV : 0);
 }
 
-/*
- * Before DEC_END: decide whether this frame adapts, and if so do it here.
- * Returns true when the firmware's own pass was turned off for this frame.
- */
-static bool vp9_ap_adapt_begin(struct vdec_vp9_inst *inst, bool *adapted)
-{
-	struct vp9_adapt *a = inst->adapt;
-	bool intra, refresh;
-
-	*adapted = false;
-	if (!vp9_ap_adapt || !a || vp9_fw_rd(inst, VP9_FW_ERROR_RES) ||
-	    vp9_fw_rd(inst, VP9_FW_FRAME_PARALLEL))
-		return false;
-	refresh = vp9_fw_rd(inst, VP9_FW_REFRESH_CTX);
-	/* An adapted context that is not stored is never used. */
-	if (!refresh && vp9_ap_adapt == 1) {
-		vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 1);
-		return true;
-	}
-
-	intra = !vp9_fw_rd(inst, VP9_FW_FRAME_TYPE) || vp9_fw_rd(inst, VP9_FW_INTRA_ONLY);
-	a->intra = intra;
-	a->tx_select = vp9_fw_rd(inst, VP9_FW_TX_MODE) == V4L2_VP9_TX_MODE_SELECT;
-	a->switchable = vp9_fw_rd(inst, VP9_FW_INTERP_FILTER) == V4L2_VP9_INTERP_FILTER_SWITCHABLE;
-	a->allow_hp = vp9_fw_rd(inst, VP9_FW_ALLOW_HP);
-	vp9_read_counters(inst, a->raw);
-	vp9_unpack_counts(a->raw, &a->cnt);
-	memcpy_fromio(&a->pre, vp9_fw_frame_ctx(inst), sizeof(a->pre));
-	vp9_adapt_probs(a, !intra && !vp9_fw_rd(inst, VP9_FW_LAST_FRAME_TYPE));
-	*adapted = refresh;
-	if (vp9_ap_adapt != 1)
-		return false;
-	vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 1);
-	return true;
-}
-
-/* After DEC_END: store the AP's result, or compare it with the firmware's. */
-static void vp9_ap_adapt_end(struct vdec_vp9_inst *inst, bool fw_off, bool adapted)
-{
-	struct vp9_adapt *a = inst->adapt;
-
-	if (fw_off)
-		vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 0);
-	if (!adapted)
-		return;
-	/* The stored context: unadapted if fw_off, else the firmware's result. */
-	memcpy_fromio(&a->out, vp9_fw_frame_ctx(inst), sizeof(a->out));
-	if (fw_off) {
-		vp9_v4l2_to_fc(&a->v, &a->out, a->intra, a->tx_select, a->switchable,
-			       a->allow_hp);
-		memcpy_toio(vp9_fw_frame_ctx(inst), &a->out, sizeof(a->out));
-		return;
-	}
-
-	a->fw_out = a->out;
-	vp9_v4l2_to_fc(&a->v, &a->out, a->intra, a->tx_select, a->switchable, a->allow_hp);
-	memcpy_fromio(&a->fw_cnt, (void __iomem *)inst->vsi + VP9_FW_COUNTS, sizeof(a->fw_cnt));
-	if (memcmp(&a->fw_cnt, &a->cnt, sizeof(a->cnt)))
-		pr_warn_ratelimited("vp9: AP symbol counts differ from the firmware's\n");
-	if (memcmp(&a->fw_out, &a->out, sizeof(a->out)))
-		pr_warn_ratelimited("vp9: AP-adapted context differs from the firmware's\n");
-}
-
 static bool vp9_wait_dec_end(struct vdec_vp9_inst *inst)
 {
 	struct mtk_vcodec_dec_ctx *ctx = inst->ctx;
@@ -961,23 +851,6 @@ static bool vp9_wait_dec_end(struct vdec_vp9_inst *inst)
 	mtk_vcodec_wait_for_done_ctx(inst->ctx,
 			MTK_INST_IRQ_RECEIVED,
 			WAIT_INTR_TIMEOUT_MS, 0);
-
-	if (vdec_regdump_due()) {
-		struct vdec_vp9_vsi *vsi = inst->vsi;
-
-		pr_info("vdecdump vp9 frame %u bs %llx+%zx y %llx c %llx pic %ux%u buf %ux%u ysz %x/%x clen %x/%x mv %lx seg %lx show %x new %u refs %u %u %u sf %u/%u\n",
-			vsi->frm_num, (u64)vsi->bs.dma_addr, vsi->bs.size,
-			(u64)inst->cur_fb->base_y.dma_addr, (u64)inst->cur_fb->base_c.dma_addr,
-			vsi->pic_w, vsi->pic_h, vsi->buf_w, vsi->buf_h,
-			vsi->buf_sz_y_bs, vsi->buf_sz_c_bs, vsi->buf_len_sz_y,
-			vsi->buf_len_sz_c, vsi->mv_buf.pa, vsi->seg_id_buf.pa,
-			vsi->show_frame, vsi->new_fb_idx, vsi->frm_refs[0].idx,
-			vsi->frm_refs[1].idx, vsi->frm_refs[2].idx, vsi->sf_frm_idx,
-			vsi->sf_frm_cnt);
-		/* MISC LD TOP CM AV PP HWB: the parser windows hang the bus */
-		vdec_regdump_some(inst->ctx, "vp9", BIT(0) | BIT(1) | BIT(2) | BIT(3) |
-				  BIT(5) | BIT(6) | BIT(9));
-	}
 
 	if (ctx->irq_status & MTK_VDEC_IRQ_STATUS_DEC_SUCCESS)
 		return true;
@@ -1015,7 +888,7 @@ static void vp9_free_inst(struct vdec_vp9_inst *inst)
 static bool vp9_decode_end_proc(struct vdec_vp9_inst *inst)
 {
 	struct vdec_vp9_vsi *vsi = inst->vsi;
-	bool ret = false, fw_off, adapted;
+	bool ret = false;
 
 	if (!vsi->show_existing_frame) {
 		ret = vp9_wait_dec_end(inst);
@@ -1025,14 +898,10 @@ static bool vp9_decode_end_proc(struct vdec_vp9_inst *inst)
 			return false;
 		}
 
-		fw_off = vp9_ap_adapt_begin(inst, &adapted);
 		if (vpu_dec_end(&inst->vpu)) {
-			if (fw_off)
-				vp9_fw_wr(inst, VP9_FW_FRAME_PARALLEL, 0);
 			mtk_vdec_err(inst->ctx, "vp9_dec_vpu_end failed");
 			return false;
 		}
-		vp9_ap_adapt_end(inst, fw_off, adapted);
 		mtk_vdec_debug(inst->ctx, "Decode Ok @%d (%d/%d)", vsi->frm_num,
 			       vsi->pic_w, vsi->pic_h);
 	} else {
@@ -1204,17 +1073,10 @@ static int validate_vsi_array_indexes(struct vdec_vp9_inst *inst,
  * code the firmware runs: the uncompressed header is read through the VP9
  * parser's bit window, the compressed header is parsed by the hardware itself
  * from the probability set the AP uploads, and the AP reads the updated set
- * and the symbol counts back after the frame for libvpx's adaptation. Output
- * is the compressed (UFO) MT21C every decoder of this SoC writes.
+ * and the symbol counts back after the frame for libvpx's adaptation. Frames
+ * are written uncompressed, so references may be of any size and frame sizes
+ * may change.
  */
-/* Uncompressed frames: references of any size, so frame sizes may change. */
-static bool vp9_ap_raw = true;
-module_param(vp9_ap_raw, bool, 0644);
-MODULE_PARM_DESC(vp9_ap_raw, "VP9 AP decode writes and reads frames uncompressed (new sessions)");
-
-static bool vp9_dec_ap = true;
-module_param(vp9_dec_ap, bool, 0644);
-MODULE_PARM_DESC(vp9_dec_ap, "VP9 decode: AP drives the hardware (1) or the VPU firmware (0)");
 
 #define VP9_AP_BUFS		12
 #define VP9_AP_TILE_LIST_SZ	SZ_4K
@@ -1302,12 +1164,7 @@ MODULE_PARM_DESC(vp9_dec_ap, "VP9 decode: AP drives the hardware (1) or the VPU 
 #define VP9_CM_MB_W1		0x260
 #define VP9_CM_MB_H1		0x264
 #define VP9_CM_UFO_MODE		0xa60
-#define VP9_CM_UFO_Y_LEN	0xae8
-#define VP9_CM_UFO_C_LEN	0xaec
-#define VP9_CM_UFO_MB		0xaf0
 #define VP9_CM_UFO_ON		0xb5c
-#define VP9_CM_UFO_Y_SZ		0xce4
-#define VP9_CM_UFO_C_SZ		0xce8
 #define VP9_CM_HIGH_DEPTH	0xcec
 #define VP9_CM_REF_Y		0xd28
 #define VP9_CM_REF_C		0xd34
@@ -2345,7 +2202,7 @@ static void vp9_ap_set_pic(struct vdec_vp9_inst *inst)
 	struct vp9_ap *ap = inst->ap;
 	struct vp9_ap_hdr *h = &ap->h;
 	struct vdec_fb *cur = ap->buf[ap->cur].fb;
-	u32 y = cur->base_y.dma_addr, c = cur->base_c.dma_addr, ysz = vp9_ap_ysize(ap);
+	u32 y = cur->base_y.dma_addr, c = cur->base_c.dma_addr;
 	u32 v, bias = 0, blk = 0, scaled = 0, pitch = (h->width + 63) >> 4 & ~3U;
 	bool prev_mv;
 	unsigned int i, s;
@@ -2421,21 +2278,8 @@ static void vp9_ap_set_pic(struct vdec_vp9_inst *inst)
 	}
 	VP9W(VDEC_PP, VP9_PP_SQT, 0);
 
-	if (vp9_ap_raw) {
-		VP9W(VDEC_CM, VP9_CM_UFO_MODE, 0);
-		VP9W(VDEC_CM, VP9_CM_UFO_ON, 0);
-		goto ufo_done;
-	}
-	/* Compressed MT21C: each plane's block-length table follows it. */
-	VP9W(VDEC_CM, VP9_CM_UFO_MB, ((ALIGN(h->width, 64) >> 4) - 1) << 16 |
-	     ((ALIGN(h->height, 64) >> 4) - 1));
-	VP9W(VDEC_CM, VP9_CM_UFO_MODE, 0x11);
-	VP9W(VDEC_CM, VP9_CM_UFO_Y_LEN, y + ysz);
-	VP9W(VDEC_CM, VP9_CM_UFO_C_LEN, c + ysz / 2);
-	VP9W(VDEC_CM, VP9_CM_UFO_Y_SZ, ysz);
-	VP9W(VDEC_CM, VP9_CM_UFO_C_SZ, ysz / 2);
-	VP9W(VDEC_CM, VP9_CM_UFO_ON, 1);
-ufo_done:
+	VP9W(VDEC_CM, VP9_CM_UFO_MODE, 0);
+	VP9W(VDEC_CM, VP9_CM_UFO_ON, 0);
 	VP9W(VDEC_MISC, VP9_MISC_FUNC_CON, VP9R(VDEC_MISC, VP9_MISC_FUNC_CON) & ~BIT(30));
 	VP9W(VDEC_MISC, VP9_MISC_IRQ_CON, VP9R(VDEC_MISC, VP9_MISC_IRQ_CON) & ~BIT(6));
 
@@ -2721,7 +2565,7 @@ static void vp9_ap_end(struct vdec_vp9_inst *inst)
 		ap->ref_map[i] = ap->cur;
 		ap->buf[ap->cur].ref++;
 	}
-	if (vp9_ap_raw && !ap->buf[ap->cur].internal)
+	if (!ap->buf[ap->cur].internal)
 		vp9_ap_raw_tables(inst, ap->buf[ap->cur].fb);
 	if (h->show_frame && !ap->buf[ap->cur].internal)
 		vp9_ap_display(inst, ap->buf[ap->cur].fb);
@@ -2744,8 +2588,7 @@ static int vp9_ap_show_existing(struct vdec_vp9_inst *inst, struct vdec_fb *fb)
 		return -EINVAL;
 	memcpy(fb->base_y.va, src->base_y.va, src->base_y.size);
 	memcpy(fb->base_c.va, src->base_c.va, src->base_c.size);
-	if (vp9_ap_raw)
-		vp9_ap_raw_tables(inst, fb);
+	vp9_ap_raw_tables(inst, fb);
 	vp9_ap_display(inst, fb);
 	vp9_ap_drop(inst, fb);
 	return 0;
@@ -2812,16 +2655,6 @@ static int vp9_ap_frame(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 					 WAIT_INTR_TIMEOUT_MS, 0))
 		mtk_vdec_err(inst->ctx, "VP9 frame: no done interrupt");
 
-	if (vdec_regdump_due()) {
-		pr_info("vdecdump vp9 frame %u bs %llx+%x y %llx c %llx type %u show %u refresh %x\n",
-			inst->total_frm_cnt, (u64)ap->rd, size,
-			(u64)ap->buf[cur].fb->base_y.dma_addr,
-			(u64)ap->buf[cur].fb->base_c.dma_addr, h->frame_type,
-			h->show_frame, h->refresh_flags);
-		/* MISC LD TOP CM AV PP HWB: the parser windows hang the bus */
-		vdec_regdump_some(inst->ctx, "vp9", BIT(0) | BIT(1) | BIT(2) | BIT(3) |
-				  BIT(5) | BIT(6) | BIT(9));
-	}
 	vp9_ap_end(inst);
 	return 0;
 }
@@ -2963,7 +2796,7 @@ static int vp9_ap_decode(struct vdec_vp9_inst *inst, struct mtk_vcodec_mem *bs,
 	ap->keep_refs = false;
 	n = vp9_ap_superframe(bs->va, bs->size, off, size);
 	ret = vp9_ap_sizes(inst, bs, n, off, size, &w, &h, &start);
-	if (!ret && (start || (ap->have_key && vp9_ap_raw)) && w &&
+	if (!ret && (start || ap->have_key) && w &&
 	    (w != ap->pic_w || h != ap->pic_h)) {
 		/* the CAPTURE buffers follow the shown frame's size */
 		if (!start && vp9_ap_keep_refs(inst))
@@ -3080,7 +2913,6 @@ static void vdec_vp9_deinit(void *h_vdec)
 		mtk_vcodec_mem_free(inst->ctx, mem);
 
 	vp9_free_all_sf_ref_fb(inst);
-	kvfree(inst->adapt);
 	vp9_free_inst(inst);
 }
 
@@ -3095,38 +2927,12 @@ static int vdec_vp9_init(struct mtk_vcodec_dec_ctx *ctx)
 	inst->total_frm_cnt = 0;
 	inst->ctx = ctx;
 
-	if (vp9_dec_ap) {
-		if (vdec_vp9_ap_init(inst)) {
-			vp9_free_inst(inst);
-			return -ENOMEM;
-		}
-		ctx->drv_handle = inst;
-		return 0;
+	if (vdec_vp9_ap_init(inst)) {
+		vp9_free_inst(inst);
+		return -ENOMEM;
 	}
-
-	inst->vpu.id = IPI_VDEC_VP9;
-	inst->vpu.ctx = ctx;
-
-	if (vpu_dec_init(&inst->vpu)) {
-		mtk_vdec_err(inst->ctx, "vp9_dec_vpu_init failed");
-		goto err_deinit_inst;
-	}
-
-	inst->vsi = (struct vdec_vp9_vsi *)inst->vpu.vsi;
-
-	inst->vsi->show_frame |= BIT(3);
-	/* Without it the firmware keeps adapting: slower, still correct. */
-	inst->adapt = kvzalloc(sizeof(*inst->adapt), GFP_KERNEL);
-
-	init_all_fb_lists(inst);
-
 	ctx->drv_handle = inst;
 	return 0;
-
-err_deinit_inst:
-	vp9_free_inst(inst);
-
-	return -EINVAL;
 }
 
 static int vdec_vp9_decode(void *h_vdec, struct mtk_vcodec_mem *bs,

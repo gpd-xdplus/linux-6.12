@@ -411,17 +411,6 @@ static int vdec_h264_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 			goto err_free_fb_out;
 
 		vpu_dec_end(vpu);
-		if (vdec_regdump_due()) {
-			pr_info("vdecdump h264 nal %u type %u y %llx c %llx bs %llx+%zx\n",
-				inst->num_nalu, nal_type, y_fb_dma, c_fb_dma,
-				(u64)bs->dma_addr, bs->size);
-			pr_info("vdecdump h264 pred %llx mv %llx %llx %llx size %zx\n",
-				(u64)inst->pred_buf.dma_addr, (u64)inst->mv_buf[0].dma_addr,
-				(u64)inst->mv_buf[1].dma_addr, (u64)inst->mv_buf[16].dma_addr,
-				inst->mv_buf[0].size);
-			/* MISC LD TOP CM AV PP and AD's state words */
-			vdec_regdump_some(inst->ctx, "h264", 0x6f | BIT(11));
-		}
 	}
 
 	mtk_vdec_debug(inst->ctx, "\n - NALU[%d] type=%d -\n", inst->num_nalu, nal_type);

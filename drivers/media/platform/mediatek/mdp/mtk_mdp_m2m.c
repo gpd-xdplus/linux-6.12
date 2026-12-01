@@ -818,7 +818,6 @@ static void mtk_mdp_m2m_worker(struct work_struct *work)
 		dev_err(&mdp->pdev->dev, "processing failed: %d", ret);
 		goto worker_end;
 	}
-	mtk_mdp_direct_snapshot(mdp);
 
 	buf_state = VB2_BUF_STATE_DONE;
 

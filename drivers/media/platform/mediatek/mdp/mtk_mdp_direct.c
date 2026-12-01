@@ -11,8 +11,7 @@
  * RGB in and out with the 6-tap scaler.
  *
  * The scaler runs between 2x down and any upscale. Rotation and flips are
- * done by WROT. Colour passes through untouched unless direct_csc is set,
- * in which case RDMA converts to BT.601 YUV and WROT converts back.
+ * done by WROT. RGB colour passes through untouched.
  *
  * An NV12M source (video for a display plane) is read as two planes and
  * converted to RGB by WROT with the source's BT.601/BT.709 matrix.
@@ -171,82 +170,28 @@
 #define WROT_TILE_W_ROT			256
 #define MDP_MAX_DIM			8191
 
-static bool direct_blk = true;
-module_param(direct_blk, bool, 0644);
-MODULE_PARM_DESC(direct_blk, "Convert decoder MT21C frames here instead of in the VPU firmware");
-
-static bool direct_csc;
-module_param(direct_csc, bool, 0644);
-MODULE_PARM_DESC(direct_csc, "Route RGB through BT.601 YUV inside the MDP");
-
-static unsigned int direct_tile_us;
-module_param(direct_tile_us, uint, 0644);
-MODULE_PARM_DESC(direct_tile_us, "Fixed wait per tile instead of polling RDMA idle");
-
 /* Reprogramming WROT mid-drain wedges the path. */
-static unsigned int direct_drain_us = 500;
-module_param(direct_drain_us, uint, 0644);
-MODULE_PARM_DESC(direct_drain_us, "Longest wait after RDMA idle for WROT to finish");
-
-static bool direct_dual = true;
-module_param(direct_dual, bool, 0644);
-MODULE_PARM_DESC(direct_dual, "Split YUV conversions across both MDP pipes");
+#define MDP_DRAIN_US			500
+#define MDP_TILE_TIMEOUT_US		50000
 
 /* RDMA RGB to YUV table for the packed output: 3 is BT.709 limited, as the
  * AVI InfoFrame says (2 is BT.601 limited, 0 and 8+ other or broken). */
-static unsigned int direct_pack_mat = 3;
-module_param(direct_pack_mat, uint, 0644);
+#define RDMA_MAT_PACK			3
 
-static bool direct_dual_rgb = true;
-module_param(direct_dual_rgb, bool, 0644);
-MODULE_PARM_DESC(direct_dual_rgb, "Split RGB conversions across both MDP pipes too");
+/* Cleared for good once packets keep failing: frames then run from the CPU. */
+static bool mdp_cmdq_on = true;
 
-static bool direct_wrot_poll = true;
-module_param(direct_wrot_poll, bool, 0644);
-MODULE_PARM_DESC(direct_wrot_poll, "End the drain on WROT's tile-done debug bit, capped at direct_drain_us");
-
-static unsigned int direct_drain_waits, direct_drain_max_us;
-module_param(direct_drain_waits, uint, 0444);
-MODULE_PARM_DESC(direct_drain_waits, "Tiles WROT was still writing at RDMA idle");
-module_param(direct_drain_max_us, uint, 0444);
-MODULE_PARM_DESC(direct_drain_max_us, "Longest wait for WROT after RDMA idle");
-
-static unsigned int direct_timeout_us = 50000;
-module_param(direct_timeout_us, uint, 0644);
-MODULE_PARM_DESC(direct_timeout_us, "Per-tile completion timeout");
-
-static bool direct_debug;
-module_param(direct_debug, bool, 0644);
-MODULE_PARM_DESC(direct_debug, "Log the frame and tile geometry");
-
-static bool direct_cmdq = true;
-module_param(direct_cmdq, bool, 0644);
-MODULE_PARM_DESC(direct_cmdq, "Run each pipe's frame as one GCE packet");
-
-/* Tile end in a packet, bits: 1 RDMA frame-done event, 2 WROT write-done
- * event, 4 WROT's tile-done bit, 8 RDMA busy then idle. */
+/* Tile end in a packet: the RDMA and WROT frame-done events, plus WROT's
+ * tile-done bit for YUV planes. */
 #define MDP_END_RDMA_EOF	BIT(0)
 #define MDP_END_WROT_EOF	BIT(1)
 #define MDP_END_WROT_BIT	BIT(2)
-#define MDP_END_RDMA_IDLE	BIT(3)
-static unsigned int direct_cmdq_end[4] = { 3, 7, 3, 7 };
-module_param_array(direct_cmdq_end, uint, NULL, 0644);
-MODULE_PARM_DESC(direct_cmdq_end, "What ends a tile in a packet: pipe 1 one plane, pipe 1 YUV planes, pipe 0 likewise");
-
-static bool direct_cmdq_rst = true;
-module_param(direct_cmdq_rst, bool, 0644);
-MODULE_PARM_DESC(direct_cmdq_rst, "Reset the engines inside the packet instead of from the CPU first");
 
 /* Frames in a row that only finish without pipe 0 before it is given up. */
 #define MDP_PIPE0_STRIKES		2
 
 /* Packets failing in a row before the frames stay on the CPU. */
 #define MDP_CMDQ_MAX_FAILS		3
-
-static unsigned int direct_cmdq_jobs, direct_cmdq_fails;
-module_param(direct_cmdq_jobs, uint, 0444);
-module_param(direct_cmdq_fails, uint, 0444);
-MODULE_PARM_DESC(direct_cmdq_fails, "Frames redone from the CPU after a failed packet");
 
 /* A packet's buffer: the widest packed frame on one pipe fits. */
 #define MDP_CMDQ_BUF_SIZE		SZ_64K
@@ -311,24 +256,17 @@ struct mtk_mdp_direct {
  * a 4K plane: unlimited, the MDP ports starve it and the sink shows short
  * green runs. One outstanding transaction each costs the MDP nothing.
  */
-static unsigned int direct_pack_ostd = 1;
-module_param(direct_pack_ostd, uint, 0644);
+#define MDP_OSTD_PACK			1
 /* The same for the two read ports, which a 4K source keeps busier. */
-static unsigned int direct_pack_ostd_rd = 1;
-module_param(direct_pack_ostd_rd, uint, 0644);
+#define MDP_OSTD_PACK_RD		1
 /* Other jobs while a packed display is live (a packed job in the last 100 ms). */
-static unsigned int direct_pack_rgb_ostd = 2;
-module_param(direct_pack_rgb_ostd, uint, 0644);
+#define MDP_OSTD_PACK_RGB		2
 static unsigned long mdp_pack_seen;
 
 bool mtk_mdp_direct_packing(void)
 {
 	return mdp_pack_seen && time_before(jiffies, mdp_pack_seen + HZ / 5);
 }
-/* A packed pass that drops lines below 2x interpolates them, without the
- * shrinking filter: the two passes together still enlarge the picture. */
-static bool direct_pack_interp = true;
-module_param(direct_pack_interp, bool, 0644);
 
 static void mdp_direct_ostd(struct mtk_mdp_direct *d, u32 limit, u32 limit_rd)
 {
@@ -412,7 +350,7 @@ static u32 mdp_direct_yuv_out(const struct mtk_mdp_fmt *fmt)
 
 static bool mdp_direct_blk_job(struct mtk_mdp_ctx *ctx)
 {
-	return direct_blk && ctx->s_frame.fmt->pixelformat == V4L2_PIX_FMT_MT21C &&
+	return ctx->s_frame.fmt->pixelformat == V4L2_PIX_FMT_MT21C &&
 	       (mdp_direct_yuv_out(ctx->d_frame.fmt) ||
 		(mtk_mdp_direct_fmt(ctx->d_frame.fmt) &&
 		 ctx->d_frame.fmt->pixelformat != V4L2_PIX_FMT_MM21));
@@ -596,7 +534,6 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	u32 fmt = DP_COLOR_FMT(DP_COLOR_RGBA8888);
 	u32 out = j->pack ? WROT_FMT_YUYV : fmt;
 	u32 rot_enc = (j->rot / 90) << 20;
-	bool csc = direct_csc || j->pack;
 
 	if (j->blk) {
 		mdp_direct_frame_blk(d, j);
@@ -626,7 +563,7 @@ static void mdp_direct_frame(struct mtk_mdp_direct *d,
 	       0x1fffff);
 	/* RGB to BT.601 YUV is table 2 with the transform bit; YUV reads raw. */
 	mdp_w(d, MDP_RDMA, RDMA_TRANSFORM_0,
-	       csc && !j->nv12 ? (BIT(16) | (direct_pack_mat << 24)) : 0, 0xf110000);
+	       j->pack && !j->nv12 ? (BIT(16) | (RDMA_MAT_PACK << 24)) : 0, 0xf110000);
 	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_HIGH_CON_0, 0x8080808, ~0U);
 	mdp_w(d, MDP_RDMA, RDMA_DMABUF_CON_1, 0x4040404, ~0U);
 	mdp_w(d, MDP_RDMA, RDMA_ULTRA_TH_LOW_CON_1, 0x4040404, ~0U);
@@ -659,8 +596,7 @@ wrot:
 	mdp_w(d, MDP_WROT, VIDO_DMA_PERF, 0x7000000, 0x1f000000);
 	/* YUV to RGB: matrix by source profile; bit 0 enables it. */
 	mdp_w(d, MDP_WROT, VIDO_MAT_CTRL,
-	       j->pack ? 0 : j->nv12 || j->blk ? (1 | (j->mat << 4)) :
-	       direct_csc ? (1 | (WROT_MAT_BT601 << 4)) : 0, 0xf3);
+	       !j->pack && (j->nv12 || j->blk) ? (1 | (j->mat << 4)) : 0, 0xf3);
 	mdp_w(d, MDP_WROT, VIDO_DITHER, 0xff000000, 0xff000000);
 	mdp_w(d, MDP_WROT, VIDO_RSV_1, BIT(31), BIT(31));
 	mdp_w(d, MDP_WROT, VIDO_BASE_ADDR, j->dst, ~0U);
@@ -692,10 +628,6 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	xint = ofs / RSZ_UNIT;
 	xsub = ofs % RSZ_UNIT;
 	iw = i1 - i0 + 1;
-
-	if (direct_debug)
-		dev_info(d->dev, "tile out %u-%u in %u-%u int %u sub %u\n",
-			 o0, o1, i0, i1, xint, xsub);
 
 	/* WROT1 */
 	if (j->yuv) {
@@ -809,23 +741,18 @@ static u32 wrot_dbg(struct mtk_mdp_direct *d, u32 n)
 /* WROT can still be writing after RDMA idle; reprogramming it then wedges the path. */
 static void mdp_direct_drain(struct mtk_mdp_direct *d)
 {
-	u32 sel = readl(d->wrot + VIDO_DBG_SEL), us;
-	ktime_t t0 = ktime_get(), end = ktime_add_us(t0, direct_drain_us);
+	u32 sel = readl(d->wrot + VIDO_DBG_SEL);
+	ktime_t end = ktime_add_us(ktime_get(), MDP_DRAIN_US);
 	bool done = wrot_dbg(d, WROT_DBG_DONE) & BIT(5);
 
-	if (!done) {
-		direct_drain_waits++;
-		do {
-			udelay(2);
-			done = wrot_dbg(d, WROT_DBG_DONE) & BIT(5);
-		} while (!done && ktime_before(ktime_get(), end));
-		us = ktime_us_delta(ktime_get(), t0);
-		direct_drain_max_us = max(direct_drain_max_us, us);
+	while (!done && ktime_before(ktime_get(), end)) {
+		udelay(2);
+		done = wrot_dbg(d, WROT_DBG_DONE) & BIT(5);
 	}
 	writel(sel, d->wrot + VIDO_DBG_SEL);
 	if (!done)
 		dev_warn_ratelimited(d->dev, "WROT still busy after %u us drain\n",
-				     direct_drain_us);
+				     MDP_DRAIN_US);
 }
 
 /* The mutex raises no EOF for MDP mods here; RDMA idle and the WROT drain mark the tile. */
@@ -841,12 +768,10 @@ static int mdp_direct_finish(struct mtk_mdp_direct *d)
 
 	readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, !(v & BIT(8)), 0, 200);
 	ret = readl_poll_timeout(d->rdma + RDMA_MON_STA_1, v, v & BIT(8), 20,
-				 direct_timeout_us);
-	if (!ret && direct_wrot_poll)
+				 MDP_TILE_TIMEOUT_US);
+	if (!ret)
 		mdp_direct_drain(d);
-	else if (!ret)
-		udelay(direct_drain_us);
-	if (ret)
+	else
 		mdp_direct_dump(d);
 	mtk_mutex_disable(d->mutex);
 	mdp_wr(d->rdma, RDMA_EN, 0, 1);
@@ -856,16 +781,8 @@ static int mdp_direct_finish(struct mtk_mdp_direct *d)
 
 static int mdp_direct_kick(struct mtk_mdp_direct *d)
 {
-	if (!direct_tile_us) {
-		mdp_direct_start(d);
-		return mdp_direct_finish(d);
-	}
-	mtk_mutex_enable(d->mutex);
-	usleep_range(direct_tile_us, direct_tile_us + 50);
-	mtk_mutex_disable(d->mutex);
-	mdp_wr(d->rdma, RDMA_EN, 0, 1);
-	mdp_wr(d->wrot, VIDO_ROT_EN, 0, 1);
-	return 0;
+	mdp_direct_start(d);
+	return mdp_direct_finish(d);
 }
 
 static void mdp_cmdq_poll(struct mtk_mdp_direct *d, int e, u32 off, u32 val, u32 mask)
@@ -891,25 +808,21 @@ static void mdp_cmdq_reset(struct mtk_mdp_direct *d)
 	mdp_cmdq_poll(d, MDP_WROT, VIDO_SOFT_RST_STAT, 0, 1);
 }
 
-static u32 mdp_cmdq_end(const struct mtk_mdp_direct *d, const struct mdp_direct_job *j)
+static u32 mdp_cmdq_end(const struct mdp_direct_job *j)
 {
-	return direct_cmdq_end[(d->pipe == &mdp_pipe0) * 2 + !!j->yuv];
+	return MDP_END_RDMA_EOF | MDP_END_WROT_EOF | (j->yuv ? MDP_END_WROT_BIT : 0);
 }
 
 /* Trigger the programmed tile and wait for it, all inside the packet. */
 static void mdp_cmdq_kick(struct mtk_mdp_direct *d, const struct mdp_direct_job *j)
 {
-	u32 end = mdp_cmdq_end(d, j);
+	u32 end = mdp_cmdq_end(j);
 
 	if (end & MDP_END_RDMA_EOF)
 		cmdq_pkt_clear_event(&d->pkt, d->ev_rdma);
 	if (end & MDP_END_WROT_EOF)
 		cmdq_pkt_clear_event(&d->pkt, d->ev_wrot);
 	mtk_mutex_enable_by_cmdq(d->mutex, &d->pkt);
-	if (end & MDP_END_RDMA_IDLE) {
-		mdp_cmdq_poll(d, MDP_RDMA, RDMA_MON_STA_1, 0, BIT(8));
-		mdp_cmdq_poll(d, MDP_RDMA, RDMA_MON_STA_1, BIT(8), BIT(8));
-	}
 	if (end & MDP_END_RDMA_EOF)
 		cmdq_pkt_wfe(&d->pkt, d->ev_rdma, true);
 	if (end & MDP_END_WROT_EOF)
@@ -960,10 +873,10 @@ static int mdp_cmdq_open(struct mtk_mdp_direct *d)
 /* Can this pipe run the job as a packet: a thread, GCE addresses, its events. */
 static bool mdp_cmdq_ok(const struct mtk_mdp_direct *d, const struct mdp_direct_job *j)
 {
-	u32 end = mdp_cmdq_end(d, j);
+	u32 end = mdp_cmdq_end(j);
 	int e;
 
-	if (!d->cl.chan || !end)
+	if (!d->cl.chan)
 		return false;
 	for (e = 0; e < MDP_ENGINES; e++)
 		if (!d->creg[e].size)
@@ -974,13 +887,10 @@ static bool mdp_cmdq_ok(const struct mtk_mdp_direct *d, const struct mdp_direct_
 
 static void mdp_cmdq_begin(struct mtk_mdp_direct *d)
 {
-	if (!direct_cmdq_rst)
-		mdp_direct_reset(d);
 	d->dbg_sel = readl(d->wrot + VIDO_DBG_SEL);
 	d->pkt.cmd_buf_size = 0;
 	d->rec = true;
-	if (direct_cmdq_rst)
-		mdp_cmdq_reset(d);
+	mdp_cmdq_reset(d);
 }
 
 static int mdp_cmdq_send(struct mtk_mdp_direct *d)
@@ -1023,7 +933,7 @@ static void mdp_cmdq_abort(struct mtk_mdp_direct *d)
 static int mdp_cmdq_wait(struct mtk_mdp_direct *d, unsigned int tiles)
 {
 	struct device *gce = d->cl.chan->mbox->dev;
-	unsigned long to = usecs_to_jiffies(direct_timeout_us) * (tiles + 1);
+	unsigned long to = usecs_to_jiffies(MDP_TILE_TIMEOUT_US) * (tiles + 1);
 	int ret;
 
 	if (wait_for_completion_timeout(&d->done, to)) {
@@ -1290,7 +1200,9 @@ static int mdp_direct_setup_blk(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *
 	if (j->pack) {
 		j->step_y = div_u64((u64)(j->in_h - 1) * 2 * RSZ_UNIT, 2 * j->h - 1);
 		j->v_ofs = j->step_y / 2;
-		if (direct_pack_interp && j->step_y > RSZ_UNIT)
+		/* Dropped lines below 2x are interpolated, not shrunk: the two
+		 * passes together still enlarge the picture. */
+		if (j->step_y > RSZ_UNIT)
 			j->rsz_ctrl = (j->rsz_ctrl & ~(0x1fU << 21)) |
 				      RSZ_TBL_V_INTERP << 20;
 	}
@@ -1333,7 +1245,10 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 	j->in_h = s->crop.height;
 	j->src_pitch = s->pitch[0];
 	if (j->nv12) {
+		const struct mtk_mdp_frame *o;
 		dma_addr_t uv;
+		u32 ow, oh;
+		bool usable;
 
 		if ((s->crop.left | s->crop.top | s->crop.width |
 		     s->crop.height) & 1) {
@@ -1368,32 +1283,29 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 		}
 		/* The decoder's own frame, when this buffer has one noted: a
 		 * packed job upright, an RGB job within the scaler's 2x. */
-		if (direct_blk) {
-			u32 ow = (j->rot == 90 || j->rot == 270) ? t->crop.height : t->crop.width;
-			u32 oh = (j->rot == 90 || j->rot == 270) ? t->crop.width : t->crop.height;
-			bool usable = j->pack ? !j->rot && !j->flip :
-				      !((ow | oh) & 1) && ow >= 2 && oh >= 2 &&
-				      (ow - 1) * 2 >= s->crop.width &&
-				      (oh - 1) * 2 >= s->crop.height;
-			const struct mtk_mdp_frame *o = mtk_mdp_origin_find(ctx, usable);
+		ow = (j->rot == 90 || j->rot == 270) ? t->crop.height : t->crop.width;
+		oh = (j->rot == 90 || j->rot == 270) ? t->crop.width : t->crop.height;
+		usable = j->pack ? !j->rot && !j->flip :
+			 !((ow | oh) & 1) && ow >= 2 && oh >= 2 &&
+			 (ow - 1) * 2 >= s->crop.width &&
+			 (oh - 1) * 2 >= s->crop.height;
+		o = mtk_mdp_origin_find(ctx, usable);
+		if (o && (s->crop.left + s->crop.width > o->crop.width ||
+			  s->crop.top + s->crop.height > o->crop.height))
+			o = mtk_mdp_origin_find(ctx, false);
+		if (o) {
+			struct mdp_direct_job b = { };
+			struct mtk_mdp_frame f = *o;
 
-			if (o && (s->crop.left + s->crop.width > o->crop.width ||
-				  s->crop.top + s->crop.height > o->crop.height))
-				o = mtk_mdp_origin_find(ctx, false);
-			if (o) {
-				struct mdp_direct_job b = { };
-				struct mtk_mdp_frame f = *o;
-
-				f.crop.left += s->crop.left;
-				f.crop.top += s->crop.top;
-				f.crop.width = s->crop.width;
-				f.crop.height = s->crop.height;
-				if (!mdp_direct_setup_blk(ctx, &b, &f)) {
-					*j = b;
-					return 0;
-				}
-				mtk_mdp_origin_find(ctx, false);
+			f.crop.left += s->crop.left;
+			f.crop.top += s->crop.top;
+			f.crop.width = s->crop.width;
+			f.crop.height = s->crop.height;
+			if (!mdp_direct_setup_blk(ctx, &b, &f)) {
+				*j = b;
+				return 0;
 			}
+			mtk_mdp_origin_find(ctx, false);
 		}
 	} else {
 		src = s->addr.addr[0] + s->crop.top * s->pitch[0] +
@@ -1455,25 +1367,22 @@ static int mdp_direct_setup(struct mtk_mdp_ctx *ctx, struct mdp_direct_job *j)
 		return ret;
 	}
 
+	/* As in block mode, a packed pass interpolates the lines it drops. */
 	if (j->pack && !j->alt) {
 		/* A quarter turn makes destination lines scaler columns. */
 		if (j->rot == 90 || j->rot == 270) {
 			j->h_ofs = j->step_x / 2;
-			if (direct_pack_interp && j->step_x > RSZ_UNIT)
+			if (j->step_x > RSZ_UNIT)
 				j->rsz_ctrl = (j->rsz_ctrl & ~(0x1fU << 16)) |
 					      RSZ_TBL_H_INTERP << 16;
 		} else {
 			j->v_ofs = j->step_y / 2;
-			if (direct_pack_interp && j->step_y > RSZ_UNIT)
+			if (j->step_y > RSZ_UNIT)
 				j->rsz_ctrl = (j->rsz_ctrl & ~(0x1fU << 21)) |
 					      RSZ_TBL_V_INTERP << 20;
 		}
 	}
 
-	if (direct_debug)
-		dev_info(dev, "direct %ux%u -> %ux%u rot %u flip %d step %x/%x ctl %x\n",
-			 j->in_w, j->in_h, j->w, j->h, j->rot, j->flip,
-			 j->step_x, j->step_y, j->rsz_ctrl);
 	return 0;
 }
 
@@ -1650,14 +1559,14 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 
 	if (j.pack)
 		mdp_pack_seen = jiffies;
-	ostd = j.pack ? direct_pack_ostd :
-	       time_before(jiffies, mdp_pack_seen + HZ / 10) ? direct_pack_rgb_ostd : 0;
+	ostd = j.pack ? MDP_OSTD_PACK :
+	       time_before(jiffies, mdp_pack_seen + HZ / 10) ? MDP_OSTD_PACK_RGB : 0;
 	if (ostd)
-		mdp_direct_ostd(d, ostd, j.pack ? direct_pack_ostd_rd : ostd);
+		mdp_direct_ostd(d, ostd, j.pack ? MDP_OSTD_PACK_RD : ostd);
 
 	/* Block-mode YUV, and RGB: pipe 0 takes every other tile. */
-	if (n > 1 && direct_dual && !direct_tile_us && d->p0 && !d->p0->dead &&
-	    (j.yuv ? j.blk : direct_dual_rgb) && mdp_pipe0_get(d)) {
+	if (n > 1 && d->p0 && !d->p0->dead && (!j.yuv || j.blk) &&
+	    mdp_pipe0_get(d)) {
 		if (mdp_direct_mutex_on(d->p0)) {
 			pm_runtime_put(mdp_pipe0_dev);
 		} else {
@@ -1666,19 +1575,17 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 		}
 	}
 
-	cmdq = direct_cmdq && !direct_tile_us && mdp_cmdq_ok(d, &j) &&
+	cmdq = mdp_cmdq_on && mdp_cmdq_ok(d, &j) &&
 	       (!dual || mdp_cmdq_ok(d->p0, &j));
 	if (cmdq) {
-		direct_cmdq_jobs++;
 		ret = mdp_cmdq_frame(d, dual, &j, n);
 		if (!ret) {
 			d->cmdq_fails = 0;
 		} else {
-			direct_cmdq_fails++;
 			dev_warn_ratelimited(d->dev, "GCE packet failed (%d), frame redone from the CPU\n", ret);
 			if (++d->cmdq_fails >= MDP_CMDQ_MAX_FAILS) {
-				dev_err(d->dev, "GCE packets keep failing, direct_cmdq off\n");
-				direct_cmdq = false;
+				dev_err(d->dev, "GCE packets keep failing, frames stay on the CPU\n");
+				mdp_cmdq_on = false;
 				d->cmdq_fails = 0;
 			}
 		}
@@ -1710,39 +1617,6 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 	if (ostd)
 		mdp_direct_ostd(d, MDP_OSTD_DEFAULT, MDP_OSTD_DEFAULT);
 	return ret;
-}
-
-static int direct_snap;
-module_param(direct_snap, int, 0644);
-MODULE_PARM_DESC(direct_snap, "Log the MDP registers after this many firmware jobs");
-
-/* Debug: the firmware's register program, read back after its job. */
-void mtk_mdp_direct_snapshot(struct mtk_mdp_dev *mdp)
-{
-	struct mtk_mdp_comp *comp;
-	struct resource res;
-
-	if (direct_snap <= 0)
-		return;
-	direct_snap--;
-	list_for_each_entry(comp, &mdp->comp_list, node) {
-		void __iomem *b;
-		u32 o, v;
-
-		if (of_address_to_resource(comp->dev_node, 0, &res))
-			continue;
-		b = ioremap(res.start, 0x1000);
-		if (!b)
-			continue;
-		for (o = 0; o < 0x1000; o += 4) {
-			if (o >= 0x400 && o < 0xf00)
-				continue;
-			v = readl(b + o);
-			if (v)
-				pr_info("XDMDPSNAP %08llx %08x\n", (u64)res.start + o, v);
-		}
-		iounmap(b);
-	}
 }
 
 /* This engine's slot in pipe 1 or pipe 0, by its DT alias. */

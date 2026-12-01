@@ -116,9 +116,4 @@ int vpu_dec_core_end(struct vdec_vpu_inst *vpu);
 int vpu_dec_get_param(struct vdec_vpu_inst *vpu, uint32_t *data,
 		      unsigned int len, unsigned int param_type);
 
-struct mtk_vcodec_dec_ctx;
-bool vdec_regdump_due(void);
-void vdec_regdump_all(struct mtk_vcodec_dec_ctx *ctx, const char *tag);
-void vdec_regdump_some(struct mtk_vcodec_dec_ctx *ctx, const char *tag, u32 mask);
-
 #endif

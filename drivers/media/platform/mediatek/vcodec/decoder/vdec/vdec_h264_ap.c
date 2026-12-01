@@ -34,14 +34,6 @@
 #include "../vdec_vpu_if.h"
 #include "vdec_h264_fmo.h"
 
-bool h264_dec_ap = true;
-module_param(h264_dec_ap, bool, 0644);
-MODULE_PARM_DESC(h264_dec_ap, "H.264 decode: AP drives the hardware (1) or the VPU firmware (0), new sessions");
-
-static bool h264_ap_trace;
-module_param(h264_ap_trace, bool, 0644);
-MODULE_PARM_DESC(h264_ap_trace, "Log each AP-decoded H.264 slice and the reference lists");
-
 #define H264_DPB		17	/* 16 references plus the picture being decoded */
 #define H264_FMAP		48
 #define H264_MAX_SPS		32
@@ -235,8 +227,6 @@ struct vdec_h264_ap_inst {
 	struct vdec_fb *free_q[4 * H264_DPB];
 	unsigned int free_head, free_tail;
 	u32 frm_cnt;
-	u32 t_prog;
-	u32 t_hw;
 	u8 *scan;		/* cached copy of the source the parser reads */
 	size_t scan_size;
 };
@@ -293,16 +283,7 @@ struct vdec_h264_ap_inst {
 #define AV_MV_OUT		0x20c
 #define AV_DIRECT		0x220
 
-static int h264_ap_wlog = -1;
-module_param(h264_ap_wlog, int, 0644);
-MODULE_PARM_DESC(h264_ap_wlog, "Log every register write while picture N is programmed");
-
-#define W(base, off, v)		do {						\
-	u32 __v = (v);								\
-	if (h264_ap_wlog >= 0 && inst->frm_cnt == h264_ap_wlog)		\
-		pr_info("XDW %s %03x %08x\n", #base, (u32)(off), __v);	\
-	writel(__v, inst->base + (off));					\
-} while (0)
+#define W(base, off, v)		writel((v), inst->base + (off))
 #define R(base, off)		readl(inst->base + (off))
 
 /* Bit reader over an RBSP held in memory: SPS and PPS. */
@@ -1584,24 +1565,6 @@ static void h264_set_lists(struct vdec_h264_ap_inst *inst)
 	}
 	if (k == 2)
 		W(av, AV_DIRECT, R(av, AV_DIRECT) | 0x20);
-	if (h264_ap_trace) {
-		for (l = 0; l < 3; l++) {
-			char buf[400];
-			int o = 0;
-
-			buf[0] = 0;
-			for (i = 0; i < inst->nlist[l] && i < 32; i++) {
-				int e = inst->list[l][i], sl = ENT_SLOT(e);
-				struct h264_pic *pp = &inst->dpb[sl];
-
-				o += scnprintf(buf + o, sizeof(buf) - o, " %d%s:f%u%s%u", sl,
-					       field ? (ENT_PAR(e) ? "b" : "t") : "", pp->frame_num,
-					       pp->fref[ENT_PAR(e)] == REF_LONG ? "L" : "n",
-					       h264_picnum(inst, sl, ENT_PAR(e)) & 0x7ffff);
-			}
-			pr_info("XDH264D list%u cur %d:%s\n", l, inst->cur, buf);
-		}
-	}
 }
 
 /* Zig-zag position -> raster position, 4x4 and 8x8 (frame scan). */
@@ -1901,9 +1864,9 @@ static void h264_dec_start(struct vdec_h264_ap_inst *inst)
 }
 
 /* WaitISR's tail, then the vendor's verdict and the macroblock counter. */
-static bool h264_wait(struct vdec_h264_ap_inst *inst)
+static void h264_wait(struct vdec_h264_ap_inst *inst)
 {
-	u32 err, x, y, mbh = h264_frame_h(inst->act_sps) / (inst->sh.field ? 32 : 16);
+	u32 err, x, y;
 	bool irq;
 
 	irq = !mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
@@ -1918,7 +1881,6 @@ static bool h264_wait(struct vdec_h264_ap_inst *inst)
 		mtk_vdec_err(inst->ctx, "H.264 picture %u slice at mb %u: %s err 0x%x at %u,%u",
 			     inst->frm_cnt, inst->sh.first_mb, irq ? "decoded" : "no interrupt",
 			     err, x, y);
-	return x >= inst->act_sps->mb_w - 1 && y >= mbh - 1;
 }
 
 /* Length tables after each plane: 0xff marks blocks raw, as field pictures are written. */
@@ -2263,8 +2225,6 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 	struct h264_slice *sh = &inst->sh;
 	struct vdec_fb *fb = inst->au_fb;
 	u32 len = inst->au_len, hdr;
-	ktime_t t0 = ktime_get(), t1, t2;
-	bool done;
 	int ret, tries;
 
 	if (!inst->au_slices)
@@ -2340,36 +2300,14 @@ static int h264_decode_au(struct vdec_h264_ap_inst *inst)
 		mtk_vdec_err(inst->ctx, "H.264 slice header tail: %d", ret);
 		/* the frame store is taken: decode what we can */
 	}
-	if (h264_ap_trace)
-		pr_info("XDH264D pic %u slices %u type %u ref %u frame_num %u poc %d/%d slot %d qp %d y %pad c %pad\n",
-			inst->frm_cnt, inst->au_count, sh->slice_type, sh->nal_ref_idc,
-			sh->frame_num, inst->dpb[inst->cur].top, inst->dpb[inst->cur].bot,
-			inst->cur, 26 + inst->act_pps->pic_init_qp_minus26 + sh->qp_delta,
-			&inst->dpb[inst->cur].fb->base_y.dma_addr,
-			&inst->dpb[inst->cur].fb->base_c.dma_addr);
 	/*
 	 * Blocks the hardware never writes (a lost slice) keep stale length
 	 * tables, which can wedge the MDP's RDMA: start every table raw.
 	 */
 	if (!inst->second)
 		h264_ufo_raw(inst, fb);
-	t1 = ktime_get();
 	h264_dec_start(inst);
-	done = h264_wait(inst);
-	t2 = ktime_get();
-	inst->t_prog += ktime_us_delta(t1, t0);
-	inst->t_hw += ktime_us_delta(t2, t1);
-	if (h264_ap_trace && !(inst->frm_cnt % 100) && inst->frm_cnt) {
-		pr_info("XDH264D 100 pictures: program %u us, hardware %u us\n",
-			inst->t_prog, inst->t_hw);
-		inst->t_prog = inst->t_hw = 0;
-	}
-	if (vdec_regdump_due()) {
-		pr_info("vdecdump h264ap pic %u y %llx c %llx mv %llx pred %llx done %u\n",
-			inst->frm_cnt, (u64)fb->base_y.dma_addr, (u64)fb->base_c.dma_addr,
-			(u64)inst->mv[inst->cur].dma_addr, (u64)inst->pred.dma_addr, done);
-		vdec_regdump_some(inst->ctx, "h264ap", 0x6f | BIT(11));
-	}
+	h264_wait(inst);
 	h264_finish(inst);
 	return 0;
 drop:
