@@ -19,10 +19,9 @@
  *   only when the block is still marked active.
  *
  * Output is two-plane 4:2:0 in 16x32 blocks over align(w,64) * align(h,64).
- * By default it is the compressed (UFO) form, the MT21C the H.264 firmware
- * writes and the MDP converts: each plane's data is followed by its table of
- * per-block lengths. The vendor built this path but never enabled it for
- * HEVC; hevc_ufo=0 gives the plain MM21 layout instead.
+ * It is the compressed (UFO) form, the MT21C the H.264 firmware writes and
+ * the MDP converts: each plane's data is followed by its table of per-block
+ * lengths. The vendor built this path but never enabled it for HEVC.
  */
 
 #include <linux/delay.h>
@@ -57,14 +56,11 @@
 #define HEVC_MISC_CRC			0x17c
 
 /*
- * H265_HAL_GetPDNSetting's default branch. The other branches belong to the
- * UFO and secure paths, neither of which this backend takes.
+ * H265_HAL_GetPDNSetting's default branch with UFO on: its units are not
+ * powered down. The secure branch is not taken.
  */
 #define HEVC_PDN_SYS_SEL		0x00000002
 #define HEVC_PDN_SPEC_CON		0x000000ff
-#define HEVC_PDN_FUNC_CON		0x77e30182
-#define HEVC_PDN_IRQ_CON		0xfffffa60
-/* The same branch with UFO on: its units are no longer powered down. */
 #define HEVC_PDN_FUNC_CON_UFO		0x35e30182
 #define HEVC_PDN_IRQ_CON_UFO		0xfffffa20
 
@@ -454,8 +450,6 @@ struct vdec_hevc_inst {
 	struct mtk_vcodec_mem bs_buf;
 	struct mtk_vcodec_mem mv_buf[HEVC_DPB_CNT];
 	bool bufs_valid;
-	/* Latched with the geometry, so a stream never changes layout midway. */
-	bool ufo;
 	u32 ufo_y_len;
 	u32 ufo_c_len;
 	unsigned int cur_slot;
@@ -466,9 +460,6 @@ struct vdec_hevc_inst {
 	bool no_rasl;
 	bool after_eos;
 	bool eos_pending;
-	unsigned int frm_cnt;
-	unsigned int bs_idle_waits;
-	unsigned int bs_idle_timeouts;
 };
 
 static void hevc_w(void __iomem *base, unsigned int reg, u32 val)
@@ -605,9 +596,9 @@ static void hevc_reset_hw(struct vdec_hevc_inst *inst)
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000101);
 	hevc_w(misc, HEVC_MISC_SPEC_CON, HEVC_PDN_SPEC_CON);
 	hevc_w(misc, HEVC_MISC_FUNC_CON,
-	       inst->ufo ? HEVC_PDN_FUNC_CON_UFO : HEVC_PDN_FUNC_CON);
+	       HEVC_PDN_FUNC_CON_UFO);
 	hevc_w(misc, HEVC_MISC_IRQ_CON,
-	       inst->ufo ? HEVC_PDN_IRQ_CON_UFO : HEVC_PDN_IRQ_CON);
+	       HEVC_PDN_IRQ_CON_UFO);
 	hevc_w(misc, HEVC_MISC_SYS_SEL, HEVC_PDN_SYS_SEL);
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000000);
 	mtk_vcodec_write_vdecsys(inst->ctx, HEVC_SYS_SRST, 0x00000001);
@@ -620,29 +611,6 @@ static void hevc_reset_hw(struct vdec_hevc_inst *inst)
  * unit scales: the 64-byte form and the byte form, which the traces show are
  * always the same address.
  */
-static bool hevc_diag;
-module_param_named(hevc_diag, hevc_diag, bool, 0644);
-MODULE_PARM_DESC(hevc_diag, "log HEVC per-picture DPB and reference state");
-
-/*
- * XDPLUS-DEBUG: the whole VLD window either side of the fetch, for comparing
- * a codec whose fetch arms against one whose does not.
- * Reading below +0x84 consumes bitstream through the GetBits port; start above it.
- */
-static void vld_dump(void __iomem *vld, const char *tag)
-{
-	unsigned int r;
-
-	for (r = 0x84; r < 0x400; r += 32) {
-		pr_info("XDVLD %s +%03x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
-			tag, r,
-			readl(vld + r), readl(vld + r + 4),
-			readl(vld + r + 8), readl(vld + r + 12),
-			readl(vld + r + 16), readl(vld + r + 20),
-			readl(vld + r + 24), readl(vld + r + 28));
-	}
-}
-
 static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 {
 	void __iomem *vld = inst->reg_base.vld;
@@ -663,25 +631,10 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 	hevc_w(vld, HEVC_VLD_BS_END, end & ~0x3fU);
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000100);
 	hevc_w(vld, HEVC_VLD_SRST, 0x00000000);
-	if (hevc_diag)
-		vld_dump(vld, "HEV-pre ");
 	hevc_w(vld, HEVC_VLD_FETCH, HEVC_VLD_FETCH_INIT);
-	if (hevc_diag)
-		vld_dump(vld, "HEV-post");
-
-	if (hevc_diag)
-		pr_info("XDHEVCBS pre  stat=0x%08x proc=0x%08x con=0x%08x\n",
-			readl(vld + HEVC_VLD_FETCH_STAT),
-			readl(vld + HEVC_VLD_PROC_STAT),
-			readl(vld + HEVC_VLD_BS_CON));
 
 	if (!hevc_poll_bit0(vld, HEVC_VLD_FETCH_STAT, 50000))
 		mtk_vdec_err(inst->ctx, "HEVC INI_FETCH timeout");
-
-	if (hevc_diag)
-		pr_info("XDHEVCBS post stat=0x%08x base=0x%08x end=0x%08x\n",
-			readl(vld + HEVC_VLD_FETCH_STAT), base + consumed,
-			end & ~0x3fU);
 
 	hevc_w(vld, HEVC_VLD_FETCH, HEVC_VLD_FETCH_SHIFT);
 
@@ -700,10 +653,6 @@ static void hevc_init_bs(struct vdec_hevc_inst *inst, unsigned int consumed)
 			break;
 		udelay(1);
 	}
-	if (i)
-		inst->bs_idle_waits++;
-	if (i == HEVC_BS_IDLE_US)
-		inst->bs_idle_timeouts++;
 
 	/*
 	 * The fetch lands on the 16-byte block containing the start address,
@@ -726,20 +675,16 @@ static void hevc_set_ref_pic_list_reg(struct vdec_hevc_inst *inst)
 	void __iomem *mv = inst->reg_base.mv;
 	void __iomem *hev = inst->reg_base.hev;
 	struct vdec_hevc_fb *ec = &inst->dpb[hdr->ec_ref_idx];
+	struct vdec_hevc_fb *cur = &inst->dpb[inst->cur_slot];
 	unsigned int i;
 
-	if (inst->ufo) {
-		struct vdec_hevc_fb *cur = &inst->dpb[inst->cur_slot];
-
-		/* The offsets locate every reference's tables, not just this one's. */
-		hevc_w(mc, HEVC_MC_UFO_Y_TAB, (u32)cur->y + inst->ufo_y_len);
-		hevc_w(mc, HEVC_MC_UFO_C_TAB,
-		       (u32)cur->y + cur->c_offset + inst->ufo_c_len);
-		hevc_w(mc, HEVC_MC_UFO_Y_OFF, inst->ufo_y_len);
-		hevc_w(mc, HEVC_MC_UFO_C_OFF, inst->ufo_c_len);
-		hevc_w(inst->reg_base.pp, HEVC_PP_UFO_EN, 0x00000001);
-	}
-	hevc_w(mc, HEVC_MC_UFO_CON, inst->ufo ? HEVC_MC_UFO_ON : 0x00000000);
+	/* The offsets locate every reference's tables, not just this one's. */
+	hevc_w(mc, HEVC_MC_UFO_Y_TAB, (u32)cur->y + inst->ufo_y_len);
+	hevc_w(mc, HEVC_MC_UFO_C_TAB, (u32)cur->y + cur->c_offset + inst->ufo_c_len);
+	hevc_w(mc, HEVC_MC_UFO_Y_OFF, inst->ufo_y_len);
+	hevc_w(mc, HEVC_MC_UFO_C_OFF, inst->ufo_c_len);
+	hevc_w(inst->reg_base.pp, HEVC_PP_UFO_EN, 0x00000001);
+	hevc_w(mc, HEVC_MC_UFO_CON, HEVC_MC_UFO_ON);
 
 	/* Error-concealment reference: one slot, written into every slot's first word. */
 	hevc_w(mc, HEVC_MC_REF1_Y, (u32)ec->y);
@@ -931,6 +876,8 @@ static bool hevc_is_complete(struct vdec_hevc_inst *inst)
 	       (xy >> 16) >= inst->hdr.ctb_rows - 1;
 }
 
+#define HEVC_IRQ_TIMEOUT_MS		200
+
 /*
  * Poll the CTB counter until the picture is finished, or give up.
  *
@@ -938,20 +885,13 @@ static bool hevc_is_complete(struct vdec_hevc_inst *inst)
  * not that its reconstruction has reached memory. Waiting for the block to go
  * idle as well is what keeps the last CTB rows from coming back stale.
  */
-static bool hevc_irq_wait = true;
-module_param(hevc_irq_wait, bool, 0644);
-MODULE_PARM_DESC(hevc_irq_wait, "End a picture on the decode-done interrupt, then the CTB counter (0: counter only)");
-
-#define HEVC_IRQ_TIMEOUT_MS		200
-
 static bool hevc_wait_complete(struct vdec_hevc_inst *inst)
 {
 	unsigned int i = 0, settle;
 	bool done = false;
 
 	/* The CTB counter reaches the last CTB before decode-done fires. */
-	if (hevc_irq_wait &&
-	    !mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
+	if (!mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
 					  HEVC_IRQ_TIMEOUT_MS, MTK_VDEC_CORE))
 		done = hevc_is_complete(inst);
 
@@ -975,11 +915,6 @@ static bool hevc_wait_complete(struct vdec_hevc_inst *inst)
 			break;
 		udelay(10);
 	}
-
-	if (hevc_diag)
-		pr_info("XDHEVC d%u ctb_polls=%u settle=%u bsw=%u bst=%u\n",
-			inst->frm_cnt, i, settle, inst->bs_idle_waits,
-			inst->bs_idle_timeouts);
 
 	return true;
 }
@@ -1007,14 +942,11 @@ static void hevc_break_hw(struct vdec_hevc_inst *inst)
 	mtk_vdec_err(inst->ctx, "HEVC HW break did not complete");
 }
 
-static bool hevc_ufo = true;
-module_param_named(hevc_ufo, hevc_ufo, bool, 0644);
-MODULE_PARM_DESC(hevc_ufo, "HEVC decode writes compressed MT21C (1) or plain MM21 (0)");
-
 static void vdec_hevc_plane_sizes(struct vdec_hevc_inst *inst,
 				  unsigned int w, unsigned int h)
 {
 	struct vdec_pic_info *pi = &inst->pic_info;
+	u32 y, ytab, ctab;
 
 	/* The picture presented is the conformance window, not the coded size. */
 	pi->pic_w = inst->sps.crop_w ? inst->sps.crop_w : w;
@@ -1023,29 +955,16 @@ static void vdec_hevc_plane_sizes(struct vdec_hevc_inst *inst,
 	inst->crop_top = inst->sps.crop_top;
 	pi->buf_w = ALIGN(w, 64);
 	pi->buf_h = ALIGN(h, 64);
-	inst->ufo = hevc_ufo;
 
-	if (inst->ufo) {
-		u32 y = pi->buf_w * pi->buf_h, ytab, ctab;
-
-		/* H265_AllocateFBuf's table sizes, split per plane as MT21C is. */
-		ytab = (((y + 0xff) >> 8) + 0xbf) & ~0x3fU;
-		ctab = (((ytab >> 1) | 0xf) + 0x80) & ~0x1fU;
-		inst->ufo_y_len = y;
-		inst->ufo_c_len = y / 2;
-		pi->cap_fourcc = V4L2_PIX_FMT_MT21C;
-		pi->fb_sz[0] = y + ytab;
-		pi->fb_sz[1] = y / 2 + ctab;
-		return;
-	}
-
-	/*
-	 * Plain MM21. Each plane carries one spare block row: a consumer that
-	 * fetches past the last block faults the M4U on an exact-size plane.
-	 */
-	pi->cap_fourcc = V4L2_PIX_FMT_MM21;
-	pi->fb_sz[0] = pi->buf_w * (pi->buf_h + 32);
-	pi->fb_sz[1] = pi->buf_w * (pi->buf_h / 2 + 32);
+	/* H265_AllocateFBuf's table sizes, split per plane as MT21C is. */
+	y = pi->buf_w * pi->buf_h;
+	ytab = (((y + 0xff) >> 8) + 0xbf) & ~0x3fU;
+	ctab = (((ytab >> 1) | 0xf) + 0x80) & ~0x1fU;
+	inst->ufo_y_len = y;
+	inst->ufo_c_len = y / 2;
+	pi->cap_fourcc = V4L2_PIX_FMT_MT21C;
+	pi->fb_sz[0] = y + ytab;
+	pi->fb_sz[1] = y / 2 + ctab;
 }
 
 /*
@@ -2694,21 +2613,6 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	while (inst->npend && hevc_dpb_fullness(inst) >= inst->sps.max_dec_pic_buffering)
 		hevc_bump(inst);
 
-	if (hevc_diag) {
-		char r[96];
-		int k, o = 0;
-
-		for (k = 0; k < 4 && k < (int)inst->hdr.num_refs; k++)
-			o += scnprintf(r + o, sizeof(r) - o, " %u/p%d",
-				       inst->hdr.ref_idx0[k],
-				       (int)inst->hdr.ref_poc0[k]);
-		pr_info("XDHEVC d%u nal%u poc%d slot%u tmvp%u cidx%u nref%u ld%u l0:%s\n",
-			inst->frm_cnt, inst->slice.nal_type, inst->poc,
-			inst->cur_slot, inst->slice.temporal_mvp,
-			inst->slice.collocated_ref_idx, inst->hdr.num_refs,
-			inst->hdr.low_delay, o ? r : " -");
-	}
-
 	hevc_set_ref_pic_list_reg(inst);
 	hevc_set_pic_info_reg(inst, fb);
 	hevc_set_param_regs(inst);
@@ -2718,12 +2622,8 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	WRITE_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE], 0);
 	hevc_w(hev, HEVC_HEV_START, 0x00000001);
 
-	/*
-	 * Completion is the last decoded CTB reaching the bottom-right one,
-	 * which is the vendor's own predicate. The shared interrupt never
-	 * arrives on this path: MISC+0xa4 bit 16, the H.264 done bit the
-	 * handler tests, is not the bit this block sets.
-	 */
+	/* Decode-done interrupt, then the vendor's predicate: the last decoded
+	 * CTB is the bottom-right one. */
 	if (!hevc_wait_complete(inst))
 		mtk_vdec_err(inst->ctx, "HEVC decode did not finish, lcu=0x%08x",
 			     readl(hev + HEVC_HEV_LCU_XY));
@@ -2731,7 +2631,7 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	/* Post-decode, in the vendor's order. None of it may precede the wait. */
 	hevc_w(inst->reg_base.misc, HEVC_MISC_SPEC_CON, HEVC_PDN_SPEC_CON);
 	hevc_w(inst->reg_base.misc, HEVC_MISC_FUNC_CON,
-	       inst->ufo ? HEVC_PDN_FUNC_CON_UFO : HEVC_PDN_FUNC_CON);
+	       HEVC_PDN_FUNC_CON_UFO);
 	mtk_vcodec_write_vdecsys(inst->ctx, HEVC_SYS_CG, HEVC_SYS_CG_POST);
 
 	err = hevc_err_msg(inst);
@@ -2743,7 +2643,6 @@ static int vdec_hevc_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 
 	hevc_break_hw(inst);
 
-	inst->frm_cnt++;
 	if (!inst->slice.pic_output)
 		return 0;
 	inst->pend[inst->npend].fb = fb;

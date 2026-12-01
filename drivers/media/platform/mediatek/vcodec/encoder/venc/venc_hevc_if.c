@@ -20,7 +20,7 @@
  *
  * The source pitch is whole 32-pixel CTBs; other sizes are cropped by the
  * SPS conformance window. The reference is kept compressed (UFO) as the
- * vendor does, unless hevce_ufo=0; NBM mode is off. Input is the three
+ * vendor does; NBM mode is off. Input is the three
  * plane 4:2:0 layout the vendor used (YUV420M, YVU420M with the chroma
  * addresses swapped); two-plane NV12M is accepted as the vendor's scan
  * type 0, which no capture has exercised.
@@ -29,7 +29,6 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
-#include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -60,7 +59,6 @@
 #define HEVCE_R054		0x054
 #define HEVCE_START		0x058
 #define HEVCE_IRQ_STATUS	0x05c
-#define HEVCE_IRQ_ACK		0x060
 #define HEVCE_BS_ADDR		0x064
 #define HEVCE_BS_SIZE		0x068
 #define HEVCE_SRC_Y		0x06c
@@ -78,7 +76,6 @@
 #define HEVCE_IRQ_EN		0x0a4
 #define HEVCE_SW_RST		0x0a8
 #define HEVCE_STAT0		0x0bc
-#define HEVCE_STAT7		0x0d8
 #define HEVCE_JOB_EN		0x0ec
 #define HEVCE_R128		0x128
 #define HEVCE_PREULTRA		0x12c
@@ -96,9 +93,6 @@
 #define HEVCE_IRQ_FRAME		0x04
 #define HEVCE_IRQ_VPS		0x80
 #define HEVCE_IRQ_ALL		0xbf
-
-/* Written into the trace lines only, so they diff against the vendor's. */
-#define HEVCE_TRACE_PHYS	0x18002000
 
 #define HEVCE_TIMEOUT_MS	1000
 #define HEVCE_HDR_JOB_SIZE	SZ_1M
@@ -121,23 +115,9 @@
 /* HEVC_GetSourceScanType index: 0 two-plane, 3/4 three-plane. */
 static const u32 hevce_scan_tbl[] = { 0, 2, 4, 6, 6, 8 };
 
-static int hevce_trace;
-module_param_named(hevce_trace, hevce_trace, int, 0644);
-MODULE_PARM_DESC(hevce_trace, "HEVC encode register trace: 1 writes, 2 writes and reads");
-
-static bool hevce_ufo = true;
-module_param_named(hevce_ufo, hevce_ufo, bool, 0644);
-MODULE_PARM_DESC(hevce_ufo, "HEVC encode: keep the reference frame compressed (UFO), as the vendor");
-
-static bool hevce_poll;
-module_param_named(hevce_poll, hevce_poll, bool, 0644);
-MODULE_PARM_DESC(hevce_poll, "HEVC encode: poll +0x05c for completion instead of the IRQ");
-
 enum hevce_buf {
 	HEVCE_BUF_REC0_Y,
-	HEVCE_BUF_REC0_C,
 	HEVCE_BUF_REC1_Y,
-	HEVCE_BUF_REC1_C,
 	HEVCE_BUF_MV0,
 	HEVCE_BUF_MV1,
 	HEVCE_BUF_HDR,
@@ -174,7 +154,6 @@ struct venc_hevc_inst {
 	u32 alt_ref;
 	bool rc_hw;
 	bool rc_sw;
-	bool ufo;
 	u32 ufo_luma, ufo_total;
 
 	/* session state */
@@ -207,18 +186,12 @@ struct venc_hevc_inst {
 
 static void hevce_w(struct venc_hevc_inst *inst, u32 reg, u32 val)
 {
-	if (hevce_trace)
-		pr_info("XDHEVCE W   0x%08x +0x%05x 0x%08x\n", HEVCE_TRACE_PHYS, reg, val);
 	writel(val, inst->base + reg);
 }
 
 static u32 hevce_r(struct venc_hevc_inst *inst, u32 reg)
 {
-	u32 val = readl(inst->base + reg);
-
-	if (hevce_trace > 1)
-		pr_info("XDHEVCE R   0x%08x +0x%05x 0x%08x\n", HEVCE_TRACE_PHYS, reg, val);
-	return val;
+	return readl(inst->base + reg);
 }
 
 /* ---- bitstream helpers for the software SPS ---- */
@@ -451,12 +424,11 @@ static void hevce_seq(struct venc_hevc_inst *inst)
 	hevce_w(inst, HEVCE_FPS_QLIMIT, hevce_fps_qlimit(inst));
 	hevce_w(inst, HEVCE_QP_BOUNDS, hevce_qp_bounds(inst));
 	hevce_w(inst, HEVCE_R054, 0);
-	hevce_w(inst, HEVCE_UFO_NBM, 0x10 | inst->ufo);
-	if (inst->ufo)
-		hevce_w(inst, HEVCE_UFO_PITCH, inst->ufo_luma | (inst->ufo_total << 16));
+	hevce_w(inst, HEVCE_UFO_NBM, 0x11);
+	hevce_w(inst, HEVCE_UFO_PITCH, inst->ufo_luma | (inst->ufo_total << 16));
 	if (inst->preultra)
 		hevce_w(inst, HEVCE_PREULTRA, 0x600);
-	hevce_w(inst, HEVCE_UFO_NBM_OFF, inst->ufo ? 0 : 2);
+	hevce_w(inst, HEVCE_UFO_NBM_OFF, 0);
 }
 
 /* HEVC_SetFrmInfo, with intra and IDR period equal as the vendor sets them. */
@@ -563,16 +535,9 @@ static int hevce_wait(struct venc_hevc_inst *inst, u32 bit)
 	u32 st;
 	int ret;
 
-	if (hevce_poll) {
-		ret = readl_poll_timeout(inst->base + HEVCE_IRQ_STATUS, st, st & bit,
-					 20, HEVCE_TIMEOUT_MS * USEC_PER_MSEC);
-		if (!ret)
-			writel(st & HEVCE_IRQ_ALL, inst->base + HEVCE_IRQ_ACK);
-	} else {
-		ret = mtk_vcodec_wait_for_done_ctx(ctx, MTK_INST_IRQ_RECEIVED,
-						   HEVCE_TIMEOUT_MS, 0);
-		st = ctx->irq_status;
-	}
+	ret = mtk_vcodec_wait_for_done_ctx(ctx, MTK_INST_IRQ_RECEIVED,
+					   HEVCE_TIMEOUT_MS, 0);
+	st = ctx->irq_status;
 	if (ret) {
 		mtk_venc_err(ctx, "job 0x%x timed out, +0x05c=0x%08x +0x098=0x%08x",
 			     bit, readl(inst->base + HEVCE_IRQ_STATUS),
@@ -680,9 +645,6 @@ static void hevce_rc_update(struct venc_hevc_inst *inst, u32 bytes)
 	u64 bits = (u64)bytes * 8, c = div64_u64(bits * hevce_qscale(inst->qp), 1000);
 
 	inst->rc_debt += bits - (u64)inst->bitrate_kbps * 1000 / inst->fps;
-	if (hevce_trace)
-		pr_info("XDHEVCE rc frame %u %c qp %u bits %llu debt %lld\n", inst->frame,
-			inst->key ? 'I' : 'P', inst->qp, bits, inst->rc_debt);
 	if (inst->key)
 		inst->cplx_i = inst->cplx_i ? (inst->cplx_i + c) / 2 : c;
 	else
@@ -782,11 +744,9 @@ static int hevce_encode_frame(struct venc_hevc_inst *inst,
 	if (inst->three_plane)
 		hevce_w(inst, HEVCE_SRC_V, v >> 4);
 	hevce_w(inst, HEVCE_REC_Y, b[odd ? HEVCE_BUF_REC0_Y : HEVCE_BUF_REC1_Y].dma_addr >> 4);
-	hevce_w(inst, HEVCE_REC_C, inst->ufo ? 0 :
-		b[odd ? HEVCE_BUF_REC0_C : HEVCE_BUF_REC1_C].dma_addr >> 4);
+	hevce_w(inst, HEVCE_REC_C, 0);
 	hevce_w(inst, HEVCE_REF_Y, b[odd ? HEVCE_BUF_REC1_Y : HEVCE_BUF_REC0_Y].dma_addr >> 4);
-	hevce_w(inst, HEVCE_REF_C, inst->ufo ? 0 :
-		b[odd ? HEVCE_BUF_REC1_C : HEVCE_BUF_REC0_C].dma_addr >> 4);
+	hevce_w(inst, HEVCE_REF_C, 0);
 	hevce_w(inst, HEVCE_MV_OUT, b[odd ? HEVCE_BUF_MV1 : HEVCE_BUF_MV0].dma_addr >> 4);
 	hevce_w(inst, HEVCE_MV_IN, b[odd ? HEVCE_BUF_MV0 : HEVCE_BUF_MV1].dma_addr >> 4);
 	if (inst->rc_hw) {
@@ -803,12 +763,6 @@ static int hevce_encode_frame(struct venc_hevc_inst *inst,
 	sao = hevce_r(inst, HEVCE_SAO_STAT);
 	inst->sao_stat_l[inst->sao_slot] = sao >> 16;
 	inst->sao_stat_c[inst->sao_slot] = sao & 0xffff;
-	if (hevce_trace > 1) {
-		u32 o;
-
-		for (o = HEVCE_STAT0; o <= HEVCE_STAT7; o += 4)
-			hevce_r(inst, o);
-	}
 	hevce_w(inst, HEVCE_TOOLS, 0);
 	hevce_w(inst, HEVCE_JOB_EN, 0);
 	if (ret) {
@@ -860,8 +814,6 @@ static int hevce_frame_to_bs(struct venc_hevc_inst *inst,
 	dev = &inst->ctx->dev->plat_dev->dev;
 	mtk_vcodec_sync(dev, bs->dma_addr, off + bytes, DMA_FROM_DEVICE, true);
 	p = bs->va;
-	if (hevce_trace)
-		pr_info("XDHEVCE bs +%u: %*ph\n", off, 16, p + off);
 	sc = hevce_start_code_len(p + off, bytes) == 3;
 	memmove(p + hdr + sc, p + off, bytes);
 	if (sc)
@@ -888,8 +840,7 @@ static int hevc_enc_encode(void *handle, enum venc_start_opt opt,
 	if (!inst->buf_allocated)
 		return -EINVAL;
 
-	if (!hevce_poll)
-		enable_irq(ctx->dev->enc_irq);
+	enable_irq(ctx->dev->enc_irq);
 
 	if (!inst->hdr_done) {
 		ret = hevce_encode_headers(inst);
@@ -916,8 +867,7 @@ static int hevc_enc_encode(void *handle, enum venc_start_opt opt,
 	}
 
 out:
-	if (!hevce_poll)
-		disable_irq(ctx->dev->enc_irq);
+	disable_irq(ctx->dev->enc_irq);
 	if (ret)
 		mtk_venc_err(ctx, "opt %d failed %d", opt, ret);
 	return ret;
@@ -936,21 +886,14 @@ static void hevce_free_bufs(struct venc_hevc_inst *inst)
 /* HEVC_AllocWorkBuf: two recon buffers (luma and chroma share one under UFO), MV, headers, RC. */
 static int hevce_alloc_bufs(struct venc_hevc_inst *inst)
 {
-	u32 rows32 = inst->buf_h / 32;
-	size_t rec_y = (size_t)rows32 * inst->mb_cols * 0x200;
-	size_t rec_c = rec_y / 2;
-	size_t mv = (size_t)rows32 * DIV_ROUND_UP(inst->buf_w, 64) * 32;
+	/* The reference is compressed (UFO): luma and chroma share one buffer. */
+	size_t rec_y = (size_t)((8 * inst->buf_h + 0x78) & ~0x7fU) * inst->ufo_total + 0x200;
+	size_t mv = (size_t)(inst->buf_h / 32) * DIV_ROUND_UP(inst->buf_w, 64) * 32;
 	size_t size[HEVCE_BUF_MAX];
 	int i, ret;
 
-	if (inst->ufo) {
-		rec_y = (size_t)((8 * inst->buf_h + 0x78) & ~0x7fU) * inst->ufo_total + 0x200;
-		rec_c = 0;
-	}
 	size[HEVCE_BUF_REC0_Y] = rec_y;
-	size[HEVCE_BUF_REC0_C] = rec_c;
 	size[HEVCE_BUF_REC1_Y] = rec_y;
-	size[HEVCE_BUF_REC1_C] = rec_c;
 	size[HEVCE_BUF_MV0] = mv;
 	size[HEVCE_BUF_MV1] = mv;
 	size[HEVCE_BUF_HDR] = 2 * HEVCE_HDR_JOB_SIZE;
@@ -1045,7 +988,6 @@ static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
 	inst->ctb_count = DIV_ROUND_UP(p->height, 32) * DIV_ROUND_UP(p->width, 32);
 	inst->pad_w = inst->buf_w - p->width;
 	inst->pad_h = inst->buf_h - p->height;
-	inst->ufo = hevce_ufo;
 	inst->ufo_luma = (inst->mb_cols * 2331 + 1023) >> 10;
 	inst->ufo_total = inst->ufo_luma + ((inst->mb_cols * 777 + 1023) >> 10);
 
@@ -1066,9 +1008,6 @@ static int hevce_set_enc(struct venc_hevc_inst *inst, struct venc_enc_param *p)
 		inst->max_qp = 51;
 		inst->min_qp = HEVCE_RC_MIN_QP;
 		inst->qp = hevce_rc_start_qp(inst);
-		if (hevce_trace)
-			pr_info("XDHEVCE rc %u kbit/s %u fps period %u start qp %u\n",
-				inst->bitrate_kbps, inst->fps, inst->intra_period, inst->qp);
 	} else {
 		inst->max_qp = max_t(u32, inst->qp, HEVCE_DEFAULT_MAX_QP);
 		inst->min_qp = min_t(u32, inst->qp, HEVCE_DEFAULT_MIN_QP);
@@ -1113,14 +1052,10 @@ static int hevc_enc_set_param(void *handle, enum venc_set_param_type type,
 		return 0;
 	case VENC_SET_PARAM_ADJUST_BITRATE:
 		inst->bitrate_kbps = p->bitrate / 1000;
-		if (hevce_trace)
-			pr_info("XDHEVCE rc adjust %u kbit/s\n", inst->bitrate_kbps);
 		return 0;
 	case VENC_SET_PARAM_ADJUST_FRAMERATE:
 		if (p->frm_rate)
 			inst->fps = p->frm_rate;
-		if (hevce_trace)
-			pr_info("XDHEVCE rc adjust %u fps\n", p->frm_rate);
 		return 0;
 	case VENC_SET_PARAM_GOP_SIZE:
 	case VENC_SET_PARAM_INTRA_PERIOD:

@@ -12,7 +12,7 @@
  * The picture header is parsed in software; the hardware is handed the
  * bitstream with its reader advanced to the first macroblock. It reconstructs
  * into three internal frame stores and writes each picture out, uncompressed,
- * to the capture buffer in the plain 16x32-block layout (MM21).
+ * to the capture buffer in the MT21C block layout with every block marked raw.
  *
  * The per-frame program is a flat ordered list of register writes, plus a
  * read-modify-write on a handful of handshake registers and, on P pictures, a
@@ -136,7 +136,6 @@ struct vdec_mpeg4_hdr {
 
 struct vdec_mpeg4_inst {
 	unsigned int trace_pic;
-	bool ufo;
 	u32 ufo_y_len;
 	u32 ufo_c_len;
 	struct vdec_mpeg4_hw_reg_base reg_base;
@@ -251,47 +250,14 @@ static int vdec_mpeg4_get_hw_reg_base(struct vdec_mpeg4_inst *inst)
 	return 0;
 }
 
-static unsigned int mpeg4_trace;
-module_param(mpeg4_trace, uint, 0644);
-MODULE_PARM_DESC(mpeg4_trace, "Log this many register writes, in the vendor trace's form");
-
-/* Name each window by the physical base the vendor trace uses. */
-static void mp4_trace_w(struct vdec_mpeg4_inst *inst, void __iomem *base,
-			unsigned int reg, u32 val)
-{
-	struct vdec_mpeg4_hw_reg_base *r = &inst->reg_base;
-	u32 phys = 0;
-
-	if (base == r->misc)
-		phys = 0x16020000;
-	else if (base == r->vld)
-		phys = 0x16021000;
-	else if (base == r->top)
-		phys = 0x16021000, reg += 0x800;
-	else if (base == r->mc)
-		phys = 0x16022000;
-	else if (base == r->av)
-		phys = 0x16024000;
-	else if (base == r->pp)
-		phys = 0x16025000;
-	mpeg4_trace--;
-	pr_info("XDMP4 W 0x%08x +0x%05x 0x%08x\n", phys, reg, val);
-}
-
 static void mp4_sys_w(struct vdec_mpeg4_inst *inst, unsigned int reg, u32 val)
 {
-	if (mpeg4_trace) {
-		mpeg4_trace--;
-		pr_info("XDMP4 W 0x16000000 +0x%05x 0x%08x\n", reg, val);
-	}
 	mtk_vcodec_write_vdecsys(inst->ctx, reg, val);
 }
 
 static void mp4_w(struct vdec_mpeg4_inst *inst, void __iomem *base,
 		 unsigned int reg, u32 val)
 {
-	if (mpeg4_trace)
-		mp4_trace_w(inst, base, reg, val);
 	writel(val, base + reg);
 }
 
@@ -300,14 +266,8 @@ static void mp4_rmw(struct vdec_mpeg4_inst *inst, void __iomem *base,
 		    unsigned int reg, u32 val, u32 pad)
 {
 	val |= pad & readl(base + reg);
-	if (mpeg4_trace)
-		mp4_trace_w(inst, base, reg, val);
 	writel(val, base + reg);
 }
-
-static bool mpeg4_ufo = true;
-module_param(mpeg4_ufo, bool, 0644);
-MODULE_PARM_DESC(mpeg4_ufo, "MPEG-4 output as MT21C with raw-block tables (1) or plain MM21 (0)");
 
 /*
  * The block layout MT21C uses, with every length-table entry marking its
@@ -317,32 +277,20 @@ static void vdec_mpeg4_plane_sizes(struct vdec_mpeg4_inst *inst,
 				   unsigned int w, unsigned int h)
 {
 	struct vdec_pic_info *pi = &inst->pic_info;
+	u32 y, ytab, ctab;
 
 	pi->pic_w = w;
 	pi->pic_h = h;
-	inst->ufo = mpeg4_ufo;
-	if (inst->ufo) {
-		u32 y, ytab, ctab;
-
-		pi->buf_w = ALIGN(w, 64);
-		pi->buf_h = ALIGN(h, 64);
-		y = pi->buf_w * pi->buf_h;
-		ytab = (((y + 0xff) >> 8) + 0xbf) & ~0x3fU;
-		ctab = (((ytab >> 1) | 0xf) + 0x80) & ~0x1fU;
-		inst->ufo_y_len = y;
-		inst->ufo_c_len = y / 2;
-		pi->cap_fourcc = V4L2_PIX_FMT_MT21C;
-		pi->fb_sz[0] = y + ytab;
-		pi->fb_sz[1] = y / 2 + ctab;
-		return;
-	}
-
-	/* Plain MM21 with one spare block row per plane for over-fetching consumers. */
-	pi->buf_w = ALIGN(w, 16);
-	pi->buf_h = ALIGN(h, 32);
-	pi->cap_fourcc = V4L2_PIX_FMT_MM21;
-	pi->fb_sz[0] = pi->buf_w * (pi->buf_h + 32);
-	pi->fb_sz[1] = pi->buf_w * (pi->buf_h / 2 + 32);
+	pi->buf_w = ALIGN(w, 64);
+	pi->buf_h = ALIGN(h, 64);
+	y = pi->buf_w * pi->buf_h;
+	ytab = (((y + 0xff) >> 8) + 0xbf) & ~0x3fU;
+	ctab = (((ytab >> 1) | 0xf) + 0x80) & ~0x1fU;
+	inst->ufo_y_len = y;
+	inst->ufo_c_len = y / 2;
+	pi->cap_fourcc = V4L2_PIX_FMT_MT21C;
+	pi->fb_sz[0] = y + ytab;
+	pi->fb_sz[1] = y / 2 + ctab;
 }
 
 static void vdec_mpeg4_free_bufs(struct vdec_mpeg4_inst *inst)
@@ -1333,8 +1281,6 @@ static void mp4_ufo_tables(struct vdec_mpeg4_inst *inst, struct vdec_fb *fb)
 	struct vb2_buffer *vb = &container_of(fb, struct mtk_video_dec_buf,
 					      frame_buffer)->m2m_buf.vb.vb2_buf;
 
-	if (!inst->ufo)
-		return;
 	mp4_ufo_fill(vb, 0, &fb->base_y, inst->ufo_y_len);
 	mp4_ufo_fill(vb, 1, &fb->base_c, inst->ufo_c_len);
 }
@@ -1418,8 +1364,6 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 
 	inst->ctx->irq_status = 0;
 	WRITE_ONCE(inst->ctx->int_cond[MTK_VDEC_CORE], 0);
-	if (mpeg4_trace)
-		pr_info("XDMP4 === frame %u start === type %u\n", inst->trace_pic, hdr->pic_type);
 	mp4_w(inst, inst->reg_base.vld, MP4_VLD_SRST, 0x00000101);
 	mp4_write_init_regs(inst);
 	mp4_w(inst, inst->reg_base.misc, MP4_MISC_SRST_SEL, 0x00000001);
@@ -1460,9 +1404,6 @@ static int mp4_decode_unit(struct vdec_mpeg4_inst *inst,
 		mp4_mc_sram_walk(inst);
 
 	mp4_break_hw(inst);
-	if (mpeg4_trace)
-		pr_info("XDMP4 === frame %u end === err 0x%08x\n", inst->trace_pic,
-			readl(inst->reg_base.vld + MP4_VLD_ERR));
 	inst->trace_pic++;
 	if (ret == -EBADMSG) {
 		mtk_vdec_err(inst->ctx, "MPEG-4 B picture dropped: bitstream error");

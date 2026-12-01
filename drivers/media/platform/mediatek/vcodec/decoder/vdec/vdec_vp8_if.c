@@ -403,10 +403,6 @@ static void free_working_buf(struct vdec_vp8_inst *inst)
  * MT21C output every other decoder of this SoC writes. The hardware parses the
  * entropy-coded header itself; the AP reads it out field by field.
  */
-static bool vp8_dec_ap = true;
-module_param(vp8_dec_ap, bool, 0644);
-MODULE_PARM_DESC(vp8_dec_ap, "VP8 decode: AP drives the hardware (1) or the VPU firmware (0)");
-
 /* HWD: the VP8 parser. +4n consumes n bits, +0x80+4n reads an n-bit literal. */
 #define VP8_HWD_PEEK		0x000
 #define VP8_HWD_LITERAL		0x080
@@ -1377,14 +1373,6 @@ static int vp8_ap_decode(struct vdec_vp8_inst *inst, struct mtk_vcodec_mem *bs,
 					 WAIT_INTR_TIMEOUT_MS, 0))
 		mtk_vdec_err(inst->ctx, "VP8 frame %u: no done interrupt", inst->frm_cnt);
 
-	if (vdec_regdump_due()) {
-		pr_info("vdecdump vp8 frame %u bs %llx+%zx y %llx c %llx wb %llx flags %x show %u\n",
-			inst->frm_cnt, (u64)bs->dma_addr, bs->size,
-			(u64)fb->base_y.dma_addr, (u64)fb->base_c.dma_addr,
-			(u64)inst->working_buf.dma_addr, ap->flags, ap->show);
-		vdec_regdump_all(inst->ctx, "vp8");
-	}
-
 	if (ap->flags & VP8F_ENTROPY) {
 		vp8_ap_load_coef(inst);
 		if (!ap->key)
@@ -1432,42 +1420,15 @@ static int vdec_vp8_init(struct mtk_vcodec_dec_ctx *ctx)
 
 	inst->ctx = ctx;
 
-	if (vp8_dec_ap) {
-		init_list(inst);
-		get_hw_reg_base(inst);
-		err = vdec_vp8_ap_init(inst);
-		if (err)
-			goto error_free_inst;
-		ctx->drv_handle = inst;
-		return 0;
-	}
-
-	inst->vpu.id = IPI_VDEC_VP8;
-	inst->vpu.ctx = ctx;
-
-	err = vpu_dec_init(&inst->vpu);
-	if (err) {
-		mtk_vdec_err(ctx, "vdec_vp8 init err=%d", err);
-		goto error_free_inst;
-	}
-
-	inst->vsi = (struct vdec_vp8_vsi *)inst->vpu.vsi;
 	init_list(inst);
-	err = alloc_working_buf(inst);
-	if (err)
-		goto error_deinit;
-
 	get_hw_reg_base(inst);
-	mtk_vdec_debug(ctx, "VP8 Instance >> %p", inst);
-
+	err = vdec_vp8_ap_init(inst);
+	if (err) {
+		kfree(inst);
+		return err;
+	}
 	ctx->drv_handle = inst;
 	return 0;
-
-error_deinit:
-	vpu_dec_deinit(&inst->vpu);
-error_free_inst:
-	kfree(inst);
-	return err;
 }
 
 static int vdec_vp8_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
@@ -1538,17 +1499,6 @@ static int vdec_vp8_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	/* wait decoder done interrupt */
 	mtk_vcodec_wait_for_done_ctx(inst->ctx, MTK_INST_IRQ_RECEIVED,
 				     WAIT_INTR_TIMEOUT_MS, 0);
-
-	if (vdec_regdump_due()) {
-		pr_info("vdecdump vp8 frame %u bs %llx+%x y %llx c %llx wb %llx prev %llx show %u ld %u pic %ux%u buf %ux%u fb %x/%x\n",
-			inst->frm_cnt, dec->bs_dma, dec->bs_sz, dec->cur_y_fb_dma,
-			dec->cur_c_fb_dma, dec->working_buf_dma, dec->prev_y_dma,
-			dec->show_frame, inst->vsi->load_data,
-			inst->vsi->pic.pic_w, inst->vsi->pic.pic_h,
-			inst->vsi->pic.buf_w, inst->vsi->pic.buf_h,
-			inst->vsi->pic.fb_sz[0], inst->vsi->pic.fb_sz[1]);
-		vdec_regdump_all(inst->ctx, "vp8");
-	}
 
 	if (inst->vsi->load_data)
 		load_dec_table(inst);

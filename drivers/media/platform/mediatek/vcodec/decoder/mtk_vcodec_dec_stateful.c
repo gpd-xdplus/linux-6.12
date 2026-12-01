@@ -610,7 +610,6 @@ static int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_dec_ctx *ctx)
 	 */
 	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
 			       V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
-			       (h264_dec_ap ? 0 : BIT(V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE)) |
 			       BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
 			       V4L2_MPEG_VIDEO_H264_PROFILE_MAIN);
 
