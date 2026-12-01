@@ -5369,6 +5369,21 @@ static const struct bpf_func_proto bpf_get_netns_cookie_sk_msg_proto = {
 	.arg1_type	= ARG_PTR_TO_CTX_OR_NULL,
 };
 
+/* The socket's namespace, else the device's (tc ingress has no socket yet). */
+BPF_CALL_1(bpf_get_netns_cookie_skb, struct sk_buff *, skb)
+{
+	if (skb && !skb->sk && skb->dev)
+		return dev_net(skb->dev)->net_cookie;
+	return __bpf_get_netns_cookie(skb ? skb->sk : NULL);
+}
+
+static const struct bpf_func_proto bpf_get_netns_cookie_skb_proto = {
+	.func		= bpf_get_netns_cookie_skb,
+	.gpl_only	= false,
+	.ret_type	= RET_INTEGER,
+	.arg1_type	= ARG_PTR_TO_CTX_OR_NULL,
+};
+
 BPF_CALL_1(bpf_get_socket_uid, struct sk_buff *, skb)
 {
 	struct sock *sk = sk_to_full_sk(skb->sk);
@@ -8310,6 +8325,8 @@ cg_skb_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 		return func_proto;
 
 	switch (func_id) {
+	case BPF_FUNC_get_netns_cookie:
+		return &bpf_get_netns_cookie_skb_proto;
 	case BPF_FUNC_sk_fullsock:
 		return &bpf_sk_fullsock_proto;
 	case BPF_FUNC_sk_storage_get:
@@ -8353,6 +8370,8 @@ static const struct bpf_func_proto *
 tc_cls_act_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
 {
 	switch (func_id) {
+	case BPF_FUNC_get_netns_cookie:
+		return &bpf_get_netns_cookie_skb_proto;
 	case BPF_FUNC_skb_store_bytes:
 		return &bpf_skb_store_bytes_proto;
 	case BPF_FUNC_skb_load_bytes:
