@@ -894,6 +894,8 @@
 			io-channel-names = "accdet";
 			pinctrl-names = "default";
 			pinctrl-0 = <&accdet_pins>;
+			/* Reads "mic" with the jack empty too. */
+			mediatek,no-mic-detect;
 		};
 
 		/* 10 mOhm sense resistor; 93 % is the vendor's per-pack gain. */
