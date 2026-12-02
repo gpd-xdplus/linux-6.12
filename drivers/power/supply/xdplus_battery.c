@@ -23,6 +23,7 @@
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/phy/mediatek-tphy.h>
@@ -41,10 +42,6 @@
 /* AUXADC_ADC20: the switching-charger power-on VBAT latch, trimmed. */
 #define MT6397_AUXADC_ADC20		0x053c
 #define  ADC20_OUT			GENMASK(9, 0)
-#define XDPLUS_RTC_BASE			0xe000
-#define XDPLUS_RTC_BBPU			0xe000
-#define  XDPLUS_RTC_BBPU_CBUSY		BIT(6)
-#define XDPLUS_RTC_WRTGR		0xe03c
 
 /* The vendor's PMIC_IMM_GetOneChannelValue() channels and dividers. */
 enum { ADC_VSENSE, ADC_ISENSE, ADC_VCDT, ADC_BATON, ADC_NUM };
@@ -67,6 +64,7 @@ struct xdplus_battery {
 	struct device *dev;
 	struct regmap *pmic;
 	struct phy *usb_phy;
+	struct nvmem_cell *soc_level;
 	struct notifier_block nb;
 	struct delayed_work bc12_work;
 	struct delayed_work gauge_work;
@@ -142,30 +140,25 @@ static s32 xdplus_auxadc_mv(void *ctx, int channel, int times)
 	return div_s64(sum, n) * xdplus_adc_r[channel] * 1200 / 1024;
 }
 
-static u16 xdplus_rtc_read(void *ctx, u16 reg)
+static u8 xdplus_rtc_spare_get(void *ctx)
 {
 	struct xdplus_battery *bat = ctx;
-	unsigned int val = 0;
+	u8 val;
 
-	regmap_read(bat->pmic, XDPLUS_RTC_BASE + reg, &val);
+	if (nvmem_cell_read_u8(bat->dev, "soc-level", &val)) {
+		dev_warn(bat->dev, "saved level not readable\n");
+		return 0;
+	}
 	return val;
 }
 
-static void xdplus_rtc_write(void *ctx, u16 reg, u16 val)
+static void xdplus_rtc_spare_set(void *ctx, u8 val)
 {
 	struct xdplus_battery *bat = ctx;
 
-	regmap_write(bat->pmic, XDPLUS_RTC_BASE + reg, val);
-}
-
-static void xdplus_rtc_write_trigger(void *ctx)
-{
-	struct xdplus_battery *bat = ctx;
-	unsigned int busy;
-
-	regmap_write(bat->pmic, XDPLUS_RTC_WRTGR, 1);
-	regmap_read_poll_timeout(bat->pmic, XDPLUS_RTC_BBPU, busy,
-				 !(busy & XDPLUS_RTC_BBPU_CBUSY), 100, 10000);
+	if (nvmem_cell_write(bat->soc_level, &val, sizeof(val)) < 0) {
+		dev_warn(bat->dev, "level not saved\n");
+	}
 }
 
 /*
@@ -301,9 +294,8 @@ static struct mtkfg_hal xdplus_hal = {
 	.fg_latch_read = xdplus_fg_latch_read,
 	.hw_ocv_raw = xdplus_hw_ocv_raw,
 	.auxadc_mv = xdplus_auxadc_mv,
-	.rtc_read = xdplus_rtc_read,
-	.rtc_write = xdplus_rtc_write,
-	.rtc_write_trigger = xdplus_rtc_write_trigger,
+	.rtc_spare_get = xdplus_rtc_spare_get,
+	.rtc_spare_set = xdplus_rtc_spare_set,
 	.chr_detect = xdplus_chr_detect,
 	.chr_charging_done = xdplus_chr_charging_done,
 	.chr_type = xdplus_chr_type,
@@ -395,15 +387,12 @@ static ssize_t xdplus_forget_write(struct file *file, const char __user *buf,
 {
 	struct xdplus_battery *bat = file->private_data;
 	bool yes;
-	u16 v;
 
 	if (kstrtobool_from_user(buf, count, &yes))
 		return -EINVAL;
 	if (yes) {
 		guard(mutex)(&bat->lock);
-		v = xdplus_rtc_read(bat, MTKFG_RTC_AL_HOU) & ~GENMASK(14, 8);
-		xdplus_rtc_write(bat, MTKFG_RTC_AL_HOU, v);
-		xdplus_rtc_write_trigger(bat);
+		xdplus_rtc_spare_set(bat, 0);
 	}
 	return count;
 }
@@ -779,6 +768,12 @@ static int xdplus_battery_probe(struct platform_device *pdev)
 		if (IS_ERR(bat->adc[i]))
 			return dev_err_probe(dev, PTR_ERR(bat->adc[i]),
 					     "no %s channel\n", xdplus_adc_names[i]);
+	}
+
+	bat->soc_level = devm_nvmem_cell_get(dev, "soc-level");
+	if (IS_ERR(bat->soc_level)) {
+		return dev_err_probe(dev, PTR_ERR(bat->soc_level),
+				     "no saved level\n");
 	}
 
 	bat->chr_type = CHARGER_UNKNOWN;

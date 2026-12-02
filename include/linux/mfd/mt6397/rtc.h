@@ -9,6 +9,7 @@
 #ifndef _LINUX_MFD_MT6397_RTC_H_
 #define _LINUX_MFD_MT6397_RTC_H_
 
+#include <linux/clk-provider.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
 #include <linux/regmap.h>
@@ -48,6 +49,8 @@
 #define RTC_OFFSET_COUNT       7
 
 #define RTC_AL_SEC             0x0018
+#define RTC_AL_HOU             0x001c
+#define RTC_AL_HOU_SPARE       GENMASK(14, 8)
 
 #define RTC_AL_SEC_MASK        0x003f
 #define RTC_AL_MIN_MASK        0x003f
@@ -58,6 +61,8 @@
 #define RTC_AL_YEA_MASK        0x007f
 
 #define RTC_PDN2               0x002e
+#define RTC_CON                0x003e
+#define RTC_CON_F32KOB         BIT(5)	/* 0: the 32 kHz output is on */
 #define RTC_PDN2_PWRON_ALARM   BIT(4)
 
 #define RTC_MIN_YEAR           1968
@@ -70,6 +75,7 @@
 
 struct mtk_rtc_data {
 	u32                     wrtgr;
+	bool                    spare_al_hou;	/* AL_HOU[14:8] is free storage */
 };
 
 struct mt6397_rtc {
@@ -81,6 +87,7 @@ struct mt6397_rtc {
 	int                     irq;
 	u32                     addr_base;
 	const struct mtk_rtc_data *data;
+	struct clk_hw           clkout;
 };
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

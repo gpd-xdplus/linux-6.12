@@ -272,7 +272,6 @@ enum boot_reason_t {
 
 /* ---- PMIC registers the HAL is asked about (MT6397/MT6391) ---- */
 #define MTKFG_FGADC_CON0	0x0618
-#define MTKFG_RTC_AL_HOU	0x001c	/* offset from the RTC base */
 
 struct mtkfg_fg_regs {
 	u16 fg_current_out;	/* FGADC_CON8 */
@@ -302,10 +301,9 @@ struct mtkfg_hal {
 	u32 (*hw_ocv_raw)(void *ctx);
 	/* PMIC_IMM_GetOneChannelValue(ch, times, 1): mV (ch2 is mV * 100) */
 	s32 (*auxadc_mv)(void *ctx, int channel, int times);
-	/* 16-bit RTC register read/write and the write trigger */
-	u16 (*rtc_read)(void *ctx, u16 reg);
-	void (*rtc_write)(void *ctx, u16 reg, u16 val);
-	void (*rtc_write_trigger)(void *ctx);
+	/* The level saved in the RTC's spare bits, 0 when none */
+	u8 (*rtc_spare_get)(void *ctx);
+	void (*rtc_spare_set)(void *ctx, u8 val);
 
 	/* Charger driver (bq25892 behind g_bat.charger) */
 	bool (*chr_detect)(void *ctx);		/* PMIC RGS_CHRDET (VBUS) */

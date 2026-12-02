@@ -310,42 +310,19 @@ s32 bm_ctrl_cmd(int cmd, void *data)
 	return status;
 }
 
-/* ---- RTC spare: RTC_FGSOC = {RTC_AL_HOU, 0x7f, 8} on MT6391/MT6397 ---- */
-static const u16 rtc_fgsoc_reg[3] = { MTKFG_RTC_AL_HOU, 0x7f, 8 };
-
-static void hal_rtc_set_spare_register(u16 val)
-{
-	u16 tmp_val;
-
-	tmp_val = hal->rtc_read(hal->ctx, rtc_fgsoc_reg[0]) &
-		  ~(rtc_fgsoc_reg[1] << rtc_fgsoc_reg[2]);
-	hal->rtc_write(hal->ctx, rtc_fgsoc_reg[0],
-		       tmp_val | ((val & rtc_fgsoc_reg[1]) << rtc_fgsoc_reg[2]));
-	hal->rtc_write_trigger(hal->ctx);
-}
-
-static u16 hal_rtc_get_spare_register(void)
-{
-	u16 tmp_val;
-
-	tmp_val = hal->rtc_read(hal->ctx, rtc_fgsoc_reg[0]);
-	tmp_val = (tmp_val >> rtc_fgsoc_reg[2]) & rtc_fgsoc_reg[1];
-	return tmp_val;
-}
-
+/* ---- RTC spare: RTC_FGSOC, seven bits of the MT6397 RTC kept by its driver ---- */
 int get_rtc_spare_fg_value(void)
 {
-	/* RTC_AL_HOU bit8~14 */
-	return hal_rtc_get_spare_register();
+	return hal->rtc_spare_get(hal->ctx);
 }
 
 int set_rtc_spare_fg_value(int val)
 {
-	/* RTC_AL_HOU bit8~14 */
-	if (val > 100)
+	if (val > 100) {
 		return 1;
+	}
 
-	hal_rtc_set_spare_register(val);
+	hal->rtc_spare_set(hal->ctx, (u8)(val & 0x7f));
 
 	return 0;
 }
