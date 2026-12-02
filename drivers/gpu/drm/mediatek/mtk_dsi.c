@@ -31,11 +31,6 @@
 #include "mtk_ddp_comp.h"
 #include "mtk_disp_drv.h"
 #include "mtk_drm_drv.h"
-#include <linux/xd_hb.h>
-
-/* 1: read twice in every read-modify-write; the DSI block hands back the previous read. */
-static int xd612_dsi_dblread = 1;
-module_param(xd612_dsi_dblread, int, 0444);
 
 #define DSI_START		0x00
 
@@ -199,6 +194,7 @@ struct mtk_dsi_driver_data {
 	bool has_size_ctl;
 	bool cmdq_long_packet_ctl;
 	bool support_per_frame_lp;
+	bool stale_reads;
 };
 
 struct mtk_dsi {
@@ -246,7 +242,8 @@ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
 {
 	u32 temp = readl(dsi->regs + offset);
 
-	if (xd612_dsi_dblread)
+	/* The first read returns the value of the previous one. */
+	if (dsi->driver_data->stale_reads)
 		temp = readl(dsi->regs + offset);
 	writel((temp & ~mask) | (data & mask), dsi->regs + offset);
 }
@@ -652,7 +649,6 @@ static irqreturn_t mtk_dsi_irq(int irq, void *dev_id)
 	u32 status, tmp;
 	u32 flag = LPRX_RD_RDY_INT_FLAG | CMD_DONE_INT_FLAG | VM_DONE_INT_FLAG;
 
-	xd_hb_mark(XD_HB_DSI_IRQ, dsi->refcount);
 	status = readl(dsi->regs + DSI_INTSTA) & flag;
 
 	if (status) {
@@ -1290,7 +1286,8 @@ static void mtk_dsi_remove(struct platform_device *pdev)
 static const struct mtk_dsi_driver_data mt8173_dsi_driver_data = {
 	.reg_cmdq_off = 0x200,
 	.reg_vm_cmd_off = 0x130,
-	.reg_shadow_dbg_off = 0x190
+	.reg_shadow_dbg_off = 0x190,
+	.stale_reads = true,
 };
 
 static const struct mtk_dsi_driver_data mt2701_dsi_driver_data = {

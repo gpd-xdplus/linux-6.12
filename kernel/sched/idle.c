@@ -107,7 +107,6 @@ static inline void cond_tick_broadcast_exit(void) { }
  */
 void __cpuidle default_idle_call(void)
 {
-	xd_hb_mark(XD_HB_IDLE_IN, 0);
 	instrumentation_begin();
 	if (!current_clr_polling_and_test()) {
 		cond_tick_broadcast_enter();

@@ -5,7 +5,6 @@
  */
 
 #include <linux/irq.h>
-#include <linux/xd_hb.h>
 #include <linux/irqchip.h>
 #include <linux/irqdomain.h>
 #include <linux/of.h>
@@ -50,14 +49,7 @@ static int mtk_sysirq_set_type(struct irq_data *data, unsigned int type)
 		value &= ~(1 << offset);
 	}
 
-	xd_hb_mark(XD_HB_SYSIRQ_IN, ((u64)reg_index << 32) | value);
 	writel_relaxed(value, base + reg_index * 4);
-	if (IS_ENABLED(CONFIG_XD612_WITNESS)) {
-		u32 got = readl_relaxed(base + reg_index * 4);
-
-		xd_hb_mark(XD_HB_SYSIRQ_OUT, ((u64)got << 32) | value);
-		xd_hb_sysirq(reg_index, value, got);
-	}
 
 	data = data->parent_data;
 	ret = data->chip->irq_set_type(data, type);

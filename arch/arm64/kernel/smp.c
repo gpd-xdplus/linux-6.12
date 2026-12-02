@@ -22,7 +22,6 @@
 #include <linux/err.h>
 #include <linux/cpu.h>
 #include <linux/smp.h>
-#include <linux/xd_hb.h>
 #include <linux/seq_file.h>
 #include <linux/irq.h>
 #include <linux/irqchip/arm-gic-v3.h>
@@ -945,7 +944,6 @@ void kgdb_roundup_cpus(void)
  */
 static void do_handle_IPI(int ipinr)
 {
-	xd_hb_ipi();
 	unsigned int cpu = smp_processor_id();
 
 	if ((unsigned)ipinr < NR_IPI)
