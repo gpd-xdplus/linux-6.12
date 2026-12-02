@@ -940,10 +940,7 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_DOMAIN_SUPPLY)) {
 		pd->supply = scpsys_of_regulator_get_optional(scpsys->dev, node, "domain");
-		/* XD+: the board leaves MFG_ASYNC's rail undescribed (warm reboots hang with it). */
-		if (PTR_ERR(pd->supply) == -ENODEV)
-			pd->supply = NULL;
-		else if (IS_ERR(pd->supply))
+		if (IS_ERR(pd->supply))
 			return dev_err_cast_probe(scpsys->dev, pd->supply,
 				      "%pOF: failed to get power supply.\n",
 				      node);
