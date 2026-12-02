@@ -833,6 +833,7 @@
 &pwrap {
 	pmic: pmic {
 		compatible = "mediatek,mt6397";
+		mediatek,srclken-sleep;
 		/* EINT5 as on the vendor kernel; elm's EINT11 is the combo PMU_EN here. */
 		interrupts-extended = <&pio 5 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-controller;
