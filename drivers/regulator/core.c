@@ -17,7 +17,6 @@
 #include <linux/mutex.h>
 #include <linux/suspend.h>
 #include <linux/delay.h>
-#include <linux/xd_hb.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of.h>
 #include <linux/reboot.h>
@@ -4260,7 +4259,6 @@ static int regulator_balance_voltage(struct regulator_dev *rdev,
  */
 int regulator_set_voltage(struct regulator *regulator, int min_uV, int max_uV)
 {
-	xd_hb_mark(XD_HB_REGULATOR, ((unsigned long)min_uV << 32) | (unsigned int)max_uV);
 	struct ww_acquire_ctx ww_ctx;
 	int ret;
 

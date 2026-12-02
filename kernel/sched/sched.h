@@ -6,7 +6,6 @@
 #define _KERNEL_SCHED_SCHED_H
 
 #include <linux/prandom.h>
-#include <linux/xd_hb.h>
 #include <linux/sched/affinity.h>
 #include <linux/sched/autogroup.h>
 #include <linux/sched/cpufreq.h>

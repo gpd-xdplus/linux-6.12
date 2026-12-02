@@ -36,7 +36,6 @@
 #include <linux/spinlock.h>
 #include <linux/bitmap.h>
 #include <linux/io.h>
-#include <linux/xd_hb.h>
 #include <asm/pgtable.h>
 
 #include "tz_cross/trustzone.h"
@@ -225,26 +224,10 @@ static const KREE_REE_Service_Func ree_service_funcs[] = {
  * masked, and SP_EL1 inside the slot next to the buffers. IRQs stay on, as
  * in the vendor kernel: masking them holds the CPU for the whole TEE call.
  */
-/* Per-CPU SMC witness in the heartbeat page (0x44541000 + 0x200): entry and
- * exit counts plus the last call's registers, so a hung boot's page says
- * whether the dead CPU was inside the secure world. */
-struct xd_smc { u64 enter, exit, a0, a1, a2, r0, r1, r2, jiffies; u64 pad[7]; };
-static struct xd_smc __iomem *xd_smc;
-static int __init xd_smc_init(void)
-{
-	void __iomem *p = xd612_witness ? ioremap_wc(0x44541000UL, SZ_4K) : NULL;
-
-	if (p)
-		xd_smc = p + 0x200;
-	return 0;
-}
-early_initcall(xd_smc_init);
-
 static void tz_smc_318(unsigned long a0, unsigned long a1, unsigned long a2,
 		       unsigned long a3, unsigned long a4, unsigned long a5,
 		       struct tz_slot *s, struct arm_smccc_res *res)
 {
-	struct xd_smc __iomem *w = xd_smc ? xd_smc + raw_smp_processor_id() : NULL;
 	register unsigned long x0 asm("x0") = a0;
 	register unsigned long x1 asm("x1") = a1;
 	register unsigned long x2 asm("x2") = a2;
@@ -256,11 +239,6 @@ static void tz_smc_318(unsigned long a0, unsigned long a1, unsigned long a2,
 	u64 tcr, tcr318;
 
 	preempt_disable();
-	if (w) {
-		writeq(a0, &w->a0); writeq(a1, &w->a1); writeq(a2, &w->a2);
-		writeq(jiffies, &w->jiffies);
-		writeq(readq(&w->enter) + 1, &w->enter);
-	}
 	asm volatile("msr daifset, #1" ::: "memory");
 	asm volatile("mrs %0, tcr_el1" : "=r"(tcr));
 	tcr318 = tcr & ~((1UL << 22) | (1UL << 38));
@@ -284,11 +262,6 @@ static void tz_smc_318(unsigned long a0, unsigned long a1, unsigned long a2,
 		  "x15", "x16", "x17", "memory");
 	asm volatile("msr tcr_el1, %0; isb" :: "r"(tcr) : "memory");
 	asm volatile("msr daifclr, #1" ::: "memory");
-	if (w) {
-		writeq(out[0], &w->r0); writeq(out[1], &w->r1);
-		writeq(out[2], &w->r2);
-		writeq(readq(&w->exit) + 1, &w->exit);
-	}
 	preempt_enable();
 	res->a0 = out[0];
 	res->a1 = out[1];

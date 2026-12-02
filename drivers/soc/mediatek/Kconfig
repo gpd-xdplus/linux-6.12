@@ -34,15 +34,6 @@ config MTK_INFRACFG
 	  INFRACFG controller contains various infrastructure registers not
 	  directly associated to any device.
 
-config XD612_WITNESS
-	bool "GPD XD+ bring-up witness records in reserved RAM"
-	depends on ARM64 && ARCH_MEDIATEK
-	default y
-	help
-	  Heartbeat, timer, exception, power-domain and probe records written
-	  to fixed reserved RAM for a download-agent peek after a hang. The
-	  per-tick records also need xd612_witness on the command line.
-
 config MTK_MT8173_DCM
 	bool "MediaTek MT8173 dynamic clock management"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

@@ -121,18 +121,6 @@
 		#size-cells = <2>;
 		ranges;
 
-		/* Per-CPU tick heartbeat for the DA peek; pstore never writes here. */
-		xdhb@44541000 {
-			reg = <0 0x44541000 0 0x1000>;
-			no-map;
-		};
-
-		/* Display register map snapshot for the DA peek. */
-		xdmap@44542000 {
-			reg = <0 0x44542000 0 0x20000>;
-			no-map;
-		};
-
 		ramoops@44500000 {
 			compatible = "ramoops";
 			reg = <0 0x44500000 0 0x40000>;

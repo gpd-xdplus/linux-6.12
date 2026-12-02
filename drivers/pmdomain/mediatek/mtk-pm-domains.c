@@ -4,7 +4,6 @@
  */
 #include <linux/arm-smccc.h>
 #include <linux/clk.h>
-#include <linux/xd_hb.h>
 #include <linux/clk-provider.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -694,7 +693,7 @@ static int scpsys_modem_sec_power_on(bool on)
 	return 0;
 }
 
-static int scpsys_power_on_inner(struct generic_pm_domain *genpd)
+static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
 	struct scpsys *scpsys = pd->scpsys;
@@ -835,34 +834,12 @@ static int scpsys_power_off_internal(struct scpsys_domain *pd)
 	return 0;
 }
 
-static int scpsys_power_off_inner(struct generic_pm_domain *genpd)
+static int scpsys_power_off(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
 
 	return scpsys_power_off_internal(pd);
 }
-
-/* Power-domain witness: every on/off, start and end, on the core doing it. */
-static int scpsys_power_on(struct generic_pm_domain *genpd)
-{
-	int ret;
-
-	xd_hb_pd(genpd->name, 1);
-	ret = scpsys_power_on_inner(genpd);
-	xd_hb_pd(genpd->name, 2);
-	return ret;
-}
-
-static int scpsys_power_off(struct generic_pm_domain *genpd)
-{
-	int ret;
-
-	xd_hb_pd(genpd->name, 3);
-	ret = scpsys_power_off_inner(genpd);
-	xd_hb_pd(genpd->name, 4);
-	return ret;
-}
-
 
 /* 6.12 has no devm_of_regulator_get_optional(): look the supply up in @np. */
 static struct regulator *scpsys_of_regulator_get_optional(struct device *dev,
