@@ -4,6 +4,8 @@
 * Author: Tianping.Fang <tianping.fang@mediatek.com>
 */
 
+#include <linux/bitfield.h>
+#include <linux/clk-provider.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/mfd/mt6397/core.h>
@@ -257,6 +259,134 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.set_alarm  = mtk_rtc_set_alarm,
 };
 
+static int mtk_rtc_spare_read(void *priv, unsigned int offset, void *val,
+			      size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	unsigned int data;
+	int ret;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_AL_HOU, &data);
+	mutex_unlock(&rtc->lock);
+	if (ret < 0) {
+		return ret;
+	}
+
+	*(u8 *)val = FIELD_GET(RTC_AL_HOU_SPARE, data);
+	return 0;
+}
+
+static int mtk_rtc_spare_write(void *priv, unsigned int offset, void *val,
+			       size_t bytes)
+{
+	struct mt6397_rtc *rtc = priv;
+	int ret;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_HOU,
+				 RTC_AL_HOU_SPARE,
+				 FIELD_PREP(RTC_AL_HOU_SPARE, *(u8 *)val & 0x7f));
+	if (ret >= 0) {
+		ret = mtk_rtc_write_trigger(rtc);
+	}
+	mutex_unlock(&rtc->lock);
+	return ret;
+}
+
+/* One byte of battery-backed storage, seven bits of it real. */
+static int mtk_rtc_register_spare(struct mt6397_rtc *rtc)
+{
+	struct nvmem_config config = {
+		.name = "mt6397-rtc-spare",
+		.id = NVMEM_DEVID_NONE,
+		.type = NVMEM_TYPE_BATTERY_BACKED,
+		.word_size = 1,
+		.stride = 1,
+		.size = 1,
+		.reg_read = mtk_rtc_spare_read,
+		.reg_write = mtk_rtc_spare_write,
+		.priv = rtc,
+	};
+
+	if (!rtc->data->spare_al_hou) {
+		return 0;
+	}
+	return devm_rtc_nvmem_register(rtc->rtc_dev, &config);
+}
+
+static int mtk_rtc_clkout_set(struct clk_hw *hw, bool on)
+{
+	struct mt6397_rtc *rtc = container_of(hw, struct mt6397_rtc, clkout);
+	int ret;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_CON,
+				 RTC_CON_F32KOB, on ? 0 : RTC_CON_F32KOB);
+	if (ret >= 0) {
+		ret = mtk_rtc_write_trigger(rtc);
+	}
+	mutex_unlock(&rtc->lock);
+	return ret;
+}
+
+static int mtk_rtc_clkout_prepare(struct clk_hw *hw)
+{
+	return mtk_rtc_clkout_set(hw, true);
+}
+
+static void mtk_rtc_clkout_unprepare(struct clk_hw *hw)
+{
+	mtk_rtc_clkout_set(hw, false);
+}
+
+static int mtk_rtc_clkout_is_prepared(struct clk_hw *hw)
+{
+	struct mt6397_rtc *rtc = container_of(hw, struct mt6397_rtc, clkout);
+	unsigned int con;
+
+	if (regmap_read(rtc->regmap, rtc->addr_base + RTC_CON, &con) < 0) {
+		return 0;
+	}
+	return !(con & RTC_CON_F32KOB);
+}
+
+static unsigned long mtk_rtc_clkout_recalc_rate(struct clk_hw *hw,
+						unsigned long parent_rate)
+{
+	return 32768;
+}
+
+static const struct clk_ops mtk_rtc_clkout_ops = {
+	.prepare = mtk_rtc_clkout_prepare,
+	.unprepare = mtk_rtc_clkout_unprepare,
+	.is_prepared = mtk_rtc_clkout_is_prepared,
+	.recalc_rate = mtk_rtc_clkout_recalc_rate,
+};
+
+/* The 32 kHz output pin, for boards that declare the RTC a clock provider. */
+static int mtk_rtc_register_clkout(struct device *dev, struct mt6397_rtc *rtc)
+{
+	/* A chip running from the bootloader's setting keeps it until claimed. */
+	struct clk_init_data init = {
+		.name = "mt6397-rtc-32k",
+		.ops = &mtk_rtc_clkout_ops,
+		.flags = CLK_IGNORE_UNUSED,
+	};
+	int ret;
+
+	if (!device_property_present(dev, "#clock-cells")) {
+		return 0;
+	}
+
+	rtc->clkout.init = &init;
+	ret = devm_clk_hw_register(dev, &rtc->clkout);
+	if (ret) {
+		return ret;
+	}
+	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &rtc->clkout);
+}
+
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -303,7 +433,17 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 
 	rtc->rtc_dev->ops = &mtk_rtc_ops;
 
-	return devm_rtc_register_device(rtc->rtc_dev);
+	ret = devm_rtc_register_device(rtc->rtc_dev);
+	if (ret) {
+		return ret;
+	}
+
+	ret = mtk_rtc_register_spare(rtc);
+	if (ret) {
+		return ret;
+	}
+
+	return mtk_rtc_register_clkout(&pdev->dev, rtc);
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -339,10 +479,15 @@ static const struct mtk_rtc_data mt6397_rtc_data = {
 	.wrtgr = RTC_WRTGR_MT6397,
 };
 
+static const struct mtk_rtc_data mt6397_spare_rtc_data = {
+	.wrtgr = RTC_WRTGR_MT6397,
+	.spare_al_hou = true,
+};
+
 static const struct of_device_id mt6397_rtc_of_match[] = {
 	{ .compatible = "mediatek,mt6323-rtc", .data = &mt6397_rtc_data },
 	{ .compatible = "mediatek,mt6358-rtc", .data = &mt6358_rtc_data },
-	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_rtc_data },
+	{ .compatible = "mediatek,mt6397-rtc", .data = &mt6397_spare_rtc_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mt6397_rtc_of_match);

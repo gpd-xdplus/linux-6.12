@@ -216,6 +216,8 @@
 		gpd,pmic = <&pmic>;
 		phys = <&u2port0 PHY_TYPE_USB2>;
 		phy-names = "usb";
+		nvmem-cells = <&soc_level>;
+		nvmem-cell-names = "soc-level";
 		status = "okay";
 	};
 
@@ -851,8 +853,20 @@
 			#gpio-cells = <2>;
 		};
 
-		rtc {
+		pmic_rtc: rtc {
 			compatible = "mediatek,mt6397-rtc";
+			#clock-cells = <0>;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				/* The gauge's level across power-off, shared with LK */
+				soc_level: soc-level@0 {
+					reg = <0x0 0x1>;
+				};
+			};
 		};
 
 		/*
@@ -1387,6 +1401,8 @@
 		interrupts-extended = <&pio 2 IRQ_TYPE_LEVEL_LOW>;
 		wakeup-source;
 		mediatek,sdio-host = <&mmc3>;
+		clocks = <&pmic_rtc>;
+		clock-names = "rtc32k";
 	};
 
 	/* mtk-sd takes its OCR window only from vmmc; the chip's power is the
