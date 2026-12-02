@@ -15,6 +15,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/phy/mediatek-tphy.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
@@ -941,10 +942,21 @@ static void u2_phy_instance_exit(struct mtk_tphy *tphy,
 
 static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
 				     struct mtk_phy_instance *instance,
-				     enum phy_mode mode)
+				     enum phy_mode mode, int submode)
 {
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 	u32 tmp;
+
+	if (submode == MTK_TPHY_SUBMODE_BC11_ON) {
+		mtk_phy_set_bits(u2_banks->com + U3P_USBPHYACR6,
+				 PA6_RG_U2_BC11_SW_EN);
+		return;
+	}
+	if (submode == MTK_TPHY_SUBMODE_BC11_OFF) {
+		mtk_phy_clear_bits(u2_banks->com + U3P_USBPHYACR6,
+				   PA6_RG_U2_BC11_SW_EN);
+		return;
+	}
 
 	tmp = readl(u2_banks->com + U3P_U2PHYDTM1);
 	switch (mode) {
@@ -1461,7 +1473,7 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	struct mtk_tphy *tphy = dev_get_drvdata(phy->dev.parent);
 
 	if (instance->type == PHY_TYPE_USB2)
-		u2_phy_instance_set_mode(tphy, instance, mode);
+		u2_phy_instance_set_mode(tphy, instance, mode, submode);
 
 	return 0;
 }

@@ -19,14 +19,14 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/iio/consumer.h>
-#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/phy/mediatek-tphy.h>
+#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
@@ -66,7 +66,7 @@ struct xdplus_battery {
 	struct mutex lock;		/* the gauge core is not reentrant */
 	struct device *dev;
 	struct regmap *pmic;
-	void __iomem *u2phy;
+	struct phy *usb_phy;
 	struct notifier_block nb;
 	struct delayed_work bc12_work;
 	struct delayed_work gauge_work;
@@ -541,8 +541,6 @@ static int xdplus_battery_get_property(struct power_supply *psy,
 #define  BC11_IPD_EN			GENMASK(5, 4)
 #define  BC11_CMP_EN			GENMASK(3, 2)
 #define  BC11_VREF_VTH			GENMASK(1, 0)
-#define U2PHY_ACR6			0x018
-#define  U2PHY_BC11_SW_EN		BIT(23)
 
 #define XDPLUS_BC12_DELAY		msecs_to_jiffies(300)
 
@@ -567,10 +565,12 @@ static bool xdplus_bc12_sample(struct xdplus_battery *bat)
 static int xdplus_bc12_detect(struct xdplus_battery *bat)
 {
 	bool primary, secondary = false;
-	u32 acr6;
 
-	acr6 = readl(bat->u2phy + U2PHY_ACR6);
-	writel(acr6 | U2PHY_BC11_SW_EN, bat->u2phy + U2PHY_ACR6);
+	if (phy_set_mode_ext(bat->usb_phy, phy_get_mode(bat->usb_phy),
+			     MTK_TPHY_SUBMODE_BC11_ON)) {
+		dev_warn(bat->dev, "no D+/D- switch, assuming a PC port\n");
+		return XDPLUS_SDP;
+	}
 	udelay(1);
 
 	regmap_update_bits(bat->pmic, MT6397_CHR_CON19, BC11_BIAS_EN,
@@ -600,8 +600,8 @@ static int xdplus_bc12_detect(struct xdplus_battery *bat)
 	}
 
 	regmap_update_bits(bat->pmic, MT6397_CHR_CON19, BC11_BIAS_EN, 0);
-	writel(readl(bat->u2phy + U2PHY_ACR6) & ~U2PHY_BC11_SW_EN,
-	       bat->u2phy + U2PHY_ACR6);
+	phy_set_mode_ext(bat->usb_phy, phy_get_mode(bat->usb_phy),
+			 MTK_TPHY_SUBMODE_BC11_OFF);
 	udelay(1);
 
 	if (!primary)
@@ -659,7 +659,6 @@ static void xdplus_bc12_stop(void *data)
 	power_supply_unreg_notifier(&bat->nb);
 	cancel_delayed_work_sync(&bat->bc12_work);
 	cancel_work_sync(&bat->chrdet_work);
-	iounmap(bat->u2phy);
 }
 
 static int xdplus_bc12_init(struct xdplus_battery *bat, struct device *dev)
@@ -679,13 +678,11 @@ static int xdplus_bc12_init(struct xdplus_battery *bat, struct device *dev)
 	if (!bat->pmic)
 		return -EPROBE_DEFER;
 
-	np = of_parse_phandle(dev->of_node, "gpd,usb-phy", 0);
-	if (!np)
-		return dev_err_probe(dev, -EINVAL, "gpd,pmic without gpd,usb-phy\n");
-	bat->u2phy = of_iomap(np, 0);
-	of_node_put(np);
-	if (!bat->u2phy)
-		return -ENOMEM;
+	bat->usb_phy = devm_phy_get(dev, "usb");
+	if (IS_ERR(bat->usb_phy)) {
+		return dev_err_probe(dev, PTR_ERR(bat->usb_phy),
+				     "gpd,pmic without a usb phy\n");
+	}
 
 	bat->dev = dev;
 	INIT_DELAYED_WORK(&bat->bc12_work, xdplus_bc12_work);

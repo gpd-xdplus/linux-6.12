@@ -214,7 +214,8 @@
 		gpd,fuel-gauge = <&pmic_fgadc>;
 		/* BC1.1 charger-type detection: PMIC block, PHY D+/D- switch */
 		gpd,pmic = <&pmic>;
-		gpd,usb-phy = <&u2port0>;
+		phys = <&u2port0 PHY_TYPE_USB2>;
+		phy-names = "usb";
 		status = "okay";
 	};
 
