@@ -88,6 +88,8 @@ struct mt6397_accdet {
 	struct delayed_work jack_work;
 	bool plugged;
 	bool has_mic;
+	/* The comparator's result means nothing: every jack is 3-pole. */
+	bool no_mic_detect;
 	/* Key currently held, 0 when none. */
 	unsigned int key_down;
 	/* PWM and debounce timings, from firmware */
@@ -268,13 +270,12 @@ static void mt6397_accdet_jack_work(struct work_struct *work)
 
 	accdet->plugged = true;
 
-	/*
-	 * The comparator is not trustworthy on this board: AB reads MIC with
-	 * the jack empty as readily as with a headset in, so every jack is
-	 * reported 3-pole until it is understood.
-	 */
-	if (mt6397_accdet_read_ab(accdet, &ab))
-		return;
+	if (!accdet->no_mic_detect) {
+		if (mt6397_accdet_read_ab(accdet, &ab)) {
+			return;
+		}
+		accdet->has_mic = ab == MT6397_ACCDET_AB_MIC;
+	}
 
 	mt6397_accdet_report(accdet);
 }
@@ -339,10 +340,6 @@ static irqreturn_t mt6397_accdet_irq(int irq, void *data)
 	if (mt6397_accdet_read_ab(accdet, &ab))
 		return IRQ_HANDLED;
 
-	/*
-	 * Buttons ride on the mic line and need a comparator that moves; this
-	 * one does not, so the key path stays inert until has_mic can be set.
-	 */
 	mt6397_accdet_key_update(accdet, ab);
 
 	return IRQ_HANDLED;
@@ -389,6 +386,8 @@ static int mt6397_accdet_probe(struct platform_device *pdev)
 	accdet->dev = dev;
 	accdet->regmap = chip->regmap;
 	mt6397_accdet_read_timings(accdet);
+	accdet->no_mic_detect =
+		device_property_read_bool(dev, "mediatek,no-mic-detect");
 
 	accdet->jack_gpio = devm_gpiod_get(dev, "jack", GPIOD_IN);
 	if (IS_ERR(accdet->jack_gpio))
