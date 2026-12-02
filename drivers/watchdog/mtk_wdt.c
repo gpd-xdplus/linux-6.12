@@ -26,6 +26,8 @@
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_fdt.h>
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
 #include <linux/types.h>
@@ -456,20 +458,34 @@ static const struct watchdog_ops mtk_wdt_ops = {
  * Without this, a silent early hang requires a cold ~10s power-hold which
  * cuts the PMIC and clears DRAM, destroying the ramoops witness.
  *
- * The watchdog base is MT8173's fixed 0x10007000 (declared in mt8173.dtsi).
+ * The base comes from the flat devicetree: nothing is unflattened yet.
  * The platform driver later takes over; on a hang the reboot notifier never
  * fires, so the bark happens.
  *
  * Cmdline: mtk_wdt_early=<timeout_secs>  (default 15s; 0 disables)
  */
 #define MTK_WDT_EARLY_DEFAULT_TIMEOUT	15
-#define MTK_WDT_EARLY_BASE		0x10007000UL
+
+static int __init early_mtk_wdt_find(unsigned long node, const char *uname,
+				     int depth, void *data)
+{
+	u64 base;
+
+	if (!of_flat_dt_is_compatible(node, "mediatek,mt6589-wdt"))
+		return 0;
+	base = of_flat_dt_translate_address(node);
+	if (base == OF_BAD_ADDR)
+		return 0;
+	*(u64 *)data = base;
+	return 1;
+}
 
 static int __init early_mtk_wdt_setup(char *buf)
 {
 	int timeout = MTK_WDT_EARLY_DEFAULT_TIMEOUT;
 	void __iomem *wdt;
 	u32 mode, length;
+	u64 base = 0;
 
 	if (buf && *buf) {
 		int val = simple_strtol(buf, NULL, 0);
@@ -482,10 +498,14 @@ static int __init early_mtk_wdt_setup(char *buf)
 	if (timeout < WDT_MIN_TIMEOUT)
 		timeout = WDT_MIN_TIMEOUT;
 
-	wdt = early_ioremap(MTK_WDT_EARLY_BASE, 0x100);
+	if (!of_scan_flat_dt(early_mtk_wdt_find, &base)) {
+		pr_warn("mtk_wdt: no watchdog node, skipping early start\n");
+		return 0;
+	}
+	wdt = early_ioremap(base, 0x100);
 	if (!wdt) {
-		pr_warn("mtk_wdt: early_ioremap failed @0x%lx, skipping early start\n",
-			MTK_WDT_EARLY_BASE);
+		pr_warn("mtk_wdt: early_ioremap failed @0x%llx, skipping early start\n",
+			base);
 		return 0;
 	}
 
@@ -511,8 +531,8 @@ static int __init early_mtk_wdt_setup(char *buf)
 
 	early_iounmap(wdt, 0x100);
 
-	pr_warn("mtk_wdt: early watchdog started @0x%lx, timeout=%ds (warm-reset on hang)\n",
-		MTK_WDT_EARLY_BASE, timeout);
+	pr_warn("mtk_wdt: early watchdog started @0x%llx, timeout=%ds (warm-reset on hang)\n",
+		base, timeout);
 	return 0;
 }
 early_param("mtk_wdt_early", early_mtk_wdt_setup);

@@ -34,6 +34,13 @@ config MTK_INFRACFG
 	  INFRACFG controller contains various infrastructure registers not
 	  directly associated to any device.
 
+config MTK_LK_BOOTMODE
+	bool "MediaTek LK boot mode to androidboot.mode"
+	depends on ARM64 && ARCH_MEDIATEK && OF
+	help
+	  Append androidboot.mode=charger to the command line when LK reports
+	  power-off charging in /chosen atag,boot.
+
 config MTK_MT8173_DCM
 	bool "MediaTek MT8173 dynamic clock management"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
