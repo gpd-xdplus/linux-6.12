@@ -1735,7 +1735,7 @@ static void mdp_pipe0_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id mdp_pipe0_of_ids[] = {
-	{ .compatible = "xdplus,mt8173-mdp-pipe0" },
+	{ .compatible = "mediatek,mt8173-mdp-pipe0" },
 	{ }
 };
 

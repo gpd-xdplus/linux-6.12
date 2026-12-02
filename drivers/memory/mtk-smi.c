@@ -249,9 +249,6 @@ static const int mt8173_larb_port_base[MTK_LARB_NR_MAX] = {
 	[0] = 0, [1] = 8, [2] = 18, [3] = 39, [4] = 54, [5] = 60,
 };
 
-static bool xd612_m4u_tee_enable = true;
-module_param_named(m4u_tee, xd612_m4u_tee_enable, bool, 0444);
-
 static int mtk_smi_larb_tee_config(struct mtk_smi_larb *larb, u32 prev)
 {
 	static KREE_SESSION_HANDLE sess;
@@ -262,7 +259,7 @@ static int mtk_smi_larb_tee_config(struct mtk_smi_larb *larb, u32 prev)
 	unsigned int port;
 	int base;
 
-	if (!xd612_m4u_tee_enable || larb->larbid >= MTK_LARB_NR_MAX)
+	if (larb->larbid >= MTK_LARB_NR_MAX)
 		return -ENODEV;
 	base = mt8173_larb_port_base[larb->larbid];
 	if (base < 0)
