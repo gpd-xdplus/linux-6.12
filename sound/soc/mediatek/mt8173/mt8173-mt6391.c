@@ -29,18 +29,23 @@ enum {
  * carrying SWITCH_NAME and SWITCH_STATE. Mainline has no such class, so the
  * card provides that one device, driven by the hdmi-codec's plug report.
  */
-static const struct class xd_switch_class = {
-	.name = "switch",
+struct mt8173_mt6391_priv {
+	struct device *hdmi_switch;
+	int hdmi_switch_state;
+	struct snd_soc_jack hdmi_jack;
+	struct notifier_block hdmi_jack_nb;
 };
 
-static struct device *xd_hdmi_switch;
-static int xd_hdmi_switch_state;
-static struct snd_soc_jack xd_hdmi_jack;
+static const struct class mt8173_mt6391_switch_class = {
+	.name = "switch",
+};
 
 static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {
-	return sysfs_emit(buf, "%d\n", xd_hdmi_switch_state);
+	struct mt8173_mt6391_priv *priv = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", priv->hdmi_switch_state);
 }
 static DEVICE_ATTR_RO(state);
 
@@ -51,64 +56,67 @@ static ssize_t name_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(name);
 
-static int xd_hdmi_jack_event(struct notifier_block *nb, unsigned long status,
-			      void *data)
+static int mt8173_mt6391_hdmi_jack_event(struct notifier_block *nb,
+					 unsigned long status, void *data)
 {
+	struct mt8173_mt6391_priv *priv =
+		container_of(nb, struct mt8173_mt6391_priv, hdmi_jack_nb);
 	char state[20];
 	char *envp[] = { "SWITCH_NAME=hdmi_audio", state, NULL };
 	int plugged = !!(status & SND_JACK_LINEOUT);
 
-	if (!xd_hdmi_switch || plugged == xd_hdmi_switch_state)
+	if (!priv->hdmi_switch || plugged == priv->hdmi_switch_state)
 		return NOTIFY_OK;
-	xd_hdmi_switch_state = plugged;
+	priv->hdmi_switch_state = plugged;
 	snprintf(state, sizeof(state), "SWITCH_STATE=%d", plugged);
-	kobject_uevent_env(&xd_hdmi_switch->kobj, KOBJ_CHANGE, envp);
+	kobject_uevent_env(&priv->hdmi_switch->kobj, KOBJ_CHANGE, envp);
 	return NOTIFY_OK;
 }
 
-static struct notifier_block xd_hdmi_jack_nb = {
-	.notifier_call = xd_hdmi_jack_event,
-};
-
-static void xd_hdmi_switch_remove(void *data)
+static void mt8173_mt6391_switch_remove(void *data)
 {
-	device_unregister(xd_hdmi_switch);
-	xd_hdmi_switch = NULL;
-	class_unregister(&xd_switch_class);
+	struct mt8173_mt6391_priv *priv = data;
+
+	device_unregister(priv->hdmi_switch);
+	priv->hdmi_switch = NULL;
+	class_unregister(&mt8173_mt6391_switch_class);
 }
 
-static int xd_hdmi_switch_create(struct device *parent)
+static int mt8173_mt6391_switch_create(struct device *parent,
+				       struct mt8173_mt6391_priv *priv)
 {
+	struct device *sw;
 	int ret;
 
-	ret = class_register(&xd_switch_class);
+	ret = class_register(&mt8173_mt6391_switch_class);
 	if (ret)
 		return ret;
-	xd_hdmi_switch = device_create(&xd_switch_class, NULL, MKDEV(0, 0), NULL,
-				       "hdmi_audio");
-	if (IS_ERR(xd_hdmi_switch)) {
-		ret = PTR_ERR(xd_hdmi_switch);
-		xd_hdmi_switch = NULL;
-		class_unregister(&xd_switch_class);
-		return ret;
+	sw = device_create(&mt8173_mt6391_switch_class, NULL, MKDEV(0, 0), priv,
+			   "hdmi_audio");
+	if (IS_ERR(sw)) {
+		class_unregister(&mt8173_mt6391_switch_class);
+		return PTR_ERR(sw);
 	}
-	device_create_file(xd_hdmi_switch, &dev_attr_state);
-	device_create_file(xd_hdmi_switch, &dev_attr_name);
-	return devm_add_action_or_reset(parent, xd_hdmi_switch_remove, NULL);
+	priv->hdmi_switch = sw;
+	device_create_file(sw, &dev_attr_state);
+	device_create_file(sw, &dev_attr_name);
+	return devm_add_action_or_reset(parent, mt8173_mt6391_switch_remove, priv);
 }
 
 static int mt8173_mt6391_hdmi_init(struct snd_soc_pcm_runtime *rtd)
 {
+	struct mt8173_mt6391_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_component *codec = snd_soc_rtd_to_codec(rtd, 0)->component;
 	int ret;
 
 	/* VIDEOOUT, not LINEOUT: Android would take that switch for a line jack. */
 	ret = snd_soc_card_jack_new(rtd->card, "HDMI Jack", SND_JACK_VIDEOOUT,
-				    &xd_hdmi_jack);
+				    &priv->hdmi_jack);
 	if (ret)
 		return ret;
-	snd_soc_jack_notifier_register(&xd_hdmi_jack, &xd_hdmi_jack_nb);
-	return snd_soc_component_set_jack(codec, &xd_hdmi_jack, NULL);
+	priv->hdmi_jack_nb.notifier_call = mt8173_mt6391_hdmi_jack_event;
+	snd_soc_jack_notifier_register(&priv->hdmi_jack, &priv->hdmi_jack_nb);
+	return snd_soc_component_set_jack(codec, &priv->hdmi_jack, NULL);
 }
 
 SND_SOC_DAILINK_DEFS(playback,
@@ -222,6 +230,12 @@ static int mt8173_mt6391_dev_probe(struct platform_device *pdev)
 	struct device_node *platform_node, *codec_node, *hdmi_node, *bt_node;
 	struct snd_soc_dai_link *dai_link;
 	int ret, i;
+	struct mt8173_mt6391_priv *priv;
+
+	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return -ENOMEM;
+	snd_soc_card_set_drvdata(card, priv);
 
 	platform_node = of_parse_phandle(pdev->dev.of_node,
 					 "mediatek,platform", 0);
@@ -250,7 +264,7 @@ static int mt8173_mt6391_dev_probe(struct platform_device *pdev)
 				     "mediatek,audio-codec", 1);
 	if (hdmi_node) {
 		mt8173_mt6391_dais[DAI_LINK_HDMI_BE].codecs->of_node = hdmi_node;
-		ret = xd_hdmi_switch_create(&pdev->dev);
+		ret = mt8173_mt6391_switch_create(&pdev->dev, priv);
 		if (ret)
 			dev_warn(&pdev->dev, "no hdmi_audio switch: %d\n", ret);
 	} else {

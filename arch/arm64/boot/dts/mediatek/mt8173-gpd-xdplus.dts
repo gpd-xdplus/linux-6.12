@@ -153,7 +153,7 @@
 			no-map;
 		};
 
-		minirdump-reserved@444f0000 {
+		minirdump_reserved: minirdump-reserved@444f0000 {
 			reg = <0 0x444f0000 0 0x10000>;    /* MTK mini crash dump */
 			no-map;
 		};
@@ -902,6 +902,12 @@
 			mediatek,gain-percent = <93>;
 		};
 
+		poweroff {
+			compatible = "mediatek,mt6397-poweroff";
+			mediatek,toprgu = <&watchdog>;
+			memory-region = <&minirdump_reserved>;
+		};
+
 		mt6397codec: codec {
 			compatible = "mediatek,mt6397-codec";
 			/* raised from 10000: capture rails at stream start,
@@ -1375,6 +1381,7 @@
 		combo-rst-gpios = <&pio 38 GPIO_ACTIVE_HIGH>;
 		wifi-eint-gpios = <&pio 2 GPIO_ACTIVE_HIGH>;
 		interrupts-extended = <&pio 2 IRQ_TYPE_LEVEL_LOW>;
+		wakeup-source;
 		mediatek,sdio-host = <&mmc3>;
 	};
 
