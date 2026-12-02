@@ -320,20 +320,30 @@ static struct devfreq_dev_profile pvr_devfreq_profile = {
 };
 
 /**
- * pvr_devfreq_suspend() - Stop load sampling while the GPU is off
+ * pvr_devfreq_suspend() - Stop load sampling and release the supply at power-off
  * @pvr_dev: Target PowerVR device.
+ *
+ * The power domain holds the supply for as long as it is on.
  */
 void pvr_devfreq_suspend(struct pvr_device *pvr_dev)
 {
+	struct device *dev = from_pvr_device(pvr_dev)->dev;
+	int err;
+
 	if (!pvr_dev->util.scaling || !pvr_dev->util.devfreq)
 		return;
 
 	devfreq_suspend_device(pvr_dev->util.devfreq);
 	pvr_dev->util.off_at = ktime_get_ns();
+
+	err = dev_pm_opp_set_opp(dev, NULL);
+	if (err) {
+		dev_warn_ratelimited(dev, "devfreq: supply not released: %d\n", err);
+	}
 }
 
 /**
- * pvr_devfreq_boost() - Start a power-on from idle at the highest step allowed
+ * pvr_devfreq_boost() - Take the supply back, from idle at the highest step allowed
  * @pvr_dev: Target PowerVR device, clocks on and firmware not yet started.
  *
  * Work that wakes an idle GPU is not made to wait for the first load sample.
@@ -341,23 +351,34 @@ void pvr_devfreq_suspend(struct pvr_device *pvr_dev)
 void pvr_devfreq_boost(struct pvr_device *pvr_dev)
 {
 	struct device *dev = from_pvr_device(pvr_dev)->dev;
-	struct dev_pm_opp *opp;
-	unsigned long freq;
+	unsigned long freq = pvr_dev->util.cur_freq;
+	bool boost;
+	int err;
 
-	if (!pvr_dev->util.scaling || !pvr_dev->util.devfreq)
+	if (!pvr_dev->util.scaling || !pvr_dev->util.devfreq) {
 		return;
-	if (ktime_get_ns() - pvr_dev->util.off_at < SCALING_BOOST_MIN_OFF_NS)
-		return;
+	}
 
-	freq = pvr_devfreq_qos_max(dev);
-	opp = dev_pm_opp_find_freq_floor(dev, &freq);
-	if (IS_ERR(opp))
-		return;
-	dev_pm_opp_put(opp);
+	boost = ktime_get_ns() - pvr_dev->util.off_at >= SCALING_BOOST_MIN_OFF_NS;
+	if (boost) {
+		unsigned long max = pvr_devfreq_qos_max(dev);
+		struct dev_pm_opp *opp = dev_pm_opp_find_freq_floor(dev, &max);
 
-	if (freq != pvr_dev->util.cur_freq)
-		pvr_devfreq_set_rate(pvr_dev, freq, false);
-	pvr_dev->util.busy_at = ktime_get_ns();
+		if (IS_ERR(opp)) {
+			boost = false;
+		} else {
+			dev_pm_opp_put(opp);
+			freq = max;
+		}
+	}
+
+	err = pvr_devfreq_set_rate(pvr_dev, freq, false);
+	if (err) {
+		dev_warn_ratelimited(dev, "devfreq: step not restored: %d\n", err);
+	}
+	if (boost) {
+		pvr_dev->util.busy_at = ktime_get_ns();
+	}
 }
 
 /**
