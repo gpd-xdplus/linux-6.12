@@ -45,6 +45,9 @@ struct ili9881c_desc {
 	const unsigned long mode_flags;
 	/* Extra wait after reset release, for a panel reset while displaying */
 	const unsigned int reset_settle_ms;
+	/* Extra waits after sleep out and after display on */
+	const unsigned int sleep_out_ms;
+	const unsigned int display_on_ms;
 	/* Vendor order: pulse reset unpowered, then apply the supply */
 	const bool power_after_reset;
 };
@@ -58,6 +61,9 @@ struct ili9881c {
 	struct gpio_desc	*reset;
 
 	enum drm_panel_orientation	orientation;
+
+	/* LED trigger "panel-off": full while the panel is powered off */
+	struct led_trigger	*off_trigger;
 };
 
 #define ILI9881C_SWITCH_PAGE_INSTR(_page)	\
@@ -1268,13 +1274,8 @@ static int ili9881c_send_cmd_data(struct ili9881c *ctx, u8 cmd, u8 data)
 	return 0;
 }
 
-/* LED trigger "panel-off": full while the panel is powered off. */
-DEFINE_LED_TRIGGER(ili9881c_off_trigger);
-
-static int ili9881c_prepare(struct drm_panel *panel)
+static int ili9881c_power_on(struct ili9881c *ctx)
 {
-	struct ili9881c *ctx = panel_to_ili9881c(panel);
-	unsigned int i;
 	int ret;
 
 	if (ctx->desc->power_after_reset) {
@@ -1285,10 +1286,11 @@ static int ili9881c_prepare(struct drm_panel *panel)
 		gpiod_set_value_cansleep(ctx->reset, 0);
 		msleep(20);
 		ret = regulator_enable(ctx->power);
-		if (ret)
+		if (ret) {
 			return ret;
+		}
 		msleep(20 + ctx->desc->reset_settle_ms);
-		goto init;
+		return 0;
 	}
 
 	/* Power the panel */
@@ -1304,8 +1306,21 @@ static int ili9881c_prepare(struct drm_panel *panel)
 	gpiod_set_value_cansleep(ctx->reset, 0);
 	msleep(20 + ctx->desc->reset_settle_ms);
 
-init:
-	led_trigger_event(ili9881c_off_trigger, LED_OFF);
+	return 0;
+}
+
+static int ili9881c_prepare(struct drm_panel *panel)
+{
+	struct ili9881c *ctx = panel_to_ili9881c(panel);
+	unsigned int i;
+	int ret;
+
+	ret = ili9881c_power_on(ctx);
+	if (ret) {
+		return ret;
+	}
+
+	led_trigger_event(ctx->off_trigger, LED_OFF);
 	for (i = 0; i < ctx->desc->init_length; i++) {
 		const struct ili9881c_instr *instr = &ctx->desc->init[i];
 
@@ -1335,7 +1350,9 @@ init:
 	if (ret)
 		return ret;
 
-	msleep(120);
+	if (ctx->desc->sleep_out_ms) {
+		msleep(ctx->desc->sleep_out_ms);
+	}
 
 	return 0;
 }
@@ -1347,7 +1364,9 @@ static int ili9881c_enable(struct drm_panel *panel)
 	msleep(120);
 
 	mipi_dsi_dcs_set_display_on(ctx->dsi);
-	msleep(20);
+	if (ctx->desc->display_on_ms) {
+		msleep(ctx->desc->display_on_ms);
+	}
 
 	return 0;
 }
@@ -1363,7 +1382,7 @@ static int ili9881c_unprepare(struct drm_panel *panel)
 {
 	struct ili9881c *ctx = panel_to_ili9881c(panel);
 
-	led_trigger_event(ili9881c_off_trigger, LED_FULL);
+	led_trigger_event(ctx->off_trigger, LED_FULL);
 	mipi_dsi_dcs_enter_sleep_mode(ctx->dsi);
 	regulator_disable(ctx->power);
 	gpiod_set_value_cansleep(ctx->reset, 1);
@@ -1559,7 +1578,7 @@ static int ili9881c_dsi_probe(struct mipi_dsi_device *dsi)
 	if (ret)
 		return ret;
 
-	led_trigger_register_simple("panel-off", &ili9881c_off_trigger);
+	led_trigger_register_simple("panel-off", &ctx->off_trigger);
 	drm_panel_add(&ctx->panel);
 
 	dsi->mode_flags = ctx->desc->mode_flags;
@@ -1575,7 +1594,7 @@ static void ili9881c_dsi_remove(struct mipi_dsi_device *dsi)
 
 	mipi_dsi_detach(dsi);
 	drm_panel_remove(&ctx->panel);
-	led_trigger_unregister_simple(ili9881c_off_trigger);
+	led_trigger_unregister_simple(ctx->off_trigger);
 }
 
 /*
@@ -1608,6 +1627,8 @@ static const struct ili9881c_desc gpd_xdplus_desc = {
 	.init_length = 0,
 	.mode = &gpd_xdplus_default_mode,
 	.reset_settle_ms = 250,
+	.sleep_out_ms = 120,
+	.display_on_ms = 20,
 	.power_after_reset = true,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
 		      MIPI_DSI_MODE_LPM,

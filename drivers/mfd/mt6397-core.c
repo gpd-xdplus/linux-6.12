@@ -404,7 +404,8 @@ static int mt6397_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (pmic_core->sleep_init) {
+	if (pmic_core->sleep_init &&
+	    of_property_read_bool(pdev->dev.of_node, "mediatek,srclken-sleep")) {
 		ret = pmic_core->sleep_init(pmic);
 		if (ret)
 			dev_warn(&pdev->dev, "sleep setup failed: %d\n", ret);
