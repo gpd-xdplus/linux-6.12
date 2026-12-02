@@ -178,9 +178,6 @@
  * AVI InfoFrame says (2 is BT.601 limited, 0 and 8+ other or broken). */
 #define RDMA_MAT_PACK			3
 
-/* Cleared for good once packets keep failing: frames then run from the CPU. */
-static bool mdp_cmdq_on = true;
-
 /* Tile end in a packet: the RDMA and WROT frame-done events, plus WROT's
  * tile-done bit for YUV planes. */
 #define MDP_END_RDMA_EOF	BIT(0)
@@ -249,6 +246,8 @@ struct mtk_mdp_direct {
 	u32		dbg_sel;
 	bool		rec;		/* register writes go into the packet */
 	unsigned int	cmdq_fails;	/* in a row */
+	bool		cmdq_off;	/* packets kept failing: frames run from the CPU */
+	unsigned long	dumped;		/* bit 0: full debug dump done */
 };
 
 /*
@@ -695,8 +694,6 @@ static void mdp_direct_tile(struct mtk_mdp_direct *d,
 	mdp_w(d, MDP_RDMA, RDMA_MF_OFFSET_1, 0, 0x3f001f);
 }
 
-static unsigned long mdp_dumped;
-
 static u32 wrot_dbg(struct mtk_mdp_direct *d, u32 n);
 
 static void mdp_direct_dump(struct mtk_mdp_direct *d)
@@ -712,8 +709,8 @@ static void mdp_direct_dump(struct mtk_mdp_direct *d)
 	dev_err(d->dev, "wrot ctl %08x rot_en %08x in %08x tar %08x\n",
 		readl(d->wrot + VIDO_CTRL), readl(d->wrot + VIDO_ROT_EN),
 		readl(d->wrot + VIDO_IN_SIZE), readl(d->wrot + VIDO_TAR_SIZE));
-	/* Once per boot: the full monitor and debug words of a stuck pipe. */
-	if (!test_and_set_bit(0, &mdp_dumped)) {
+	/* Once per pipe and boot: the full monitor and debug words of a stuck pipe. */
+	if (!test_and_set_bit(0, &d->dumped)) {
 		u32 sel = readl(d->wrot + VIDO_DBG_SEL), i;
 
 		for (i = 0; i < 0x40; i += 0x10)
@@ -1575,7 +1572,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 		}
 	}
 
-	cmdq = mdp_cmdq_on && mdp_cmdq_ok(d, &j) &&
+	cmdq = !d->cmdq_off && mdp_cmdq_ok(d, &j) &&
 	       (!dual || mdp_cmdq_ok(d->p0, &j));
 	if (cmdq) {
 		ret = mdp_cmdq_frame(d, dual, &j, n);
@@ -1585,7 +1582,7 @@ int mtk_mdp_direct_process(struct mtk_mdp_ctx *ctx)
 			dev_warn_ratelimited(d->dev, "GCE packet failed (%d), frame redone from the CPU\n", ret);
 			if (++d->cmdq_fails >= MDP_CMDQ_MAX_FAILS) {
 				dev_err(d->dev, "GCE packets keep failing, frames stay on the CPU\n");
-				mdp_cmdq_on = false;
+				d->cmdq_off = true;
 				d->cmdq_fails = 0;
 			}
 		}
